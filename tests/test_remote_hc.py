@@ -610,13 +610,13 @@ class RemoteGitTests(_Base):
         task = self._task_for(prep)
         sha = self._worker_commits(prep.worktree)
         self.ws.fetch_branch(task)
-        mbp_home = self.sim.add_machine("mbp")
-        _git(mbp_home, "clone", "-q", self.repo, str(mbp_home / "clone"))
+        peer_home = self.sim.add_machine("remote-b")
+        _git(peer_home, "clone", "-q", self.repo, str(peer_home / "clone"))
         cfg = json.loads(self.ctx.home.config.read_text(encoding="utf-8"))
-        cfg["machines"]["mbp"] = {"repos": {self.slug: "~/clone"}}
+        cfg["machines"]["remote-b"] = {"repos": {self.slug: "~/clone"}}
         self.ctx.home.config.write_text(json.dumps(cfg), encoding="utf-8")
-        mbp = RemoteWorkspace(self.ctx, machine_profile(self.ctx, "mbp", self.repo))
-        moved = mbp.prepare(local_repo=self.repo, branch="dev/remote", base="main", epoch=2)
+        peer = RemoteWorkspace(self.ctx, machine_profile(self.ctx, "remote-b", self.repo))
+        moved = peer.prepare(local_repo=self.repo, branch="dev/remote", base="main", epoch=2)
         self.assertEqual(_git(moved.worktree, "rev-parse", "HEAD"), sha)
 
     def test_fetch_never_moves_the_branch_here_back_or_sideways(self) -> None:

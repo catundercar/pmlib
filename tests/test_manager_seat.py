@@ -149,9 +149,9 @@ class ManagerFakeHc(FakeHc):
         self._run_count = 0
         self._name_tab_result = name_tab_result
 
-    def get_raw(self, term: str, *, errors: bool = False) -> dict[str, Any] | None:
+    def get_raw(self, term: str, *, errors: bool = False, timeout: float = 60) -> dict[str, Any] | None:
         self.ops.append(("hc", "get", term))
-        return super().get_raw(term, errors=errors)
+        return super().get_raw(term, errors=errors, timeout=timeout)
 
     def run(
         self,
@@ -1262,9 +1262,9 @@ class SeamlessRotation(unittest.TestCase):
             json.dumps({"type": "system", "subtype": "compact_boundary", "isSidechain": False,
                         "compactMetadata": {"postTokens": 24000}}),
         ]) + "\n", encoding="utf-8")
-        with mock.patch.object(launch_mod, "COMPACT_TOKENS", 200000):
+        with mock.patch.object(launch_mod, "COMPACT_TOKENS", 150000):
             out = self.out(memory_cmds.cmd_context, argparse.Namespace(transcript=str(transcript)))
-        self.assertEqual(out.strip(), "24k context tokens (auto-compact target 200k)")
+        self.assertEqual(out.strip(), "24k context tokens (auto-compact target 150k)")
 
     def test_hook_pre_compact_emits_checklist_for_claude_and_json_for_codex(self) -> None:
         # 1. --print outputs the checklist unconditionally (used by pi extension).
@@ -1481,7 +1481,7 @@ class SeamlessRotation(unittest.TestCase):
 
         killed: list[int] = []
         with mock.patch.object(seat_mod, "SEAT_START_WAIT", 0), \
-                mock.patch.object(osutil, "stop_pid_group", lambda pid: killed.append(pid)):
+                mock.patch.object(osutil, "stop_pid_group", lambda pid, *_a, **_k: killed.append(pid)):
             ok, why = _wait_seat_session(self.repo, HungProc(), "claude", 0, rotated_in=True, stopping=[False], ctx=self.ctx)
             fallback = build_fallback_spec(self.repo, spec, why, ctx=self.ctx)
         self.assertFalse(ok)
@@ -1549,7 +1549,7 @@ class SeamlessRotation(unittest.TestCase):
         stopped: list[int] = []
         with mock.patch.object(osutil, "pid_alive", return_value=True), \
                 mock.patch.object(self.ctx.procs, "_background_work", lambda info: []), \
-                mock.patch.object(osutil, "stop_pid_group", lambda pid: stopped.append(pid)):
+                mock.patch.object(osutil, "stop_pid_group", lambda pid, *_a, **_k: stopped.append(pid)):
             self.out(manager_cmds.cmd_end_session, argparse.Namespace(
                 terminal="t7", repo=self.repo, agent_pid=555, kill_terminal=False, timeout=60,
             ))
@@ -1561,7 +1561,7 @@ class SeamlessRotation(unittest.TestCase):
         write_seat_state(self.repo, {"pid": 100, "terminal": "t7", "agent_pid": 666, "kind": "claude"}, ctx=self.ctx)
         self.hc.terminals["t7"] = {"state": "live", "status": {"state": "idle"}}
         with mock.patch.object(osutil, "pid_alive", return_value=True), \
-                mock.patch.object(osutil, "stop_pid_group", lambda pid: stopped.append(pid)):
+                mock.patch.object(osutil, "stop_pid_group", lambda pid, *_a, **_k: stopped.append(pid)):
             self.out(manager_cmds.cmd_end_session, argparse.Namespace(
                 terminal="t7", repo=self.repo, agent_pid=555, kill_terminal=False, timeout=60,
             ))
@@ -1585,7 +1585,7 @@ class SeamlessRotation(unittest.TestCase):
         stopped: list[int] = []
         with mock.patch.object(osutil, "pid_alive", return_value=True), \
                 mock.patch.object(self.ctx.procs, "_background_work", lambda info: next(work)), \
-                mock.patch.object(osutil, "stop_pid_group", lambda pid: stopped.append(pid)):
+                mock.patch.object(osutil, "stop_pid_group", lambda pid, *_a, **_k: stopped.append(pid)):
             self.out(manager_cmds.cmd_end_session, argparse.Namespace(
                 terminal="t7", repo=self.repo, agent_pid=555, kill_terminal=False, timeout=60,
             ))
@@ -2462,11 +2462,11 @@ class PMSeatAndAdopt(unittest.TestCase):
     def test_agy_seat_and_successor_env_inject_auto_compact_override(self) -> None:
         c = make_ctx(self.tmp / "agy-compact-home", git=GitRepo(), clock=self.clock)
         with mock.patch.dict(os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "999999"}, clear=False):
-            self.assertEqual(successor_env("agy", ctx=c).get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "200000")
+            self.assertEqual(successor_env("agy", ctx=c).get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "150000")
             self.assertNotIn("AGY_CLI_AUTO_COMPACT_OVERRIDE", successor_env("claude", ctx=c))
             c.home.config.parent.mkdir(parents=True, exist_ok=True)
-            c.home.config.write_text(json.dumps({"pm": {"compact_tokens": 150000}}), encoding="utf-8")
-            self.assertEqual(successor_env("agy", ctx=c).get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "150000")
+            c.home.config.write_text(json.dumps({"pm": {"compact_tokens": 180000}}), encoding="utf-8")
+            self.assertEqual(successor_env("agy", ctx=c).get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "180000")
             c.home.config.write_text(json.dumps({"pm": {"compact": False}}), encoding="utf-8")
             self.assertNotIn("AGY_CLI_AUTO_COMPACT_OVERRIDE", successor_env("agy", ctx=c))
 

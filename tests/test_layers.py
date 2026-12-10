@@ -24,11 +24,11 @@ PMLIB = Path(__file__).resolve().parent.parent / "src" / "pmlib"
 # Bottom to top. A key is a module or a folder of pmlib, as a path without .py; the longest key that matches wins.
 LAYERS = {
     "__init__": 0, "errors": 0, "osutil": 0, "contracts": 0,
-    "config": 1, "context": 1, "home": 1, "store": 1, "gitrepo": 1, "procs": 1, "terminals": 1, "agents": 1,
+    "config": 1, "context": 1, "home": 1, "store": 1, "gitrepo": 1, "procs": 1, "terminals": 1, "agents": 1, "secrets": 1,
     "ledger": 2, "project": 2, "project/turn_reducer": 2, "caller": 2, "memory": 2,
     "messaging": 2,
     "events": 3, "workers": 3, "review": 3, "reactions": 3, "landing": 3, "manager": 3, "helpers": 3, "library": 3,
-    "homemove": 3, "discord": 3, "reports": 3, "nodes": 3, "quick": 3,
+    "homemove": 3, "discord": 3, "reports": 3, "nodes": 3, "quick": 3, "workbench": 3,
     "cli": 4, "commands": 4, "hooks": 4, "views": 4,
     "installer": 4, "rpc": 4, "__main__": 4,
     "compat": 4,  # the forwarding module behind `import pm`; it finds the package's modules at run time

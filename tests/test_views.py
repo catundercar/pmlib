@@ -108,7 +108,7 @@ class SplitHc(FakeHc):
             return self._ls_raw(all="--all" in args)
         return {}
 
-    def get_raw(self, term, *, errors=False):
+    def get_raw(self, term, *, errors=False, timeout=60):
         row = self.gets.get(term)
         return json.loads(json.dumps(row)) if row is not None else None
 
@@ -377,7 +377,7 @@ class ProjectView(ViewCase):
     def test_a_question_of_its_own_is_a_blocked_entry_with_quick_answers(self):
         repo = self.project_root(self.folder())
         blank = {f: None for f in ("owner", "workspace", "pane", "agent", "branch", "worktree", "base", "brief", "slug")}
-        args = type("A", (), {**blank, "title": "推到 GitHub 并装到 MBP", "repo": repo, "status": "blocked",
+        args = type("A", (), {**blank, "title": "推到 GitHub 并装到远端机", "repo": repo, "status": "blocked",
                               "note": "这一轮的改动还没推，现在做吗？", "option": ["推并装", " 先不 "]})
         task_id = quiet(ledger_cmd.cmd_new, args, ctx=self.ctx)
         self.assertEqual(load(self.ctx, task_id)["options"], ["推并装", "先不"])

@@ -131,7 +131,7 @@ class LaunchArgs(Policy):
     def test_launch_wrap(self):
         out = self.ctx.agents.launch_wrap("claude", ["claude", "--model", "opus", "--settings", "/a b/c.json"])
         quoted = osutil.shell_quote("/a b/c.json")
-        self.assertEqual(out, ["zsh", "-ic", f"my-claude --yes --model opus --settings {quoted}"])
+        self.assertEqual(out, ["zsh", "-ic", f"set +m; my-claude --yes --model opus --settings {quoted}"])
         self.assertEqual(self.ctx.agents.launch_wrap("codex", ["codex", "-p", "team-b"]),
                          ["codex", "-p", "team-b"])  # none set
         self.config({"codex": {"launcher": ["wrap", "--"]}})
@@ -872,14 +872,14 @@ class PmStateAndCliTests(unittest.TestCase):
         state = self.dash_state()
         by_proj = {p["project"]: p for p in state["pms"]}
         self.assertEqual(by_proj["p-claude"]["compact_tokens"], claude_compact_settings(ctx=self.ctx)["autoCompactWindow"])
-        self.assertEqual(by_proj["p-claude"]["compact_tokens"], 200_000)
+        self.assertEqual(by_proj["p-claude"]["compact_tokens"], 150_000)
         self.assertEqual(by_proj["p-codex"]["compact_tokens"], 220_000)
         self.assertIn("model_auto_compact_token_limit=220000", codex_pm_compact("codex", ["codex"], ctx=self.ctx))
         self.assertEqual(by_proj["p-pi"]["compact_tokens"], 220_000)
-        self.assertEqual(by_proj["p-agy"]["compact_tokens"], 200_000)
+        self.assertEqual(by_proj["p-agy"]["compact_tokens"], 150_000)
         self.assertEqual(
             launch_mod.pm_compact_env("agy", ctx=self.ctx),
-            {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "200000"},
+            {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "150000"},
         )
         self.assertEqual(launch_mod.pm_compact_env("claude", ctx=self.ctx), {})
 
@@ -1970,11 +1970,11 @@ class PiSessionsTests(unittest.TestCase):
 
     def test_pi_folder_encoding_preserves_dots_and_replaces_slashes(self):
         self.assertEqual(
-            pm_sessions.pi_folder("/Users/user/.dudu/quick/q-20261129-9042/work"),
-            "--Users-user-.dudu-quick-q-20261129-9042-work--",
+            pm_sessions.pi_folder("/Users/alice/.dudu/quick/q-20261129-9042/work"),
+            "--Users-alice-.dudu-quick-q-20261129-9042-work--",
         )
-        self.assertEqual(pm_sessions.pi_folder("/Users/user"), "--Users-user--")
-        self.assertEqual(pm_sessions.pi_folder(r"C:\Users\user\.dudu"), "--C--Users-user-.dudu--")
+        self.assertEqual(pm_sessions.pi_folder("/Users/alice"), "--Users-alice--")
+        self.assertEqual(pm_sessions.pi_folder(r"C:\Users\alice\.dudu"), "--C--Users-alice-.dudu--")
 
     def test_pi_turns_tool_pairing_thinking_context_and_pagination(self):
         path = self._write_pi([
@@ -2055,6 +2055,82 @@ class PiSessionsTests(unittest.TestCase):
         self.assertIsNone(self.sessions.transcript({"kind": "pi", "id": "missing-sid", "path": str(outside)}))
         self.assertIsNone(self.sessions.transcript({"kind": "pi", "path": str(outside)}))
         self.assertIsNone(self.sessions.transcript({"kind": "agy", "id": self.SID, "path": str(path)}))
+
+
+class AgyTranscriptFullPreferenceTests(unittest.TestCase):
+    CID = "16a64f7b-801e-4bdf-b781-6232f384c77d"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pm-agy-full-"))
+        self.agy_dir = self.tmp / ".agy"
+        self.logs = self.agy_dir / "brain" / self.CID / ".system_generated" / "logs"
+        self.logs.mkdir(parents=True)
+        self.agy = pm_sessions.AgySessions(agy_dir=self.agy_dir, home=str(self.tmp / "home"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_prefers_sibling_transcript_full_and_preserves_long_markdown_while_bounding_tool_output(self):
+        self.assertGreaterEqual(pm_sessions.BODY_MAX, 100_000)
+
+        long_md = "# Architecture\n\n" + "\n".join(
+            f"- Row {i:04d}: [spec_{i:04d}.md](file:///opt/specs/spec_{i:04d}.md) — detail payload {'x' * 60}"
+            for i in range(600)
+        )
+        self.assertGreater(len(long_md), 60_000)
+        huge_tool_out = "tool-line " * 1000
+
+        compact = self.logs / "transcript.jsonl"
+        full = self.logs / "transcript_full.jsonl"
+        compact.write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                            "created_at": "2026-12-07T09:00:00Z", "content": "Give me full spec"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "created_at": "2026-12-07T09:00:05Z", "content": "prefix\n<truncated 3075 bytes>\nsuffix"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        full.write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                            "created_at": "2026-12-07T09:00:00Z", "content": "Give me full spec"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "created_at": "2026-12-07T09:00:02Z",
+                            "tool_calls": [{"id": "tc-1", "name": "run_command", "args": {"CommandLine": '"cat big.log"'}}]}),
+                json.dumps({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                            "created_at": "2026-12-07T09:00:03Z", "tool_call_id": "tc-1", "content": huge_tool_out}),
+                json.dumps({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "created_at": "2026-12-07T09:00:05Z", "content": long_md}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Explicit compact path (dict and bare Path) upgrades to sibling transcript_full.jsonl.
+        self.assertEqual(self.agy.transcript({"kind": "agy", "id": self.CID, "path": str(compact)}), full.resolve())
+        self.assertEqual(self.agy.transcript(compact), full.resolve())
+        self.assertEqual(self.agy.transcript({"kind": "agy", "id": self.CID}), full.resolve())
+
+        turns = self.agy.turns({"kind": "agy", "id": self.CID, "path": str(compact)}, limit=50)
+        tool_items = [it for it in turns.items if it.get("type") == "tool"]
+        text_items = [it for it in turns.items if it.get("type") == "text"]
+        self.assertEqual(len(tool_items), 1)
+        self.assertLessEqual(len(tool_items[0]["output"]), pm_sessions.SUMMARY_MAX)
+        self.assertEqual(len(text_items), 1)
+        self.assertEqual(text_items[0]["text"], long_md)
+        self.assertNotIn("<truncated", text_items[0]["text"])
+
+        # Empty transcript_full.jsonl falls back to non-empty transcript.jsonl.
+        full.write_text("", encoding="utf-8")
+        self.assertEqual(self.agy.transcript({"kind": "agy", "id": self.CID, "path": str(compact)}), compact.resolve())
+        self.assertEqual(self.agy.transcript({"kind": "agy", "id": self.CID}), compact.resolve())
+
+        # Symlink escaping agy_dir is rejected and falls back safely to compact transcript.jsonl.
+        outside = self.tmp / "outside.jsonl"
+        outside.write_text('{"type":"PLANNER_RESPONSE","content":"secret"}\n', encoding="utf-8")
+        full.unlink()
+        full.symlink_to(outside)
+        self.assertEqual(self.agy.transcript({"kind": "agy", "id": self.CID, "path": str(compact)}), compact.resolve())
 
 
 if __name__ == "__main__":

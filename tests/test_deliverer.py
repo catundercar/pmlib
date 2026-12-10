@@ -108,7 +108,7 @@ class _EventsFakeHc(FakeHc):
         self.on_get = None
         self.waiter_override = None
 
-    def get_raw(self, term: str, *, errors: bool = False):
+    def get_raw(self, term: str, *, errors: bool = False, timeout: float = 60):
         key = term[3:] if term.startswith("hc:") else term
         self.hc_calls.append(("get", key))
         if self.on_get is not None:
@@ -128,7 +128,7 @@ class _EventsFakeHc(FakeHc):
             return seen.pop(0) if len(seen) > 1 else seen[0]
         if seen is not None:
             return seen
-        return super().get_raw(term, errors=errors)
+        return super().get_raw(term, errors=errors, timeout=timeout)
 
     def send(self, term: str, text: str, *, if_state: str | None = None, timeout: float = 180, errors: bool = False):
         key = term[3:] if term.startswith("hc:") else term
@@ -208,6 +208,9 @@ class Events(unittest.TestCase):
         self.pane = "hc:t20"
         self.extra_env: dict[str, str] = {}
         self.holds: tuple = ()
+        cfg_path = make_ctx(self.base).home.config
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"delivery": {"coalesce_seconds": 0, "passive_confirmations": False}}), encoding="utf-8")
         self.register()
         self.be("hc:t20")
 
@@ -1291,7 +1294,7 @@ class TaskDependencies(unittest.TestCase):
 
         a_id, _ = self.new_task(
             "Landable A", status="review", slug="land-a", branch="dev/feat", worktree=str(wt),
-            plan=["Implement @work", "Merge into main @merge", "Install on MBP @custom"],
+            plan=["Implement @work", "Merge into main @merge", "Install on remote-a @custom"],
         )
         x_id, _ = self.new_task("After Land X", status="proposed", slug="after-x",
                                 brief="/tmp/after-x.md", depends_on=[a_id])
@@ -1308,7 +1311,7 @@ class TaskDependencies(unittest.TestCase):
         self.assertIn("landed", deps_evs[0]["text"])
 
         # Finishing post-merge steps (status=done) must NOT fire a duplicate event
-        self.update_task(a_id, status="done", note="installed on MBP")
+        self.update_task(a_id, status="done", note="installed on remote-a")
         deps_evs2 = [e for e in Conversation(self.ctx, self.repo).events()
                      if e.get("type") == "event" and e.get("source") == "deps"]
         self.assertEqual(len(deps_evs2), 1)
@@ -1443,7 +1446,7 @@ class TaskDependencies(unittest.TestCase):
             clock=self.clock,
         )
         c = self._make_ctx(hc=hc)
-        Deliverer(c, self.repo, settle=0).look(FakeChangeWaiter(), {})
+        Deliverer(c, self.repo, settle=0, coalesce_seconds=0).look(FakeChangeWaiter(), {})
 
         self.assertEqual(len(hc.sent), 1)
         self.assertIn("[deps pm.py]", hc.sent[0][1])

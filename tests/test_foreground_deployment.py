@@ -397,7 +397,7 @@ class ForegroundDeployment(unittest.TestCase):
         self.make_tui()
         self.ctx.store.append_event(PROJECT, {"type":"thread", "task":"task-1", "status":"review", "source":"worker",
                                               "by":"worker-a","text":"status=review","at":self.ctx.clock.now_sec()})
-        delivery = Deliverer(self.ctx, self.repo, slug=PROJECT, settle=0)
+        delivery = Deliverer(self.ctx, self.repo, slug=PROJECT, settle=0, coalesce_seconds=0)
         tracker = TurnTracker(self.ctx, PROJECT)
         with patch.object(type(tracker.pm_mailbox), "enqueue", side_effect=OSError("unavailable")):
             with self.assertRaises(OSError):

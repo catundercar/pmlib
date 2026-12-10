@@ -141,6 +141,7 @@ def build_state_fixture(*, operations=False) -> dict:
             "agent": "claude",
             "archived": None,
             "advisor": {"profile": "hard", "max_calls": 3},
+            "approval_policy": {"allow": [{"action": "git_push_ff", "remote": "origin", "branch": "main"}]},
             "helpers": [{
                 "name": "probe",
                 "terminal": "t11",
@@ -543,9 +544,9 @@ class ContractsTest(unittest.TestCase):
             self.assertNotIn("operations", pm)
             self.assertNotIn("operation_claims", pm)
         fields = set(("name project display_name slug space_id space_name repo folders pane runtime repo_ok status "
-                      "title agent archived task_archive archived_count archived_tasks advisor compact_tokens "
-                      "conversation worktrees context_tokens receipts helpers turn turn2 supervised undelivered "
-                      "counts lost").split())
+                      "title agent archived task_archive archived_count archived_tasks advisor approval_policy "
+                      "compact_tokens conversation worktrees context_tokens receipts helpers turn turn2 supervised "
+                      "undelivered counts lost").split())
         self.assertTrue(all(pm.keys() <= fields for pm in plain["pms"]))
         self.assertTrue(any(pm.keys() - fields for pm in extended["pms"]))
         example = next(pm["operations"] for pm in extended["pms"] if pm["operations"])
@@ -579,7 +580,7 @@ class ContractsTest(unittest.TestCase):
         self.assertEqual(by_name["pm-alpha"]["worktrees"], "/workspace/worktrees/alpha")
         self.assertEqual(by_name["pm-notes"]["folders"], [])
         self.assertEqual(by_name["pm-notes"]["worktrees"], "")
-        self.assertTrue({"advisor", "task_archive"}.issubset(live["capabilities"]))
+        self.assertTrue({"advisor", "task_archive", "approval_policy"}.issubset(live["capabilities"]))
         self.assertEqual(live["advisor"], {"profile": "deep", "max_calls": 2})
         self.assertTrue(any(p["name"] == "deep" for p in live["profiles"]))
         self.assertEqual(
@@ -589,6 +590,14 @@ class ContractsTest(unittest.TestCase):
         self.assertEqual(
             by_name["pm-notes"]["advisor"],
             {"profile": "deep", "max_calls": 2, "source": "global", "override": None},
+        )
+        self.assertEqual(
+            by_name["pm-alpha"]["approval_policy"],
+            {"source": "project", "allow": [{"action": "git_push_ff", "remote": "origin", "branch": "main"}]},
+        )
+        self.assertEqual(
+            by_name["pm-notes"]["approval_policy"],
+            {"source": "default", "allow": []},
         )
         self.assertEqual(len(live["quick_sessions"]), 1)
         self.assertEqual(live["quick_sessions"][0]["id"], "q-20261128-a1b2")
@@ -608,7 +617,12 @@ class ContractsTest(unittest.TestCase):
         # Alpha worker: $4.50 read discount - $1.00 write surcharge = $3.50; PM adds $0.45; agy/codex/pi add positive read savings
         alpha_kpi = live["projects"]["alpha"]["ranges"]["today"]["kpi"]
         self.assertGreater(alpha_kpi["cache_savings_usd"], 3.9)
+        self.assertEqual(alpha_kpi["estimated_cost_usd"], alpha_kpi["cost_usd"])
+        self.assertGreater(alpha_kpi["weighted_tokens"], 0)
+        self.assertLess(alpha_kpi["weighted_tokens"], alpha_kpi["total_tokens"])
         today = live["projects"]["alpha"]["ranges"]["today"]
+        self.assertEqual(alpha_kpi["weighted_tokens"], sum(a["weighted_tokens"] for a in today["by_agent"]))
+        self.assertEqual(alpha_kpi["pm_weighted_tokens"], today["pm"]["weighted_tokens"])
         self.assertEqual(sum(b["advisor_tokens"] for b in today["buckets"]), 300)
         self.assertGreater(sum(b["advisor_cost"] for b in today["buckets"]), 0)
         self.assertEqual(sum(r["total_tokens"] for r in today["by_model"] if r["is_advisor"]), 300)
@@ -690,6 +704,22 @@ class ContractsTest(unittest.TestCase):
         neg_save["projects"]["alpha"]["ranges"]["today"]["kpi"]["cache_savings_usd"] = -0.25
         self.assertTrue(any("cache_savings_usd" in err for err in validate_contract("tokens", neg_save)))
 
+        # Verify v1 backward compatibility when optional weighted_tokens / estimated_cost_usd are omitted
+        legacy_tokens = json.loads(json.dumps(tokens_doc))
+        for proj in legacy_tokens["projects"].values():
+            for sl in proj["ranges"].values():
+                for k in ("weighted_tokens", "estimated_cost_usd", "pm_weighted_tokens", "pm_estimated_cost_usd"):
+                    sl["kpi"].pop(k, None)
+                    sl["pm"].pop(k, None)
+                for pba in sl["pm"]["by_agent"].values():
+                    for k in ("weighted_tokens", "estimated_cost_usd"):
+                        pba.pop(k, None)
+                for coll in (sl["buckets"], sl["by_model"], sl["by_task"], sl["by_agent"]):
+                    for row in coll:
+                        for k in ("weighted_tokens", "estimated_cost_usd", "pm_weighted_tokens", "pm_estimated_cost_usd"):
+                            row.pop(k, None)
+        self.assertEqual(validate_contract("tokens", legacy_tokens), [])
+
         remote_doc = load_fixture("remote-states")
         bare_map = dict(remote_doc["states"])
         self.assertTrue(validate_contract("remote-states", bare_map))
@@ -711,7 +741,23 @@ class ContractsTest(unittest.TestCase):
         no_quick.pop("profiles", None)
         for pm in no_quick["pms"]:
             pm.pop("advisor", None)
+            pm.pop("approval_policy", None)
         self.assertEqual(validate_contract("state", no_quick), [])
+
+        # Verify v1 backward compatibility when legacy quick_sessions omit project_slug / project_name / last_activity_ms
+        legacy_quick = json.loads(json.dumps(state_doc))
+        for q in legacy_quick["quick_sessions"]:
+            q.pop("project_slug", None)
+            q.pop("project_name", None)
+            q.pop("last_activity_ms", None)
+        self.assertEqual(validate_contract("state", legacy_quick), [])
+
+        # Verify project-linked quick session validates cleanly against state schema
+        linked_quick = json.loads(json.dumps(state_doc))
+        linked_quick["quick_sessions"][0]["project_slug"] = "alpha"
+        linked_quick["quick_sessions"][0]["project_name"] = "Alpha App"
+        linked_quick["quick_sessions"][0]["last_activity_ms"] = linked_quick["quick_sessions"][0]["last_active_ms"]
+        self.assertEqual(validate_contract("state", linked_quick), [])
 
         # Verify invalid advisor source / max_calls are rejected by state schema
         bad_adv = json.loads(json.dumps(state_doc))
@@ -720,6 +766,43 @@ class ContractsTest(unittest.TestCase):
         bad_adv_cap = json.loads(json.dumps(state_doc))
         bad_adv_cap["advisor"]["max_calls"] = 0
         self.assertTrue(any("max_calls" in err for err in validate_contract("state", bad_adv_cap)))
+
+        # Verify invalid approval_policy fields are rejected by state schema
+        bad_pol_src = json.loads(json.dumps(state_doc))
+        bad_pol_src["pms"][0]["approval_policy"]["source"] = "custom"
+        self.assertTrue(any("source" in err for err in validate_contract("state", bad_pol_src)))
+        bad_pol_act = json.loads(json.dumps(state_doc))
+        bad_pol_act["pms"][0]["approval_policy"]["allow"][0]["action"] = "git_push_force"
+        self.assertTrue(any("action" in err for err in validate_contract("state", bad_pol_act)))
+        bad_pol_extra = json.loads(json.dumps(state_doc))
+        bad_pol_extra["pms"][0]["approval_policy"]["allow"][0]["force"] = True
+        self.assertTrue(any("force" in err for err in validate_contract("state", bad_pol_extra)))
+
+        # Verify optional provider_catalog validates cleanly and rejects sensitive extra fields
+        with_cat = json.loads(json.dumps(state_doc))
+        with_cat["provider_catalog"] = {
+            "labels": {"agy": "Antigravity", "codex": "My Codex"},
+            "agents": [
+                {
+                    "kind": "mine",
+                    "label": "Mine CLI",
+                    "primary": True,
+                    "models": [{"value": "mine-v1", "label": "Mine v1"}],
+                },
+            ],
+            "profiles": [
+                {"name": "fast-codex", "label": "Fast Codex", "kind": "codex", "model": "gpt-5-codex", "effort": "medium"},
+            ],
+        }
+        self.assertEqual(validate_contract("state", with_cat), [])
+
+        bad_cat_agent = json.loads(json.dumps(with_cat))
+        bad_cat_agent["provider_catalog"]["agents"][0]["argv"] = ["mine"]
+        self.assertTrue(any("argv" in err for err in validate_contract("state", bad_cat_agent)))
+
+        bad_cat_profile = json.loads(json.dumps(with_cat))
+        bad_cat_profile["provider_catalog"]["profiles"][0]["api_key"] = "redacted"
+        self.assertTrue(any("api_key" in err for err in validate_contract("state", bad_cat_profile)))
 
         # Verify schemas themselves parse cleanly
         for name in ("state", "tokens", "remote-states"):

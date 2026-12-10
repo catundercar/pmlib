@@ -53,7 +53,7 @@ from pmlib.workers import (  # noqa: E402
     reattach as workers_reattach,
     sessions as workers_sessions,
 )
-from test_screen import CODEX_HOOK_REVIEW, CODEX_SUBDIRECTORY_TRUST  # noqa: E402
+from test_screen import AGY_STARTUP, CODEX_HOOK_REVIEW, CODEX_SUBDIRECTORY_TRUST  # noqa: E402
 from pmlib.workers.remote import RemotePrep, record_remote_worker  # noqa: E402
 from pmlib.workers.send import is_trusted_dir  # noqa: E402
 from pmlib.workers.service import Workers  # noqa: E402
@@ -155,7 +155,7 @@ class _FrameHc(FakeHc):
     def _frame(self):
         return self._frames[min(self._look, len(self._frames) - 1)]
 
-    def get_raw(self, term: str, *, errors: bool = False):
+    def get_raw(self, term: str, *, errors: bool = False, timeout: float = 60):
         status, _ = self._frame()
         return {"address": term, "id": term, "state": "live", "status": status, "status_ms": self._look if status else 0}
 
@@ -239,7 +239,7 @@ class _ScriptedDispatchHc(FakeHc):
         self._record(*cmd)
         return self._dispatch_raw(*cmd)
 
-    def get_raw(self, term: str, *, errors: bool = False):
+    def get_raw(self, term: str, *, errors: bool = False, timeout: float = 60):
         self._record("get", term)
         return self._dispatch_raw("get", term)
 
@@ -387,7 +387,7 @@ class Commands(unittest.TestCase):
         terminal = {"state": "live", "cwd": str(tree / "src")}
 
         class _OwnHc(FakeHc):
-            def get_raw(self, term, *, errors=False):
+            def get_raw(self, term, *, errors=False, timeout=60):
                 calls.append("get")
                 return {**terminal, "address": term}
 
@@ -483,9 +483,14 @@ class Commands(unittest.TestCase):
             ["codex", "-c", "check_for_update_on_startup=false", "-m", "m", "-c", 'model_reasoning_effort="high"'],
         )
         a.kind, a.effort = "claude", "xhigh"
-        self.assertEqual(w.worker_argv(a), ["claude", "--model", "m", "--effort", "xhigh"])
+        cl_xhigh = w.worker_argv(a)
+        self.assertEqual(cl_xhigh[:-2], ["claude", "--model", "m", "--effort", "xhigh"])
+        self.assertEqual(cl_xhigh[-2], "--settings")
+        self.assertTrue(Path(cl_xhigh[-1]).is_file())
         a.effort = ""
-        self.assertEqual(w.worker_argv(a), ["claude", "--model", "m"])  # no effort given: no --effort
+        cl_plain = w.worker_argv(a)
+        self.assertEqual(cl_plain[:-2], ["claude", "--model", "m"])  # no effort given: no --effort
+        self.assertEqual(cl_plain[-2], "--settings")
         a.effort = "high"
         a.kind = "pi"
         self.assertEqual(w.worker_argv(a), ["pi", "--model", "m", "--thinking", "high"])
@@ -538,6 +543,7 @@ class SendBrief(unittest.TestCase):
 
     tree = str(Path.home() / ".herdr" / "worktrees" / "app" / "dev-x")
     idle = {"app": "claude-code", "state": "idle"}
+    agy_idle = {"app": "agy", "state": "idle"}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pm-send-brief-")
@@ -581,7 +587,7 @@ class SendBrief(unittest.TestCase):
         seen = []
 
         class _NoStatusHc(FakeHc):
-            def get_raw(self, term, *, errors=False):
+            def get_raw(self, term, *, errors=False, timeout=60):
                 return {"address": term, "state": "live"}
 
             def send(self, term, text, *, if_state=None, timeout=180, errors=False):
@@ -593,13 +599,99 @@ class SendBrief(unittest.TestCase):
         self.assertEqual(seen, ["sent"])
 
     def test_a_trust_dialog_for_its_own_worktree_is_confirmed_then_the_brief_sent(self):
-        ctx, seen = self._frame_ctx([(None, CLAUDE_TRUST), (None, CLAUDE_TRUST), (None, ""), (self.idle, "❯ ")])
+        prompt = CLAUDE_TRUST.replace("/Users/me/.herdr/worktrees/app/dev-x", self.tree)
+        ctx, seen = self._frame_ctx([(None, prompt), (None, prompt), (None, ""), (self.idle, "❯ ")])
         self.assertTrue(Workers(ctx).send_when_ready("t9", "brief", tries=30, pause=2, strict=True, trust=self.tree))
         self.assertEqual(seen, [["down", "enter"], "sent"])
 
+    def test_agy_checks_displayed_worktree_and_waits_for_the_menu_to_clear(self):
+        directory = str(self.root / "repo-a" / "task-1")
+        screen = AGY_STARTUP.format(directory=directory)
+        ctx, sent = self._frame_ctx([(None, screen), (None, screen), (None, screen), (self.agy_idle, "")],
+                                    git=GitRepo(worktree_base=self.root / "repo-a"))
+        ctx.store.change_task("task-1", lambda _: {
+            "id": "task-1", "status": "in_progress", "pane": "hc:t9",
+            "worktree": directory, "project_slug": "project-a",
+        })
+        self.assertEqual(screen_mod.classify_stuck_screen(screen)["kind"], "trust")
+        self.assertTrue(Workers(ctx).deliver_ready_for_task(
+            "t9", "brief", trust=directory, kind="agy", task_id="task-1"))
+        self.assertEqual(sent, [["enter"], "sent"])
+
+    def test_agy_confirms_matching_in_place_and_holds_mismatched_and_modified_menus_even_when_idle(self):
+        tree = str(self.root / "worktrees" / "repo-a" / "task-1")
+        repo = str(self.root / "repo-a")
+        # Active --here (in_place) task matching the displayed directory is confirmed.
+        ctx_ok, sent_ok = self._frame_ctx(
+            [(self.agy_idle, AGY_STARTUP.format(directory=repo)),
+             (self.agy_idle, AGY_STARTUP.format(directory=repo)),
+             (self.agy_idle, "")],
+            git=GitRepo(worktree_base=self.root / "worktrees"),
+        )
+        ctx_ok.store.change_task("task-1", lambda _: {
+            "id": "task-1", "status": "in_progress", "pane": "hc:t9", "project_slug": "project-a",
+            "worktree": "", "in_place": repo,
+        })
+        self.assertTrue(Workers(ctx_ok).deliver_ready_for_task(
+            "t9", "brief", task_id="task-1", kind="agy", trust=repo))
+        self.assertEqual(ctx_ok.store.task("task-1")["status"], "in_progress")
+        self.assertEqual(sent_ok, [["enter"], "sent"])
+
+        # Mismatched directory or modified permission menu is still held for a person.
+        for trust, displayed, permission in ((tree, repo, False), (repo, tree, False), (tree, tree, True)):
+            with self.subTest(trust=trust, displayed=displayed, permission=permission):
+                screen = AGY_STARTUP.format(directory=displayed)
+                if permission:
+                    screen = screen.replace("> Yes, I trust this folder", "> Allow this command")
+                ctx, sent = self._frame_ctx([(self.agy_idle, screen)], git=GitRepo(worktree_base=self.root / "worktrees"))
+                ctx.store.change_task("task-1", lambda _: {
+                    "id": "task-1", "status": "in_progress", "pane": "hc:t9", "project_slug": "project-a",
+                    "worktree": tree if trust == tree else "", "in_place": repo if trust == repo else "",
+                })
+                self.assertFalse(Workers(ctx).deliver_ready_for_task(
+                    "t9", "brief", task_id="task-1", kind="agy", trust=trust))
+                self.assertEqual(ctx.store.task("task-1")["status"], "blocked")
+                self.assertEqual(sent, [])
+                self.assertTrue(ctx.store.all_events("project-a")[-1]["wake"])
+
+    def test_agy_blocks_wrong_legacy_folder_and_truncated_native_menu(self):
+        tree = str(self.root / "repo-a" / "task-1")
+        modern = AGY_STARTUP.format(directory=tree)
+        old = "Accessing workspace: /other/repo-a\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit"
+        for screen in (old, modern.split("↑/↓")[0], modern.replace("↑/↓ Navigate · enter Confirm", "")):
+            with self.subTest(screen=screen):
+                ctx, sent = self._frame_ctx([(self.agy_idle, screen)], git=GitRepo(worktree_base=self.root))
+                ctx.store.change_task("task-1", lambda _: {
+                    "id": "task-1", "status": "in_progress", "pane": "hc:t9",
+                    "worktree": tree, "project_slug": "project-a",
+                })
+                self.assertFalse(Workers(ctx).deliver_ready_for_task(
+                    "t9", "brief", task_id="task-1", kind="agy", trust=tree))
+                self.assertEqual(sent, [])
+                self.assertEqual(ctx.store.task("task-1")["status"], "blocked")
+                self.assertTrue(ctx.store.all_events("project-a")[-1]["wake"])
+
+    def test_agy_cannot_approve_a_replaced_workers_dialog(self):
+        directory = str(self.root / "worktrees" / "repo-a" / "task-1")
+        screen = AGY_STARTUP.format(directory=directory)
+        ctx, sent = self._frame_ctx([(self.agy_idle, screen)], git=GitRepo(worktree_base=self.root / "worktrees"))
+        ctx.store.change_task("task-1", lambda _: {
+            "id": "task-1", "status": "in_progress", "pane": "hc:t2", "worktree": directory,
+        })
+        self.assertFalse(Workers(ctx).deliver_ready_for_task(
+            "t9", "brief", task_id="task-1", kind="agy", trust=directory))
+        self.assertEqual(sent, [])
+        self.assertEqual(ctx.store.task("task-1")["status"], "in_progress")
+
+    def _codex_trust_for_tree(self):
+        return CODEX_SUBDIRECTORY_TRUST.replace(
+            "/home/dev/.herdr/worktrees/pmlib/sync-pmlib-9fd092e", self.tree,
+        ).replace("/home/dev/project/repos/pmlib", self.tree)
+
     def test_codex_brief_can_open_folder_trust_before_its_turn_starts(self):
+        codex_trust = self._codex_trust_for_tree()
         ctx, seen = self._frame_ctx([
-            (None, ""), (None, "› Ask Codex"), (None, CODEX_SUBDIRECTORY_TRUST),
+            (None, ""), (None, "› Ask Codex"), (None, codex_trust),
             (None, "› Ask Codex"), ({"state": "working"}, "Working"),
         ])
         with mock.patch.object(ctx.hc, "send", return_value={"started": None, "status": None}) as send:
@@ -610,8 +702,9 @@ class SendBrief(unittest.TestCase):
         self.assertEqual(seen, [["enter"]])
 
     def test_codex_retries_a_brief_consumed_by_trust_on_return_to_idle(self):
+        codex_trust = self._codex_trust_for_tree()
         ctx, seen = self._frame_ctx([
-            (None, ""), (None, "› Ask Codex"), (None, CODEX_SUBDIRECTORY_TRUST), (self.idle, "› Ask Codex"),
+            (None, ""), (None, "› Ask Codex"), (None, codex_trust), (self.idle, "› Ask Codex"),
         ])
         with mock.patch.object(ctx.hc, "send", side_effect=[{"started": None}, {"started": True}]) as send:
             self.assertTrue(Workers(ctx).send_when_ready(
@@ -622,10 +715,11 @@ class SendBrief(unittest.TestCase):
 
     def test_codex_retries_once_when_trust_returns_to_a_stateless_composer(self):
         composer = "› Ask Codex to do anything\n  ? for shortcuts  /work"
+        codex_trust = self._codex_trust_for_tree()
         for receipt, success in ((True, True), (None, False)):
             with self.subTest(second_receipt=receipt):
                 ctx, keys = self._frame_ctx([
-                    (None, ""), (None, composer), (None, CODEX_SUBDIRECTORY_TRUST),
+                    (None, ""), (None, composer), (None, codex_trust),
                     (None, composer if success else "›\n  ? for shortcuts  /work"),
                 ])
                 with mock.patch.object(ctx.hc, "send", side_effect=[{"started": None}, {"started": receipt}]) as send:
@@ -636,11 +730,12 @@ class SendBrief(unittest.TestCase):
                 self.assertEqual(send.call_count, 2)
 
     def test_post_trust_stateless_retry_leaves_chat_history_and_drafts_alone(self):
+        codex_trust = self._codex_trust_for_tree()
         for screen, has_draft in (("› Ask Codex\nLater output", False),
                                   ("› Ask Codex about this draft", False), ("› Ask Codex", True)):
             with self.subTest(screen=screen, draft=has_draft):
                 ctx, keys = self._frame_ctx([
-                    (None, ""), (None, "› Ask Codex"), (None, CODEX_SUBDIRECTORY_TRUST), (None, screen),
+                    (None, ""), (None, "› Ask Codex"), (None, codex_trust), (None, screen),
                 ])
                 raw = ctx.hc.get_raw
                 with mock.patch.object(ctx.hc, "get_raw", side_effect=lambda *a, **kw: {
@@ -838,9 +933,19 @@ class Profiles(unittest.TestCase):
         a = type("A", (), {"kind": None, "model": None, "effort": None, **given})
         return ctx.agents.resolve_worker(a)
 
+    def _strip_claude_settings(self, argv):
+        argv = list(argv)
+        if argv[:1] == ["claude"]:
+            self.assertIn("--settings", argv)
+            idx = argv.index("--settings")
+            settings_data = json.loads(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+            self.assertEqual(settings_data["permissions"]["deny"], list(reads_mod.SECRET_DENY_READS))
+            del argv[idx:idx + 2]
+        return argv
+
     def _worker_argv(self, a):
         ctx = self._cur_ctx or self._fresh_ctx()
-        return Workers(ctx).worker_argv(a)
+        return self._strip_claude_settings(Workers(ctx).worker_argv(a))
 
     def test_without_a_profile_the_command_is_as_before(self):
         a = self.worker()
@@ -944,7 +1049,7 @@ class Profiles(unittest.TestCase):
         return dispatch, hc.raw_calls, hc.states, ctx, trees
 
     def started(self, calls):
-        return [c[c.index("--") + 1:] for c in calls if c[0] == "run"]
+        return [tuple(self._strip_claude_settings(c[c.index("--") + 1:])) for c in calls if c[0] == "run"]
 
     def escalate(self, ctx, task_id, **given):
         a = argparse.Namespace(**{
@@ -1091,7 +1196,10 @@ class Profiles(unittest.TestCase):
             ("blocked", "advisor", "w1:p0", {"workspace": "w2", "pane": "w2:p1"}),
         )
         start = [c for c in calls if c[:2] == ("agent", "start")]
-        self.assertEqual(start[-1][start[-1].index("--") + 1:], ("--model", "opus", "--effort", "xhigh", "--advisor", "fable"))
+        self.assertEqual(
+            tuple(self._strip_claude_settings(["claude", *start[-1][start[-1].index("--") + 1:]])[1:]),
+            ("--model", "opus", "--effort", "xhigh", "--advisor", "fable"),
+        )
         running.add("w2:p1")
         out = dispatch(advisor="none")  # again, without the advisor: the same task, worktree and pane
         self.assertEqual(out.split()[0], task["id"])
@@ -1220,7 +1328,10 @@ class Profiles(unittest.TestCase):
             profiles_mod.WorkerSpec.from_args(argparse.Namespace(kind=None, model=None, effort=None)),
             {"worker": {"profile": "standard"}},
         )
-        self.assertEqual(Workers(ctx).worker_argv(r), ["claude", "--model", "fable", "--fallback-model", "sonnet"])
+        self.assertEqual(
+            self._strip_claude_settings(Workers(ctx).worker_argv(r)),
+            ["claude", "--model", "fable", "--fallback-model", "sonnet"],
+        )
         r, _ = Reviews(ctx).reviewer_spec(
             profiles_mod.WorkerSpec.from_args(argparse.Namespace(kind=None, model="claude-fable-5-2", effort=None)),
             {},
@@ -1341,7 +1452,10 @@ class Profiles(unittest.TestCase):
         out = self.escalate(ctx, task_id, why="两轮评审未过")
         self.assertNotIn("exit:", out)
         run = self.run_of(calls, "t2")
-        self.assertEqual(run[run.index("--") + 1:], ("claude", "--model", "opus", "--effort", "xhigh", "--advisor", "fable"))
+        self.assertEqual(
+            tuple(self._strip_claude_settings(run[run.index("--") + 1:])),
+            ("claude", "--model", "opus", "--effort", "xhigh", "--advisor", "fable"),
+        )
         self.assertEqual((run[run.index("--cwd") + 1], run[run.index("--name") + 1]), (task["worktree"], "w-hard"))
         self.assertEqual([p.name for p in (trees / "app").iterdir()], ["dev-p"])  # no second worktree
         self.assertIn(("kill", "t1"), calls)
@@ -1667,7 +1781,10 @@ class Profiles(unittest.TestCase):
         self.assertEqual((tab[tab.index("--workspace") + 1], tab[tab.index("--cwd") + 1]), ("w2", tree))
         start = next(c for c in calls if c[:2] == ("agent", "start"))
         self.assertEqual(start[2:start.index("--", 3)], ("w-hard", "--kind", "claude", "--pane", "w2:p3"))
-        self.assertEqual(start[start.index("--", 3) + 1:], ("--model", "opus", "--effort", "xhigh", "--advisor", "fable"))
+        self.assertEqual(
+            tuple(self._strip_claude_settings(["claude", *start[start.index("--", 3) + 1:]])[1:]),
+            ("--model", "opus", "--effort", "xhigh", "--advisor", "fable"),
+        )
         self.assertTrue(any(c[:3] == ("agent", "prompt", "w-hard") for c in calls))
         self.assertIn(("pane", "close", "w2:p1"), calls)
         task = ledger.load("tui-e")
@@ -1727,15 +1844,24 @@ class OutsideReads(unittest.TestCase):
         self.assertNotIn("--add-dir", argv)  # --add-dir would let the worker write there too
         given = argv[argv.index("--settings") + 1]
         permissions = json.loads(Path(given).read_text())["permissions"]
-        self.assertEqual(set(permissions), {"allow", "blockReadsExemptPaths"})
-        # A folder with all below it, a single file as it is; "//" starts an absolute path in a rule (never `\`).
+        self.assertEqual(set(permissions), {"allow", "deny", "blockReadsExemptPaths"})
         self.assertEqual(
-            permissions["allow"],
-            [f"Read(//{Path(p).as_posix().lstrip('/')}/**)" if Path(p).is_dir()
-             else f"Read(//{Path(p).as_posix().lstrip('/')})"
-             for p in permissions["blockReadsExemptPaths"]],
+            permissions["deny"],
+            list(reads_mod.SECRET_DENY_READS),
         )
-        self.assertTrue(all(rule.startswith("Read(//") and "\\" not in rule for rule in permissions["allow"]))
+        # A folder with all below it, a single file as it is; "//" starts an absolute path in a rule (never `\`).
+        expected_allow = [
+            f"Read(//{Path(p).as_posix().lstrip('/')}/**)" if Path(p).is_dir()
+            else f"Read(//{Path(p).as_posix().lstrip('/')})"
+            for p in permissions["blockReadsExemptPaths"]
+        ] + ["Read(**/.env.example)"]
+        self.assertEqual(permissions["allow"], expected_allow)
+        self.assertTrue(
+            all(
+                (rule.startswith("Read(//") or rule == "Read(**/.env.example)") and "\\" not in rule
+                for rule in permissions["allow"]
+            )
+        )
         return permissions["blockReadsExemptPaths"]
 
     def test_dispatch_lets_a_claude_worker_read_the_brief_and_the_docs(self):
@@ -1938,13 +2064,13 @@ class _HcDispatchBase(unittest.TestCase):
                 self.terminals[addr] = row
                 return dict(row)
 
-            def get_raw(self, term, *, errors=False):
+            def get_raw(self, term, *, errors=False, timeout=60):
                 test_case = self._owner
                 if term in test_case.extra_terms:
                     return dict(test_case.extra_terms[term])
                 if term == "t1":
                     return {"address": "t1", "state": "live", "labels": {"herdr.space": "sp1", "pm": "proj"}}
-                return super().get_raw(term, errors=errors)
+                return super().get_raw(term, errors=errors, timeout=timeout)
 
             def label(self, term, *pairs, errors=False):
                 self._owner.labels.append((term, *pairs))
@@ -2504,6 +2630,10 @@ class ThinDispatchAskTests(unittest.TestCase):
             )
 
 
+if __name__ == "__main__":
+    unittest.main()
+
+
 def _agy_menu_at_width(directory: str, width: int, *, cursor_on_yes: bool = True, status: str = "") -> str:
     """Agy 1.5.24+'s workspace trust menu as a pane `width` columns wide shows it (hc read rows)."""
     path_rows = [directory[i:i + width] for i in range(0, len(directory), width)]
@@ -2606,11 +2736,22 @@ class AgyManagedWorktreeTrust(unittest.TestCase):
                 self.assertEqual(len(sent), 1, out)
                 self.assertEqual(task["status"], "in_progress", out)
 
-    def test_in_place_other_folder_no_cursor_and_permission_menus_are_held(self):
+    def test_in_place_linked_folder_is_confirmed_and_pretrusted(self):
+        out, pressed, sent, task = self._dispatch(
+            lambda cwd: [_agy_menu_at_width(cwd, 60, status="auto · Gemini 4 Neon · high")],
+            folder="repo-b", here=True,
+        )
+        self.assertEqual(task["in_place"], str(self.repo_b), out)
+        self.assertEqual(pressed, [["enter"]], out)
+        self.assertEqual(len(sent), 1, out)
+        self.assertEqual(task["status"], "in_progress", out)
+
+    def test_other_folder_no_cursor_and_permission_menus_are_held(self):
         own = lambda folder: str(self.trees / folder / self.branch.replace("/", "-"))  # noqa: E731
         cases = (
-            ("--here in a linked folder", {"folder": "repo-b", "here": True}, lambda cwd: _agy_menu_at_width(cwd, 60)),
             ("the other folder's worktree", {"folder": "repo-b"}, lambda cwd: _agy_menu_at_width(own("repo-a"), 60)),
+            ("the other linked folder under --here", {"folder": "repo-b", "here": True},
+             lambda cwd: _agy_menu_at_width(str(self.repo_a), 60)),
             ("cursor moved to No", {"folder": "repo-b"}, lambda cwd: _agy_menu_at_width(cwd, 60, cursor_on_yes=False)),
             ("a permission menu", {"folder": "repo-b"},
              lambda cwd: _agy_menu_at_width(cwd, 60).replace("> Yes, I trust this folder", "> Allow this command")),
@@ -2624,7 +2765,3 @@ class AgyManagedWorktreeTrust(unittest.TestCase):
                 self.assertEqual(sent, [], out)
                 self.assertEqual(task["status"], "blocked", out)
                 self.assertIn("Agy", out)
-
-
-if __name__ == "__main__":
-    unittest.main()
