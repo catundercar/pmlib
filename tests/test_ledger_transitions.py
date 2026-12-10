@@ -784,14 +784,14 @@ class TwoLayerPlanAndAutoReview(LedgerCase):
 
     def test_parse_plan_steps_and_negation_safe_anchors(self):
         steps, explicit = parse_plan_steps(
-            "实现快照备份与清理脚本; 独立代码审查；挂在 dev/ledger-backup 分支待你验收（不合 main）\n同步安装到本机与 MBP 并跑检查"
+            "实现快照备份与清理脚本; 独立代码审查；挂在 dev/ledger-backup 分支待你验收（不合 main）\n同步安装到本机与 远端机 并跑检查"
         )
         self.assertFalse(explicit)
         self.assertEqual([s["text"] for s in steps], [
             "实现快照备份与清理脚本",
             "独立代码审查",
             "挂在 dev/ledger-backup 分支待你验收（不合 main）",
-            "同步安装到本机与 MBP 并跑检查",
+            "同步安装到本机与 远端机 并跑检查",
         ])
         self.assertEqual([step_anchor(s) for s in steps], ["work", "review", "custom", "custom"])
         self.assertTrue(all(s["state"] == "todo" for s in steps))
@@ -1177,7 +1177,7 @@ class TwoLayerPlanAndAutoReview(LedgerCase):
                 {"text": "分支实现", "state": "done", "anchor": "work"},
                 {"text": "独立审查", "state": "done", "anchor": "review"},
                 {"text": "合进 main", "state": "todo", "anchor": "merge"},
-                {"text": "同步安装到 MBP", "state": "todo"},
+                {"text": "同步安装到 远端机", "state": "todo"},
             ],
         })
         self.hc.terminals["t20"] = {"state": "live", "cwd": str(wt), "labels": {"task": tid},
@@ -1202,7 +1202,7 @@ class TwoLayerPlanAndAutoReview(LedgerCase):
         self.assertEqual(stop.exception.code, LAND_REFUSED)
 
         # Completing remaining step via update --status done marks all steps done and closes task
-        self.cmd_quiet(ledger_cmds.cmd_update, id=tid, status="done", note="已装到 MBP")
+        self.cmd_quiet(ledger_cmds.cmd_update, id=tid, status="done", note="已装到 远端机")
         t = self.load(tid)
         self.assertEqual(t["status"], "done")
         self.assertTrue(all(s["state"] == "done" for s in t["plan"]))
@@ -1263,7 +1263,7 @@ class TwoLayerPlanAndAutoReview(LedgerCase):
             "landed": {"commit": "abc1234", "base": "main", "branch": "dev/s", "at": now},
             "no_review": True, "created": now, "log": [],
             "plan": [{"text": "实现", "state": "done", "anchor": "work"},
-                     {"text": "装到 MBP", "state": "doing"}],
+                     {"text": "装到 远端机", "state": "doing"}],
             "subplan": [{"text": "子步1", "state": "done"}],
         })
         tid_legacy = f"{self.name}-state-old"
@@ -1284,7 +1284,7 @@ class TwoLayerPlanAndAutoReview(LedgerCase):
         show_out = self.cmd_out(status_view.cmd_show, id=tid, json=False)
         self.assertIn("plan (1/2):", show_out)
         self.assertIn("landed=abc1234", show_out)
-        self.assertIn("[>] 装到 MBP", show_out)
+        self.assertIn("[>] 装到 远端机", show_out)
         self.assertIn("      [x] 子步1", show_out)
 
         ho_out = self.cmd_out(manager_cmds.cmd_handover, repo=str(self.repo), compact=True, full=False, turns=2)

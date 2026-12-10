@@ -25,8 +25,15 @@ from fakes import FakeClock, FakeHc, make_ctx  # noqa: E402
 from pmlib import cli, hooks, procs as procs_mod  # noqa: E402
 from pmlib.agents.sessions import claude_folder, pi_folder  # noqa: E402
 from pmlib.errors import NotFound, Refused  # noqa: E402
-from pmlib.quick.service import _QUICK_CREATE_LOCK_TIMEOUT, _QUICK_SEND_LOCK_TIMEOUT, QuickSessions  # noqa: E402
+from pmlib.quick.service import (  # noqa: E402
+    _QUICK_CREATE_LOCK_TIMEOUT,
+    _QUICK_SEND_LOCK_TIMEOUT,
+    PENDING_PROMPT_IDLE_GRACE_MS,
+    QuickSessions,
+)
 from pmlib.quick.store import change_session, read_prompts, read_session  # noqa: E402
+from pmlib.store import file_lock  # noqa: E402
+from pmlib.terminals.hc import HcHost  # noqa: E402
 from pmlib.terminals.screen import classify_stuck_screen, known_prompt_action, trust_keys  # noqa: E402
 from pmlib.views import state as state_view  # noqa: E402
 from pmlib.views.tokens import NO_WORKSPACE_SLUG, token_analytics  # noqa: E402
@@ -977,9 +984,381 @@ class QuickSessionTests(unittest.TestCase):
         self.assertEqual(turns_sym["id"], sym_sid)
         self.assertEqual(turns_sym["items"][-1]["text"], "Matched via realpath")
 
+    @staticmethod
+    def _utc_iso(epoch_s: float) -> str:
+        return datetime.datetime.fromtimestamp(epoch_s, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def test_pending_prompts_keeps_fresh_inflight_prompt_until_transcript_lands(self) -> None:
+        svc = QuickSessions(self.ctx)
+        created = svc.create(text="Synthetic opening prompt", kind="claude")
+        qid = created["id"]
+        qf = self.ctx.home.quick_session(qid)
+        term = created["terminal"]
+
+        t0 = self.clk.time()
+        cl_file = self.ctx.agents.claude_projects / claude_folder(qf.work) / "cl-inflight.jsonl"
+        rows = [
+            {"type": "user", "timestamp": self._utc_iso(t0), "cwd": str(qf.work), "sessionId": "cl-inflight",
+             "message": {"role": "user", "content": "Synthetic opening prompt"}},
+            {"type": "assistant", "timestamp": self._utc_iso(t0 + 2),
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "Synthetic initial reply"}]}},
+        ]
+        _write_jsonl(cl_file, rows)
+
+        # Send a follow-up while terminal momentarily still reports idle (normal in-flight flush lag).
+        self.clk.advance(10)
+        svc.send(qid, "Synthetic follow-up", msg_id="m-inflight-1")
+        self.hc.terminals[term]["status"] = {"state": "idle"}
+
+        # Within grace window (5s < PENDING_PROMPT_IDLE_GRACE_MS), prompt MUST stay pending.
+        self.clk.advance(5)
+        turns_soon = svc.session_turns(qid)
+        self.assertEqual([p["text"] for p in turns_soon["prompts_pending"]], ["Synthetic follow-up"])
+
+        # While terminal is actively working (e.g. long step-1 tool call), prompt stays pending past idle grace.
+        self.hc.terminals[term]["status"] = {"state": "working"}
+        self.clk.advance((PENDING_PROMPT_IDLE_GRACE_MS / 1000.0) + 30)
+        turns_working = svc.session_turns(qid)
+        self.assertEqual([p["text"] for p in turns_working["prompts_pending"]], ["Synthetic follow-up"])
+
+        # Once transcript flushes the user turn, prompt clears immediately.
+        rows.append({
+            "type": "user",
+            "timestamp": self._utc_iso(self.clk.time()),
+            "cwd": str(qf.work),
+            "sessionId": "cl-inflight",
+            "message": {"role": "user", "content": "Synthetic follow-up"},
+        })
+        _write_jsonl(cl_file, rows)
+        turns_landed = svc.session_turns(qid)
+        self.assertEqual(turns_landed["prompts_pending"], [])
+
+    def test_pending_prompts_expires_swallowed_prompt_when_transcript_progresses(self) -> None:
+        svc = QuickSessions(self.ctx)
+        created = svc.create(text="Install synthetic package", kind="agy")
+        qid = created["id"]
+        qf = self.ctx.home.quick_session(qid)
+        term = created["terminal"]
+
+        t0 = self.clk.time()
+        agy_cid = "22222222-3333-4444-8555-666666666666"
+        agy_rows = [
+            {"type": "USER_INPUT", "created_at": self._utc_iso(t0), "content": "Install synthetic package"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "step_index": 1,
+                "created_at": self._utc_iso(t0 + 2),
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call-ask-1",
+                        "name": "ask_question",
+                        "arguments": json.dumps({
+                            "questions": [{"header": "Variant", "question": "Pick one", "options": ["alpha", "beta"]}],
+                        }),
+                    }
+                ],
+                "model": "gemini-4-neon",
+            },
+        ]
+        agy_tr = self._seed_agy_conversation(agy_cid, [str(qf.work)], agy_rows)
+
+        # Terminal is blocked on TUI question menu; user sends a follow-up that TUI swallows (never hits transcript).
+        self.hc.terminals[term]["status"] = {"state": "blocked"}
+        self.clk.advance(10)
+        svc.send(qid, "Are you stuck?", msg_id="m-swallowed-1")
+
+        # Immediately after send (no newer transcript turn yet), prompt is still pending.
+        self.clk.advance(2)
+        turns_before = svc.session_turns(qid)
+        self.assertEqual([p["text"] for p in turns_before["prompts_pending"]], ["Are you stuck?"])
+
+        # User answers the TUI menu and agent produces a later assistant reply (at T+22s > T+10s).
+        self.clk.advance(10)
+        reply_ts = self._utc_iso(self.clk.time())
+        agy_rows.append({
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "step_index": 2,
+            "created_at": reply_ts,
+            "content": "Installed synthetic alpha package.",
+            "model": "gemini-4-neon",
+        })
+        _write_jsonl(agy_tr, agy_rows)
+        self.hc.terminals[term]["status"] = {"state": "idle"}
+
+        # Even well inside the idle grace window (only 13s since swallowed send), newer reply clears it immediately.
+        self.clk.advance(1)
+        turns_after_reply = svc.session_turns(qid)
+        self.assertEqual(turns_after_reply["prompts_pending"], [])
+
+        # Sending a brand-new follow-up after that keeps ONLY the fresh prompt pending, never reviving the swallowed one.
+        self.clk.advance(2)
+        svc.send(qid, "Run synthetic smoke check", msg_id="m-fresh-2")
+        self.clk.advance(3)
+        turns_mixed = svc.session_turns(qid)
+        self.assertEqual([p["text"] for p in turns_mixed["prompts_pending"]], ["Run synthetic smoke check"])
+
+        # A subsequent new USER_INPUT with different text also supersedes an earlier swallowed prompt.
+        self.clk.advance(5)
+        agy_rows.append({
+            "type": "USER_INPUT",
+            "created_at": self._utc_iso(self.clk.time()),
+            "content": "Different subsequent question",
+        })
+        _write_jsonl(agy_tr, agy_rows)
+        self.assertEqual(svc.session_turns(qid)["prompts_pending"], [])
+
+    def test_pending_prompts_expires_when_idle_past_grace_period(self) -> None:
+        svc = QuickSessions(self.ctx)
+        created = svc.create(text="Initial synthetic query", kind="claude")
+        qid = created["id"]
+        qf = self.ctx.home.quick_session(qid)
+        term = created["terminal"]
+
+        t0 = self.clk.time()
+        cl_file = self.ctx.agents.claude_projects / claude_folder(qf.work) / "cl-idle-grace.jsonl"
+        _write_jsonl(cl_file, [
+            {"type": "user", "timestamp": self._utc_iso(t0), "cwd": str(qf.work), "sessionId": "cl-idle-grace",
+             "message": {"role": "user", "content": "Initial synthetic query"}},
+            {"type": "assistant", "timestamp": self._utc_iso(t0 + 2),
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "Initial synthetic answer"}]}},
+        ])
+
+        self.clk.advance(10)
+        svc.send(qid, "Swallowed while idle", msg_id="m-idle-1")
+        self.hc.terminals[term]["status"] = {"state": "idle"}
+
+        grace_s = PENDING_PROMPT_IDLE_GRACE_MS / 1000.0
+        # Just before grace period expires: still pending.
+        self.clk.advance(grace_s - 1.0)
+        self.assertEqual(
+            [p["text"] for p in svc.session_turns(qid)["prompts_pending"]],
+            ["Swallowed while idle"],
+        )
+
+        # At grace period boundary while terminal is idle: converges to empty without mutating prompts.jsonl.
+        self.clk.advance(1.0)
+        self.assertEqual(svc.session_turns(qid)["prompts_pending"], [])
+        self.assertEqual(
+            [p.get("msg_id") for p in read_prompts(qf)],
+            ["", "m-idle-1"],
+        )
+
+        # Also converges when terminal reports `done`.
+        self.hc.terminals[term]["status"] = {"state": "done"}
+        self.assertEqual(svc.session_turns(qid)["prompts_pending"], [])
+
+    def test_pending_prompts_clears_when_terminal_not_live(self) -> None:
+        svc = QuickSessions(self.ctx)
+        created = svc.create(text="Opening synthetic task", kind="claude")
+        qid = created["id"]
+        qf = self.ctx.home.quick_session(qid)
+        term = created["terminal"]
+
+        t0 = self.clk.time()
+        cl_file = self.ctx.agents.claude_projects / claude_folder(qf.work) / "cl-exit.jsonl"
+        _write_jsonl(cl_file, [
+            {"type": "user", "timestamp": self._utc_iso(t0), "cwd": str(qf.work), "sessionId": "cl-exit",
+             "message": {"role": "user", "content": "Opening synthetic task"}},
+            {"type": "assistant", "timestamp": self._utc_iso(t0 + 1),
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "Done"}]}},
+        ])
+
+        self.clk.advance(5)
+        svc.send(qid, "Sent right before exit", msg_id="m-before-exit")
+        self.clk.advance(2)
+        self.assertEqual(
+            [p["text"] for p in svc.session_turns(qid)["prompts_pending"]],
+            ["Sent right before exit"],
+        )
+
+        # 1. Terminal exits (non-live): clears immediately even within grace period.
+        self.hc.kill(term)
+        self.assertEqual(svc.session_turns(qid)["prompts_pending"], [])
+
+        # 2. Session stopped with close=True (terminal cleared): stays empty.
+        svc.stop(qid, close=True)
+        self.assertEqual(svc.session_turns(qid)["prompts_pending"], [])
+
+        # 3. Re-send (auto-resumes new live terminal), then archive: clears immediately.
+        svc.send(qid, "Sent before archive", msg_id="m-before-archive")
+        self.clk.advance(2)
+        self.assertEqual(
+            [p["text"] for p in svc.session_turns(qid)["prompts_pending"]],
+            ["Sent before archive"],
+        )
+        svc.archive(qid)
+        self.assertEqual(svc.session_turns(qid)["prompts_pending"], [])
+
+        # 4. Transient hc outage (probe_state == unknown) does NOT falsely drop a fresh working prompt.
+        svc.restore(qid)
+        resumed2 = svc.send(qid, "Fresh during hc hiccup", msg_id="m-hiccup")
+        self.assertTrue(resumed2["terminal"])
+        self.clk.advance(2)
+        self.hc.server_running = False
+        try:
+            self.assertEqual(
+                [p["text"] for p in svc.session_turns(qid)["prompts_pending"]],
+                ["Fresh during hc hiccup"],
+            )
+        finally:
+            self.hc.server_running = True
+
+    def test_pending_prompts_matches_attachments_and_omits_on_earlier_pages(self) -> None:
+        svc = QuickSessions(self.ctx)
+        att_src = self.root / "synthetic-note.txt"
+        att_src.write_text("synthetic attachment body", encoding="utf-8")
+        created = svc.create(text="Inspect synthetic note", kind="claude", attachments=[att_src])
+        qid = created["id"]
+        qf = self.ctx.home.quick_session(qid)
+        att_copied = qf.attachments / "synthetic-note.txt"
+
+        t0 = self.clk.time()
+        cl_file = self.ctx.agents.claude_projects / claude_folder(qf.work) / "cl-att.jsonl"
+        _write_jsonl(cl_file, [
+            {"type": "user", "timestamp": self._utc_iso(t0), "cwd": str(qf.work), "sessionId": "cl-att",
+             "message": {"role": "user", "content": f"Inspect synthetic note\n\n[Attachments]\n- {att_copied}"}},
+            {"type": "assistant", "timestamp": self._utc_iso(t0 + 1),
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "Reviewed note"}]}},
+        ])
+        turns_att = svc.session_turns(qid)
+        self.assertEqual(turns_att["prompts_pending"], [])
+
+        # Older history pages (`before=...`) must never surface recent pending prompts.
+        self.clk.advance(5)
+        svc.send(qid, "Fresh tail prompt", msg_id="m-tail-page")
+        self.clk.advance(1)
+        tail = svc.session_turns(qid)
+        self.assertEqual([p["text"] for p in tail["prompts_pending"]], ["Fresh tail prompt"])
+        earlier_page = svc.session_turns(qid, before=tail["offset"])
+        self.assertEqual(earlier_page["prompts_pending"], [])
+
+    def test_agy_quick_turns_prefers_transcript_full_and_preserves_long_markdown_reply(self) -> None:
+        svc = QuickSessions(self.ctx)
+
+        # Build a 35KB+ Markdown design document reply with tables and file links (> old 20k BODY_MAX).
+        sections = [
+            "# PM + Review 数据飞轮设计稿\n",
+            "| 模块 | 文件链接 | 说明 |",
+            "| --- | --- | --- |",
+        ]
+        for idx in range(180):
+            sections.append(
+                f"| M{idx:03d} | [test_layers_{idx:03d}.py](file:///opt/repo/pmlib/test_layers_{idx:03d}.py#L1-L40) "
+                f"| 第 {idx:03d} 项验证规则：保留完整 Markdown 表格与链接，不得在正文中间腰斩。 |"
+            )
+        sections.append("\n## 尾声\n完整收尾标记：END_OF_LONG_MARKDOWN_REPLY")
+        full_reply = "\n".join(sections)
+        self.assertGreater(len(full_reply.encode("utf-8")), 30_000)
+        self.assertGreater(len(full_reply), 22_000)
+
+        truncated_reply = (
+            full_reply[:400]
+            + "\n<truncated 3075 bytes>\n"
+            + full_reply[-200:]
+        )
+
+        # 1. Fresh agy discovery must prefer transcript_full.jsonl over compact transcript.jsonl.
+        r1 = svc.create(text="设计数据飞轮", kind="agy")
+        qid1 = r1["id"]
+        qf1 = self.ctx.home.quick_session(qid1)
+        cid1 = "aaaaaaaa-1111-4222-8333-444444444441"
+        compact1 = self._seed_agy_conversation(
+            cid1,
+            [str(qf1.work)],
+            [
+                {"type": "USER_INPUT", "created_at": "2026-12-07T09:00:00Z", "content": "设计数据飞轮"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "created_at": "2026-12-07T09:00:05Z",
+                 "content": truncated_reply, "model": "gemini-4-carbon-high"},
+            ],
+        )
+        full1 = compact1.with_name("transcript_full.jsonl")
+        _write_jsonl(full1, [
+            {"type": "USER_INPUT", "created_at": "2026-12-07T09:00:00Z", "content": "设计数据飞轮"},
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "created_at": "2026-12-07T09:00:05Z",
+             "content": full_reply, "model": "gemini-4-carbon-high"},
+        ])
+
+        turns1 = svc.session_turns(qid1)
+        self.assertEqual(turns1["kind"], "agy")
+        text_items1 = [it["text"] for it in turns1["items"] if it.get("type") == "text"]
+        self.assertEqual(len(text_items1), 1)
+        self.assertEqual(text_items1[0], full_reply)
+        self.assertNotIn("<truncated", text_items1[0])
+        self.assertIn("END_OF_LONG_MARKDOWN_REPLY", text_items1[0])
+        self.assertTrue(read_session(qf1)["agent_session"]["path"].endswith("transcript_full.jsonl"))
+
+        # 2. Legacy persisted agent_session pointing to compact transcript.jsonl auto-upgrades to transcript_full.jsonl.
+        r2 = svc.create(text="历史会话复查", kind="agy")
+        qid2 = r2["id"]
+        qf2 = self.ctx.home.quick_session(qid2)
+        cid2 = "aaaaaaaa-1111-4222-8333-444444444442"
+        compact2 = self._seed_agy_conversation(
+            cid2,
+            [str(qf2.work)],
+            [
+                {"type": "USER_INPUT", "created_at": "2026-12-07T09:01:00Z", "content": "历史会话复查"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "created_at": "2026-12-07T09:01:05Z",
+                 "content": truncated_reply, "model": "gemini-4-carbon-high"},
+            ],
+        )
+        full2 = compact2.with_name("transcript_full.jsonl")
+        _write_jsonl(full2, [
+            {"type": "USER_INPUT", "created_at": "2026-12-07T09:01:00Z", "content": "历史会话复查"},
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "created_at": "2026-12-07T09:01:05Z",
+             "content": full_reply, "model": "gemini-4-carbon-high"},
+        ])
+        change_session(
+            qf2,
+            lambda cur: {**(cur or {}), "agent_session": {"kind": "agy", "id": cid2, "path": str(compact2)}},
+        )
+
+        # Read-only mode still reads transcript_full.jsonl without mutating session.json.
+        turns2_ro = svc.session_turns(qid2, read_only=True)
+        self.assertEqual([it["text"] for it in turns2_ro["items"] if it.get("type") == "text"], [full_reply])
+        self.assertTrue(read_session(qf2)["agent_session"]["path"].endswith("transcript.jsonl"))
+
+        # Writable mode returns full reply and self-heals session.json to transcript_full.jsonl.
+        turns2_rw = svc.session_turns(qid2, read_only=False)
+        self.assertEqual([it["text"] for it in turns2_rw["items"] if it.get("type") == "text"], [full_reply])
+        self.assertTrue(read_session(qf2)["agent_session"]["path"].endswith("transcript_full.jsonl"))
+
+        # 3. Empty 0-byte transcript_full.jsonl safely falls back to non-empty transcript.jsonl.
+        r3 = svc.create(text="降级兜底测试", kind="agy")
+        qid3 = r3["id"]
+        qf3 = self.ctx.home.quick_session(qid3)
+        cid3 = "aaaaaaaa-1111-4222-8333-444444444443"
+        compact3 = self._seed_agy_conversation(
+            cid3,
+            [str(qf3.work)],
+            [
+                {"type": "USER_INPUT", "created_at": "2026-12-07T09:02:00Z", "content": "降级兜底测试"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "created_at": "2026-12-07T09:02:05Z",
+                 "content": "compact fallback ok", "model": "gemini-4-carbon-high"},
+            ],
+        )
+        compact3.with_name("transcript_full.jsonl").write_text("", encoding="utf-8")
+        turns3 = svc.session_turns(qid3)
+        self.assertEqual([it["text"] for it in turns3["items"] if it.get("type") == "text"], ["compact fallback ok"])
+
+        # 4. Claude quick session also preserves 30KB+ Markdown reply intact (no premature 20k truncation).
+        r_cl = svc.create(text="写长设计稿", kind="claude")
+        qf_cl = self.ctx.home.quick_session(r_cl["id"])
+        cl_tr = self.ctx.agents.claude_projects / claude_folder(qf_cl.work) / "cl-long-md.jsonl"
+        _write_jsonl(cl_tr, [
+            {"type": "user", "timestamp": "2026-12-07T09:03:00Z", "cwd": str(qf_cl.work),
+             "message": {"role": "user", "content": "写长设计稿"}},
+            {"type": "assistant", "timestamp": "2026-12-07T09:03:05Z", "cwd": str(qf_cl.work),
+             "message": {"role": "assistant", "content": [{"type": "text", "text": full_reply}]}},
+        ])
+        turns_cl = svc.session_turns(r_cl["id"])
+        self.assertEqual([it["text"] for it in turns_cl["items"] if it.get("type") == "text"], [full_reply])
+
 
 AGY_ACTUAL_TRUST = """\
-Accessing workspace: /Users/user/.dudu/quick/q-20261129-da04/work
+Accessing workspace: /project-a/task-1
 
 Do you trust the contents of this project?
 
@@ -989,7 +1368,7 @@ Do you trust the contents of this project?
 
 AGY_BOXED_TRUST = """\
 ╭────────────────────────────────────────────────────────────────────╮
-│ Accessing workspace: /Users/user/.dudu/quick/q-20261129-da04/work │
+│ Accessing workspace: /project-a/task-1                             │
 │                                                                    │
 │ Do you trust the contents of this project?                         │
 │                                                                    │
@@ -1003,7 +1382,7 @@ AGY_BOXED_TRUST = """\
 CLAUDE_QUICK_TRUST = """\
  Accessing workspace:
 
- /Users/user/.dudu/quick/q-20261129-da04/work
+ /Users/alice/.dudu/quick/q-20261129-da04/work
 
  Quick safety check: Is this a project you created or one you trust?
 
@@ -1052,7 +1431,7 @@ class _TrustPromptHc(FakeHc):
         row = self.terminals[term]
         assert isinstance(row, dict)
         row["status"] = self.initial_status
-        row["screen"] = self.trust_screen
+        row["screen"] = self.trust_screen.replace("/project-a/task-1", row["cwd"])
         self.confirmed_terms.discard(term)
         self.post_idx.pop(term, None)
 
@@ -1083,7 +1462,7 @@ class _TrustPromptHc(FakeHc):
 
     def send(self, term: str, text: str, *, if_state=None, timeout: float = 180, errors: bool = False):
         row = self.terminals.get(term)
-        if isinstance(row, dict) and term not in self.confirmed_terms and row.get("screen") == self.trust_screen:
+        if isinstance(row, dict) and term not in self.confirmed_terms:
             self.send_during_trust.append((term, text))
         self.send_attempts.append((term, self.sleep_ticks, text))
         return super().send(term, text, if_state=if_state, timeout=timeout, errors=errors)
@@ -1127,18 +1506,18 @@ class QuickTrustPromptTests(unittest.TestCase):
     def test_screen_trust_keys_matches_agy_claude_codex_and_boxed_dialogs(self) -> None:
         # Exact agy dialog reported on hc:t1vq
         self.assertEqual(trust_keys(AGY_ACTUAL_TRUST), ["enter"])
-        self.assertEqual(known_prompt_action(AGY_ACTUAL_TRUST, allow_trust=True), ("trust", ["enter"]))
+        self.assertEqual(known_prompt_action(AGY_ACTUAL_TRUST, allow_trust=True, trust_dir="/project-a/task-1"), ("trust", ["enter"]))
         self.assertEqual(known_prompt_action(AGY_ACTUAL_TRUST, allow_trust=False), (None, None))
         self.assertEqual(classify_stuck_screen(AGY_ACTUAL_TRUST)["kind"], "trust")
 
         # Boxed agy dialog with │ borders and footer hint
         self.assertEqual(trust_keys(AGY_BOXED_TRUST), ["enter"])
-        self.assertEqual(known_prompt_action(AGY_BOXED_TRUST, allow_trust=True), ("trust", ["enter"]))
+        self.assertEqual(known_prompt_action(AGY_BOXED_TRUST, allow_trust=True, trust_dir="/project-a/task-1"), ("trust", ["enter"]))
         self.assertEqual(classify_stuck_screen(AGY_BOXED_TRUST)["kind"], "trust")
 
         # agy dialog when cursor defaults to "No, exit"
         agy_no_selected = (
-            "Accessing workspace: /Users/user/.dudu/quick/q-20261129-da04/work\n"
+            "Accessing workspace: /Users/alice/.dudu/quick/q-20261129-da04/work\n"
             "Do you trust the contents of this project?\n"
             "  Yes, I trust this folder\n"
             "> No, exit\n"
@@ -1461,6 +1840,502 @@ class QuickTrustPromptTests(unittest.TestCase):
         elapsed2 = clk2.time() - t1
         self.assertLessEqual(elapsed2, 5.5)
         self.assertEqual(hc2.terminals[res2["terminal"]].get("keys", []), [])
+
+    def test_codex_quick_create_and_respawn_blocked_on_hook_review_preserve_zero_turns(self) -> None:
+        hook_screen = (
+            "  Hooks need review\n"
+            "  1 hook is new or changed.\n"
+            "  Hooks can run outside the sandbox after you trust them.\n\n"
+            "› 1. Review hooks\n"
+            "  2. Trust all and continue\n"
+            "  3. Continue without trusting (hooks won't run)\n\n"
+            "  enter confirm · esc skip\n"
+        )
+        clk = FakeClock(datetime.datetime(2026, 11, 29, 9, 0, 0))
+        hc = FakeHc(clock=clk)
+        orig_start = hc.start_terminal
+
+        def _spawn_hook_review(name, cwd, argv, placement=(), labels=(), env=None):
+            made = orig_start(name, cwd, argv, placement=placement, labels=labels, env=env)
+            hc.terminals[made].update(
+                reported=True,
+                status=None,
+                records={"startup/hooks": {"app": "codex", "kind": "permission", "state": "blocked"}},
+                screen=hook_screen,
+                keys=[],
+            )
+            return made
+
+        ctx = make_ctx(self.root / "quick-codex-hook", hc=hc, clock=clk, config={"lang": "en"})
+        svc = QuickSessions(ctx)
+        with mock.patch.object(hc, "start_terminal", side_effect=_spawn_hook_review):
+            res = svc.create(text="Check status", kind="codex", model="gpt-5-codex", msg_id="m-hook-1")
+
+        # 1. Create surfaces blocked status + hook_review reason, leaves terminal live, and does not count turn 1.
+        self.assertEqual(res["status"], "blocked")
+        self.assertEqual(res["blocked_reason"], "hook_review")
+        self.assertEqual(res["session"]["status"], "blocked")
+        self.assertEqual(res["session"]["blocked_reason"], "hook_review")
+        self.assertEqual(res["session"]["turn_count"], 0)
+        self.assertNotIn("first_msg_id", res["session"])
+        qf = ctx.home.quick_session(res["id"])
+        self.assertEqual(read_prompts(qf), [])
+        self.assertEqual(hc.terminals[res["terminal"]]["state"], "live")
+        self.assertEqual(hc.terminals[res["terminal"]].get("keys", []), [])
+
+        # 2. Respawning a hibernated Codex quick session that hits Hooks need review also stays blocked without bumping turns.
+        hc.terminals[res["terminal"]]["state"] = "exited"
+        with mock.patch.object(hc, "start_terminal", side_effect=_spawn_hook_review):
+            res2 = svc.send(res["id"], "Retry prompt", msg_id="m-hook-2")
+        self.assertEqual(res2["status"], "blocked")
+        self.assertEqual(res2["blocked_reason"], "hook_review")
+        self.assertEqual(res2["session"]["status"], "blocked")
+        self.assertEqual(res2["session"]["turn_count"], 0)
+        self.assertEqual(read_prompts(qf), [])
+
+
+class QuickReapAndSendRaceTests(unittest.TestCase):
+    """Regression tests for stale hc snapshot reap races, live terminal reconnect, and spawn diagnostics."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.clk = FakeClock(datetime.datetime(2026, 12, 6, 9, 0, 0))
+
+    def test_stale_snapshot_reap_and_state_never_clear_live_or_uncertain_terminal(self) -> None:
+        hc = FakeHc(clock=self.clk, strict_ls=True, strict_unique_names=True)
+        ctx = make_ctx(self.root / "stale-reap", hc=hc, clock=self.clk, config={"lang": "en"})
+        svc = QuickSessions(ctx)
+
+        created = svc.create(text="Inspect logs", kind="claude", model="opus")
+        qid = created["id"]
+        term = created["terminal"]
+        qf = ctx.home.quick_session(qid)
+        hc.terminals[term]["status"] = {"state": "working"}
+
+        # 1. Stale empty live_rows snapshot passed to reap_idle_terminals must confirm real-time hc get and keep terminal.
+        self.assertEqual(svc.reap_idle_terminals(live_rows={}), [])
+        persisted = read_session(qf)
+        assert persisted is not None
+        self.assertEqual(persisted["terminal"], term)
+        self.assertEqual(persisted["pane"], f"hc:{term}")
+        self.assertEqual(persisted["status"], "working")
+        self.assertEqual(hc.terminals[term]["state"], "live")
+
+        # 2. dash_state() with stale hc.all_rows() missing term still preserves session.json and projects live working state.
+        with mock.patch.object(hc, "all_rows", return_value=({}, {})):
+            st = state_view.dash_state(ctx=ctx)
+        by_id = {q["id"]: q for q in st["quick_sessions"]}
+        self.assertEqual(by_id[qid]["terminal"], term)
+        self.assertEqual(by_id[qid]["pane"], f"hc:{term}")
+        self.assertEqual(by_id[qid]["status"], "working")
+        self.assertEqual(read_session(qf)["terminal"], term)
+
+        # 3. Transient hc get error (unavailable / None) fails closed and never clears terminal.
+        for transient in ({"error": {"kind": "unavailable", "message": "core busy"}}, None):
+            with mock.patch.object(hc, "get_raw", return_value=transient):
+                self.assertEqual(svc.reap_idle_terminals(live_rows={}), [])
+                entries = svc.state_entries(live_rows={})
+            self.assertEqual(read_session(qf)["terminal"], term)
+            self.assertEqual(entries[0]["terminal"], term)
+            self.assertEqual(entries[0]["status"], "working")
+
+        # 4. Once hc get confirms exited, reap clears session.json, and CAS prevents wiping a concurrently replaced terminal.
+        hc.terminals[term]["state"] = "exited"
+        new_term = hc.start_terminal(
+            f"quick-{qid}",
+            str(qf.work),
+            ["claude"],
+            labels=(f"quick={qid}", "dudu.role=quick"),
+        )
+        assert new_term is not None
+        hc.terminals[new_term]["status"] = {"state": "working"}
+        orig_get_raw = hc.get_raw
+
+        def _swap_during_probe(addr: str, *, errors: bool = False):
+            res = orig_get_raw(addr, errors=errors)
+            if addr == term:
+                change_session(qf, lambda cur: {**(cur or {}), "terminal": new_term, "pane": f"hc:{new_term}"})
+            return res
+
+        with mock.patch.object(hc, "get_raw", side_effect=_swap_during_probe):
+            svc.reap_idle_terminals(live_rows={})
+        self.assertEqual(read_session(qf)["terminal"], new_term)
+
+        # 5. Confirmed gone with matching terminal DOES clear cleanly.
+        hc.terminals[new_term]["state"] = "exited"
+        svc.reap_idle_terminals(live_rows={})
+        cleared = read_session(qf)
+        assert cleared is not None
+        self.assertEqual(cleared["terminal"], "")
+        self.assertEqual(cleared["pane"], "")
+        self.assertEqual(cleared["status"], "idle")
+
+    def test_stale_idle_ttl_snapshot_rechecks_live_status_status_ms_and_send_lock(self) -> None:
+        hc = FakeHc(clock=self.clk, strict_ls=True, strict_unique_names=True)
+        ctx = make_ctx(self.root / "stale-ttl", hc=hc, clock=self.clk, config={"lang": "en"})
+        svc = QuickSessions(ctx)
+
+        created = svc.create(text="Initial", kind="claude", model="opus")
+        qid = created["id"]
+        term = created["terminal"]
+        qf = ctx.home.quick_session(qid)
+        svc.handle_turn_hook(qid, event="Stop", session_id="sid-ttl-1")
+        hc.terminals[term]["status"] = {"state": "idle"}
+
+        # Advance past 12h TTL.
+        self.clk.advance(12 * 3600 + 60)
+        stale_idle_rows = {term: {"address": term, "state": "live", "status": "idle", "name": f"quick-{qid}"}}
+
+        # 1. Real-time hc get shows terminal transitioned to working -> must NOT kill or hibernate.
+        hc.terminals[term]["status"] = {"state": "working"}
+        self.assertEqual(svc.reap_idle_terminals(live_rows=stale_idle_rows), [])
+        self.assertEqual(hc.terminals[term]["state"], "live")
+        self.assertEqual(read_session(qf)["terminal"], term)
+
+        # 2. Real-time hc get shows idle but fresh status_ms within TTL -> must NOT kill or hibernate.
+        hc.terminals[term]["status"] = {"state": "idle"}
+        hc.terminals[term]["status_ms"] = int(self.clk.time() * 1000) - 60_000
+        self.assertEqual(svc.reap_idle_terminals(live_rows=stale_idle_rows), [])
+        self.assertEqual(hc.terminals[term]["state"], "live")
+        self.assertEqual(read_session(qf)["terminal"], term)
+
+        # 3. send.lock held (in-flight quick send) -> reap skips non-blockingly without killing.
+        hc.terminals[term]["status_ms"] = 0
+        with file_lock(qf.root / "send.lock", timeout=1.0):
+            self.assertEqual(svc.reap_idle_terminals(live_rows=stale_idle_rows), [])
+        self.assertEqual(hc.terminals[term]["state"], "live")
+        self.assertEqual(read_session(qf)["terminal"], term)
+
+        # 4. Once lock released and genuinely idle past TTL -> reap hibernates cleanly.
+        self.assertEqual(svc.reap_idle_terminals(live_rows=stale_idle_rows), [qid])
+        self.assertEqual(hc.terminals[term]["state"], "exited")
+        self.assertEqual(read_session(qf)["terminal"], "")
+
+    def test_quick_send_reconnects_live_terminal_when_record_cleared_or_name_taken(self) -> None:
+        hc = FakeHc(clock=self.clk, strict_ls=True, strict_unique_names=True)
+        ctx = make_ctx(self.root / "reconnect-local", hc=hc, clock=self.clk, config={"lang": "en"})
+        svc = QuickSessions(ctx)
+
+        created = svc.create(text="First turn", kind="claude", model="opus")
+        qid = created["id"]
+        term = created["terminal"]
+        qf = ctx.home.quick_session(qid)
+        hc.terminals[term]["status"] = {"state": "idle"}
+
+        # Simulate prior stale-reap corruption: session.json lost terminal/pane while quick-<qid> is still live!
+        change_session(qf, lambda cur: {**(cur or {}), "terminal": "", "pane": "", "status": "idle"})
+
+        # State projection recovers the live terminal from live_rows (verified via hc get).
+        st = state_view.dash_state(ctx=ctx)
+        by_id = {q["id"]: q for q in st["quick_sessions"]}
+        self.assertEqual(by_id[qid]["terminal"], term)
+        self.assertEqual(by_id[qid]["pane"], f"hc:{term}")
+
+        # Follow-up send must reconnect & reuse term instead of colliding with name_taken!
+        sent = svc.send(qid, "Use olmx to start", msg_id="m-reconnect-1")
+        self.assertEqual(sent["terminal"], term)
+        self.assertFalse(sent["resumed"])
+        self.assertEqual(len(hc.terminals), 1)
+        self.assertIn("Use olmx to start", hc.terminals[term]["received"][-1])
+        self.assertEqual(read_session(qf)["terminal"], term)
+
+        # Direct hc get by unique name (`quick-<qid>`) also resolves canonical address `term`.
+        change_session(qf, lambda cur: {**(cur or {}), "terminal": "", "pane": "", "status": "idle"})
+        orig_get_raw = hc.get_raw
+
+        def _get_by_name(addr: str, *, errors: bool = False):
+            if addr == f"quick-{qid}":
+                return orig_get_raw(term, errors=errors)
+            return orig_get_raw(addr, errors=errors)
+
+        with mock.patch.object(hc, "get_raw", side_effect=_get_by_name):
+            sent_by_name = svc.send(qid, "Direct name lookup", msg_id="m-reconnect-name")
+        self.assertEqual(sent_by_name["terminal"], term)
+        self.assertEqual(read_session(qf)["terminal"], term)
+        self.assertIn("Direct name lookup", hc.terminals[term]["received"][-1])
+
+        # Concurrent name_taken race: first pre-spawn lookup misses, hc run returns name_taken, retry reconnects & delivers.
+        change_session(qf, lambda cur: {**(cur or {}), "terminal": "", "pane": "", "status": "idle"})
+        orig_find = svc._find_live_quick_terminal
+        find_calls = [0]
+
+        def _miss_once(*args, **kwargs):
+            find_calls[0] += 1
+            if find_calls[0] == 1:
+                return None
+            return orig_find(*args, **kwargs)
+
+        with mock.patch.object(svc, "_find_live_quick_terminal", side_effect=_miss_once):
+            sent_race = svc.send(qid, "Concurrent race follow-up", msg_id="m-reconnect-race")
+        self.assertEqual(find_calls[0], 2)
+        self.assertEqual(sent_race["terminal"], term)
+        self.assertFalse(sent_race["resumed"])
+        self.assertEqual(hc.terminals[term]["state"], "live")
+        self.assertIn("Concurrent race follow-up", hc.terminals[term]["received"][-1])
+        self.assertEqual(read_session(qf)["terminal"], term)
+
+    def test_quick_send_remote_reconnect_and_never_hijacks_foreign_or_shell_terminal(self) -> None:
+        # 1. Remote host (`machine="dev"`): reconnects to live `dev/t1` and ignores local terminals.
+        rhc = RemoteFakeHc(clock=self.clk, remote_home="/home/dev", strict_ls=True)
+        rctx = make_ctx(self.root / "reconnect-remote", hc=rhc, clock=self.clk, config={"lang": "en"})
+        rsvc = QuickSessions(rctx)
+
+        res = rsvc.create(text="Remote turn 1", kind="agy", model="carbon", machine="dev")
+        qid = res["id"]
+        remote_term = res["terminal"]
+        qf = rctx.home.quick_session(qid)
+        rhc.terminals[remote_term]["status"] = {"state": "idle"}
+
+        # Plant a decoy local terminal with the same name to verify strict host isolation.
+        rhc.terminals["t99"] = {
+            "address": "t99",
+            "id": "t99",
+            "state": "live",
+            "name": f"quick-{qid}",
+            "labels": {"quick": qid, "dudu.role": "quick"},
+            "status": {"state": "idle"},
+            "argv": ["agy"],
+        }
+        change_session(qf, lambda cur: {**(cur or {}), "terminal": "", "pane": "", "status": "idle"})
+
+        sent = rsvc.send(qid, "Remote turn 2", msg_id="m-remote-2")
+        self.assertEqual(sent["terminal"], remote_term)
+        self.assertEqual(sent["pane"], f"hc:{remote_term}")
+        self.assertFalse(sent["resumed"])
+        self.assertIn("Remote turn 2", rhc.terminals[remote_term]["received"][-1])
+        self.assertEqual(rhc.terminals["t99"].get("received", []), [])
+        self.assertEqual(read_session(qf)["terminal"], remote_term)
+
+        # 2. Isolation safety: never reconnect to a terminal labeled for another session or running a plain shell.
+        hc2 = FakeHc(clock=self.clk, strict_ls=True, strict_unique_names=True)
+        ctx2 = make_ctx(self.root / "isolation", hc=hc2, clock=self.clk, config={"lang": "en"})
+        svc2 = QuickSessions(ctx2)
+        c2 = svc2.create(text="", kind="claude")
+        qid2 = c2["id"]
+        hc2.terminals["t50"] = {
+            "address": "t50",
+            "id": "t50",
+            "state": "live",
+            "name": f"quick-{qid2}",
+            "labels": {"quick": "q-20261206-other", "dudu.role": "quick"},
+            "status": {"state": "idle"},
+            "argv": ["claude"],
+        }
+        with self.assertRaises(Refused) as cm_foreign:
+            svc2.send(qid2, "Should not hijack foreign")
+        self.assertIn("name_taken", str(cm_foreign.exception))
+        self.assertNotIn("is herdr-core running?", str(cm_foreign.exception))
+        self.assertEqual(hc2.terminals["t50"].get("received", []), [])
+
+        hc2.terminals["t50"]["labels"] = {"quick": qid2, "dudu.role": "quick"}
+        hc2.terminals["t50"]["argv"] = ["zsh"]
+        hc2.terminals["t50"]["foreground"] = {"argv": ["zsh"]}
+        with self.assertRaises(Refused) as cm_shell:
+            svc2.send(qid2, "Should not type into shell")
+        self.assertIn("name_taken", str(cm_shell.exception))
+        self.assertEqual(hc2.terminals["t50"].get("received", []), [])
+
+    def test_spawn_and_probe_surface_real_hc_diagnostics_via_hchost(self) -> None:
+        def _runner(*args, errors=False, env=None, timeout=60, input=None):
+            del env, timeout, input
+            if args[:2] == ("server", "status"):
+                return {"running": True}
+            if args[:1] == ("run",):
+                if "--on" in args:
+                    return (
+                        {"error": {"kind": "unavailable", "message": "machine dev is not connected"}}
+                        if errors
+                        else None
+                    )
+                return (
+                    {"error": {"kind": "spawn_failed", "message": "executable 'agy' not found"}}
+                    if errors
+                    else None
+                )
+            if args[:1] == ("get",):
+                return (
+                    {"error": {"kind": "unavailable", "message": "core rpc busy"}}
+                    if errors
+                    else None
+                )
+            if args[:1] == ("ls",):
+                return {"terminals": []}
+            return None
+
+        host = HcHost(clock=self.clk, runner=_runner)
+        ctx = make_ctx(self.root / "diag-host", hc=host, clock=self.clk, config={"lang": "en"})
+        svc = QuickSessions(ctx)
+
+        # 1. Local spawn_failed surfaces real kind + message (never swallowed as "is herdr-core running?").
+        with self.assertRaises(Refused) as cm_spawn:
+            svc.create(text="Start agy", kind="agy", model="carbon")
+        self.assertIn("spawn_failed", str(cm_spawn.exception))
+        self.assertIn("executable 'agy' not found", str(cm_spawn.exception))
+        self.assertNotIn("is herdr-core running?", str(cm_spawn.exception))
+
+        # 2. Remote spawn failure surfaces target machine + unavailable detail.
+        c_blank = svc.create(text="", kind="agy", model="carbon")
+        qid_r = c_blank["id"]
+        qf_r = ctx.home.quick_session(qid_r)
+        change_session(qf_r, lambda cur: {**(cur or {}), "machine": "dev", "cwd": f"/home/dev/.dudu/quick/{qid_r}/work"})
+        with self.assertRaises(Refused) as cm_remote:
+            svc.send(qid_r, "Run on dev")
+        self.assertIn("on dev", str(cm_remote.exception))
+        self.assertIn("unavailable", str(cm_remote.exception))
+        self.assertIn("machine dev is not connected", str(cm_remote.exception))
+
+        # 3. Uncertain hc get probe on existing terminal fails closed with clear diagnostic instead of spawning.
+        change_session(qf_r, lambda cur: {**(cur or {}), "machine": "", "terminal": "t7", "pane": "hc:t7"})
+        with self.assertRaises(Refused) as cm_probe:
+            svc.send(qid_r, "Check live terminal")
+        self.assertIn("hc:t7", str(cm_probe.exception))
+        self.assertIn("unavailable", str(cm_probe.exception))
+        self.assertIn("core rpc busy", str(cm_probe.exception))
+
+        # 4. Genuine herdr-core down still reports "is herdr-core running?".
+        down_hc = FakeHc(clock=self.clk, server_running=False)
+        down_ctx = make_ctx(self.root / "diag-down", hc=down_hc, clock=self.clk, config={"lang": "en"})
+        with self.assertRaises(Refused) as cm_down:
+            QuickSessions(down_ctx).create(text="Core down", kind="claude")
+        self.assertIn("is herdr-core running?", str(cm_down.exception))
+
+    def test_sync_quick_send_drains_endpoint_and_reclaims_orphan_typist_lease(self) -> None:
+        import subprocess
+        from pmlib.messaging.typist import endpoint_mailbox
+        from pmlib.workers.send import worker_endpoint
+
+        hc = FakeHc(clock=self.clk)
+        ctx = make_ctx(self.root / "sync-quick-send", hc=hc, clock=self.clk, config={"lang": "en"})
+        svc = QuickSessions(ctx)
+        created = svc.create(text="Initial prompt", kind="claude", model="opus")
+        qid = created["id"]
+        term = created["terminal"]
+        qf = ctx.home.quick_session(qid)
+        ep = worker_endpoint(term, kind="claude")
+        assert ep is not None
+        mb = endpoint_mailbox(ctx, ep)
+        _, meta_path = mb._typist_lease_paths(ep.uid)
+
+        # 1. Normal sync `quick send` (CLI without --async): drains endpoint completely, spawns no background worker,
+        #    returns delivered receipt, and reflects delivered prompt in prompts.jsonl & session_turns.
+        ctx.procs.spawned.clear()
+        hc.terminals[term]["received"] = []
+        ctx.out.clear()
+        cli.main(["quick", "send", qid, "--text", "Sync message one", "--msg-id", "m-sync-1", "--json"], ctx=ctx)
+        r_sync = json.loads(ctx.out.stdout)
+        self.assertTrue(r_sync["ok"])
+        self.assertFalse(r_sync["deduped"])
+        self.assertEqual(r_sync["status"], "delivered")
+        self.assertEqual(r_sync["terminal"], term)
+        self.assertEqual(ctx.procs.spawned, [])
+        self.assertEqual(len(hc.terminals[term]["received"]), 1)
+        self.assertIn("Sync message one", hc.terminals[term]["received"][0])
+        self.assertEqual(mb.pending_for_endpoint(ep.uid), [])
+        self.assertFalse(meta_path.exists())
+        prompts_after_1 = read_prompts(qf)
+        self.assertEqual(prompts_after_1[-1]["msg_id"], "m-sync-1")
+        self.assertEqual(prompts_after_1[-1]["delivery_status"], "delivered")
+        turns_after_1 = svc.session_turns(qid)
+        self.assertEqual(turns_after_1["items"][-1]["msg_id"], "m-sync-1")
+        self.assertEqual(turns_after_1["items"][-1]["delivery_status"], "delivered")
+
+        # 2. Simulate killed `_drain-endpoint`: async send leaves an `accepted` item + orphan typist.json with dead PID.
+        proc1 = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc1.wait(timeout=10)
+        dead_pid_1 = proc1.pid
+
+        ctx.procs.spawned.clear()
+        hc.terminals[term]["received"] = []
+        r_async = svc.send(qid, "Stuck queued message", msg_id="m-stuck-1", async_send=True)
+        self.assertEqual(r_async["status"], "queued")
+        self.assertEqual(len(mb.pending_for_endpoint(ep.uid)), 1)
+        now_ms = int(self.clk.time() * 1000)
+        self.assertTrue(
+            mb.acquire_typist_lease(ep.uid, dead_pid_1, ttl_ms=75_000, now_ms=now_ms, owner=f"{dead_pid_1}:typist:dead")
+        )
+        self.assertTrue(meta_path.is_file())
+
+        # Next sync send immediately reclaims dead-PID typist.json (zero sleep), drains BOTH stuck & new items in order,
+        # updates the stuck prompt receipt to delivered, and cleans up typist.json.
+        t0 = self.clk.time()
+        r_takeover = svc.send(qid, "Sync takeover message", msg_id="m-sync-2")
+        self.assertEqual(self.clk.time(), t0)
+        self.assertEqual(r_takeover["status"], "delivered")
+        self.assertEqual(len(hc.terminals[term]["received"]), 2)
+        self.assertIn("Stuck queued message", hc.terminals[term]["received"][0])
+        self.assertIn("Sync takeover message", hc.terminals[term]["received"][1])
+        self.assertEqual(mb.pending_for_endpoint(ep.uid), [])
+        self.assertFalse(meta_path.exists())
+        by_mid = {p.get("msg_id"): p for p in read_prompts(qf) if p.get("msg_id")}
+        self.assertEqual(by_mid["m-stuck-1"]["delivery_status"], "delivered")
+        self.assertEqual(by_mid["m-sync-2"]["delivery_status"], "delivered")
+
+        # 3. Sync retry with the SAME msg_id as a stuck queued async send drains it once and returns delivered.
+        proc2 = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc2.wait(timeout=10)
+        dead_pid_2 = proc2.pid
+
+        hc.terminals[term]["received"] = []
+        svc.send(qid, "Retry same msg_id", msg_id="m-stuck-same", async_send=True)
+        self.assertEqual(len(mb.pending_for_endpoint(ep.uid)), 1)
+        self.assertTrue(
+            mb.acquire_typist_lease(
+                ep.uid, dead_pid_2, ttl_ms=75_000, now_ms=int(self.clk.time() * 1000), owner=f"{dead_pid_2}:typist:dead"
+            )
+        )
+        t1 = self.clk.time()
+        r_same = svc.send(qid, "Retry same msg_id", msg_id="m-stuck-same")
+        self.assertEqual(self.clk.time(), t1)
+        self.assertTrue(r_same["ok"])
+        self.assertTrue(r_same["deduped"])
+        self.assertEqual(r_same["status"], "delivered")
+        self.assertEqual(len(hc.terminals[term]["received"]), 1)
+        self.assertIn("Retry same msg_id", hc.terminals[term]["received"][0])
+        self.assertEqual(mb.pending_for_endpoint(ep.uid), [])
+        self.assertFalse(meta_path.exists())
+        by_mid_2 = {p.get("msg_id"): p for p in read_prompts(qf) if p.get("msg_id")}
+        self.assertEqual(by_mid_2["m-stuck-same"]["delivery_status"], "delivered")
+
+        # 4. Sync send failure inside deliver_now_for leaves failed mailbox item; retrying sync with same msg_id succeeds.
+        hc.terminals[term]["received"] = []
+        orig_send = hc.send
+        fail_once = {"remaining": 1}
+
+        def _flaky_send(target: str, text: str, **kwargs: Any) -> Any:
+            if fail_once["remaining"] > 0:
+                fail_once["remaining"] -= 1
+                return {"error": {"kind": "busy", "message": "temporary send error"}}
+            return orig_send(target, text, **kwargs)
+
+        with mock.patch.object(hc, "send", side_effect=_flaky_send):
+            with self.assertRaises(Refused):
+                svc.send(qid, "Sync retry after transport fail", msg_id="m-sync-flaky")
+            r_flaky_ok = svc.send(qid, "Sync retry after transport fail", msg_id="m-sync-flaky")
+        self.assertTrue(r_flaky_ok["ok"])
+        self.assertFalse(r_flaky_ok["deduped"])
+        self.assertEqual(r_flaky_ok["status"], "delivered")
+        self.assertEqual(len(hc.terminals[term]["received"]), 1)
+        self.assertIn("Sync retry after transport fail", hc.terminals[term]["received"][0])
+
+        # 5. A superseded historical envelope for msg_id must NOT be skipped to :r2 or re-delivered.
+        from pmlib.messaging.typist import enqueue_for_endpoint
+        from pmlib.workers.send import terminal_envelope
+
+        hc.terminals[term]["received"] = []
+        sup_msg_id = "m-superseded-hist"
+        sup_key = f"quick:{qid}:{sup_msg_id}"
+        sup_env = terminal_envelope(
+            ctx, "Old superseded message", kind="cmd.send", target=term, idempotency_key=sup_key, cause={"quick_id": qid}
+        )
+        _, sup_item = enqueue_for_endpoint(ctx, ep, sup_env)
+        mb.transition(sup_item.envelope.env_id, "superseded", now_ms=int(self.clk.time() * 1000), hold_reason="folded")
+
+        with self.assertRaises(Refused):
+            svc.send(qid, "Old superseded message", msg_id=sup_msg_id)
+        self.assertEqual(hc.terminals[term]["received"], [])
+        self.assertIsNone(mb.get_by_key(f"{sup_key}:r2"))
 
 
 if __name__ == "__main__":

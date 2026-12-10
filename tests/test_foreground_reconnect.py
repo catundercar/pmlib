@@ -19,9 +19,21 @@ from fakes import make_ctx
 from test_claude_foreground import events
 from pmlib.agents.sessions import claude_folder
 from pmlib.discord import DiscordMirror
-from pmlib.manager.foreground import ForegroundSeat, serve_registered_seat
+from pmlib.manager.foreground import VERIFIED_VERSIONS, ForegroundSeat, serve_registered_seat
 from pmlib.manager.foreground_channel import connected_channel
 from pmlib.project.operations import Operations
+
+
+def pinned_cli(engine):
+    """True when the installed CLI is the exact version the seat's `request_model` accepts (it refuses any other)."""
+    binary = shutil.which(engine)
+    if not binary:
+        return False
+    try:
+        out = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == VERIFIED_VERSIONS[engine]
 
 
 class ChannelModel(BaseHTTPRequestHandler):
@@ -52,6 +64,8 @@ class ReconnectTests(unittest.TestCase):
                     "discord": {"channel_id": "101", "users": ["201"]}}
         self.ctx.store.change_registration("project-a", lambda _: self.reg)
 
+    @unittest.skipUnless(pinned_cli("claude"),
+                         f"needs Claude Code {VERIFIED_VERSIONS['claude'].decode()} (the version request_model verifies)")
     def test_requested_session_reaches_native_model_with_empty_tool_table(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), ChannelModel) as server:
             server.inputs = []

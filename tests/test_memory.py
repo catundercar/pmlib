@@ -32,6 +32,7 @@ if "pmlib.context" not in sys.modules:
             os.environ["PM_HOME"] = _saved_pm_home
 
 import pmlib.cli  # noqa: F401, E402 - wires every pmlib module, as the command line does
+from pmlib.agents import reads as reads_mod  # noqa: E402
 from pmlib.context import StdOutput  # noqa: E402
 from pmlib.commands import manager as manager_cmds, memory as memory_cmds  # noqa: E402
 from pmlib.home import project_slug  # noqa: E402
@@ -371,11 +372,22 @@ class MemoryTest(unittest.TestCase):
         a = argparse.Namespace(kind="claude", model=None, effort=None, name="fix-wires", branch="dev/fix-wires")
         worker = Workers(self.ctx).worker_argv(a, [], self.repo)
         given = json.loads(Path(worker[worker.index("--settings") + 1]).read_text())
-        self.assertEqual(given, {"autoMemoryEnabled": True,
-                                 "autoMemoryDirectory": str(home / "candidates" / "fix-wires")})
+        self.assertEqual(given, {
+            "autoMemoryEnabled": True,
+            "autoMemoryDirectory": str(home / "candidates" / "fix-wires"),
+            "permissions": {
+                "allow": ["Read(**/.env.example)"],
+                "deny": list(reads_mod.SECRET_DENY_READS),
+            },
+        })
         self.set_config({"memory": {"native": False}})
         self.assertEqual(self.layer().native_memory("claude", "pm"), {})
-        self.assertNotIn("--settings", Workers(self.ctx).worker_argv(a, [], self.repo))
+        worker_no_mem = Workers(self.ctx).worker_argv(a, [], self.repo)
+        self.assertIn("--settings", worker_no_mem)
+        no_mem_settings = json.loads(Path(worker_no_mem[worker_no_mem.index("--settings") + 1]).read_text())
+        self.assertNotIn("autoMemoryEnabled", no_mem_settings)
+        self.assertNotIn("autoMemoryDirectory", no_mem_settings)
+        self.assertEqual(no_mem_settings["permissions"]["deny"], list(reads_mod.SECRET_DENY_READS))
 
     def test_what_claude_code_saved_by_itself_is_marked_and_a_workers_is_a_candidate(self):
         self.remember("发版分支叫 release", name="release-branch", kind="reference")

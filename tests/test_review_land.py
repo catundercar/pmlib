@@ -419,7 +419,8 @@ class LandAndReview(ReviewLandCase):
         brief = Path(task["brief"]).read_text()
         run = self.hc.run_records[0]
         # The reviewer key wins over worker; Claude reviewers keep Edit/Write so they can fix test issues directly.
-        self.assertEqual(run["argv"], ["claude", "--model", "opus"])
+        self.assertEqual(run["argv"][:3], ["claude", "--model", "opus"])
+        self.assertIn("--settings", run["argv"])
         self.assertEqual(run["cwd"], str(tree))
         t1 = run["address"]
         self.assertEqual((task["title"], task["pane"], task["status"]), ("审查：加一行", f"hc:{t1}", "in_progress"))
@@ -1273,7 +1274,7 @@ class ReviewChainAndStateHelpers(ReviewLandCase):
 AGY_TRUST = """\
 Workspace Trust Required
 Do you trust this workspace?
-/Users/dev/.herdr/worktrees/dudu/dev-x
+/project-a/task-1
 
   ▸ 1. Trust this workspace
     2. Cancel
@@ -1481,7 +1482,7 @@ class DelegatedMergeTests(DelegateBase):
             {"text": "实现", "state": "done", "anchor": "work"},
             {"text": "合进 main", "state": "todo", "anchor": "merge"},
             {"text": "装到本机", "state": "todo", "anchor": "custom"},
-            {"text": "同步装到 MBP", "state": "todo", "anchor": "custom"},
+            {"text": "同步装到远端机", "state": "todo", "anchor": "custom"},
         ])
         self.be("hc:t7")
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1490,7 +1491,7 @@ class DelegatedMergeTests(DelegateBase):
         self.assertIn(".claude/coordination.md", sent_msg)
         self.assertIn("recall", sent_msg)
         self.assertIn("--step-done", sent_msg)
-        self.assertNotIn("mbp-over-tailscale", sent_msg)
+        self.assertNotIn("remote-over-vpn", sent_msg)
         self.assertNotIn("dev-update-on-request", sent_msg)
 
         # Worker lands -> stays in_progress, keeps worker & worktree alive, watches worker during post-merge steps
@@ -1515,7 +1516,7 @@ class DelegatedMergeTests(DelegateBase):
         # Worker finishes remaining install step -> status=done, wakes PM, schedules deferred close+retire
         self.procs.spawned.clear()
         with contextlib.redirect_stdout(io.StringIO()):
-            ledger_cmds.cmd_update(argparse.Namespace(id=tid, status="done", note="已装到本机和 MBP"), ctx=self.ctx)
+            ledger_cmds.cmd_update(argparse.Namespace(id=tid, status="done", note="已装到本机和远端机"), ctx=self.ctx)
         t = self.load_raw(tid)
         self.assertEqual(t["status"], "done")
         self.assertTrue(all(s["state"] == "done" for s in t["plan"]))
@@ -1681,7 +1682,7 @@ class StuckPromptAndTriageTests(DelegateBase):
         self.assertEqual(update_keys(CODEX_UPDATE), ["down", "enter"])
         self.assertEqual(known_prompt_action(CODEX_UPDATE, allow_trust=False), ("update", ["down", "enter"]))
         self.assertEqual(known_prompt_action(AGY_TRUST, allow_trust=False), (None, None))
-        self.assertEqual(known_prompt_action(AGY_TRUST, allow_trust=True), ("trust", ["enter"]))
+        self.assertEqual(known_prompt_action(AGY_TRUST, allow_trust=True, trust_dir="/project-a/task-1"), ("trust", ["enter"]))
 
     def test_scrollback_trust_or_update_never_auto_answers_destructive_or_permission_dialogs(self) -> None:
         # 1. Scrollback has earlier 'trust this folder', current bottom dialog asks to run rm -rf -> MUST NOT auto-press!
@@ -1740,7 +1741,7 @@ class StuckPromptAndTriageTests(DelegateBase):
             "worktree": str(wt_root), "pane": "hc:t31", "dispatched": True, "created": self.clock.now(), "log": [],
             "worker": {"kind": "agy"}, "round": {"terminal": "t31", "at": self.clock.now(), "turn": 0},
         })
-        self.hc.terminals["t30"] = {"state": "live", "status": {"state": "blocked"}, "turn": 0, "screen": AGY_TRUST}
+        self.hc.terminals["t30"] = {"state": "live", "status": {"state": "blocked"}, "turn": 0, "screen": AGY_TRUST.replace("/project-a/task-1", str(wt_root))}
         self.hc.terminals["t31"] = {"state": "live", "status": {"state": "idle"}, "turn": 1, "screen": QUOTA_SCREEN}
 
         stops: dict = {}

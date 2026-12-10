@@ -259,6 +259,7 @@ class FakeHc:
         waiter_results: Iterable[bool] | None = None,
         config: Any = None,
         strict_ls: bool = False,
+        strict_unique_names: bool = False,
     ) -> None:
         self.terminals: dict[str, dict[str, Any] | list[dict[str, Any] | str]] = {
             _strip_hc_prefix(k): copy.deepcopy(v) for k, v in (terminals or {}).items()
@@ -277,8 +278,10 @@ class FakeHc:
         self._clock = clock
         self._config = config
         self.strict_ls: bool = bool(strict_ls)
+        self.strict_unique_names: bool = bool(strict_unique_names)
         self._waiter_results = list(waiter_results) if waiter_results is not None else None
         self.last_worker_info: dict[str, Any] | None = None
+        self.last_start_error: dict[str, Any] | None = None
 
     @property
     def _server_running(self) -> bool:
@@ -435,7 +438,8 @@ class FakeHc:
     def call(self, *args: Any, errors: bool = False, env: Any = None, timeout: float = 60) -> Any:
         return self.hc(*args, errors=errors, env=env, timeout=timeout)
 
-    def get_raw(self, term: str, *, errors: bool = False) -> dict[str, Any] | None:
+    def get_raw(self, term: str, *, errors: bool = False, timeout: float = 60) -> dict[str, Any] | None:
+        _ = timeout
         if not self.server_running:
             return None
         row = self._get_entry(term, consume=True)
@@ -443,8 +447,8 @@ class FakeHc:
             return {"error": {"kind": "not_found", "message": f"no terminal {term}"}} if errors else None
         return row
 
-    def get(self, term: str) -> TerminalInfo | None:
-        raw = self.get_raw(term)
+    def get(self, term: str, *, timeout: float = 60) -> TerminalInfo | None:
+        raw = self.get_raw(term, timeout=timeout)
         if not raw or raw.get("error"):
             return None
         return TerminalInfo.from_dict(raw)
@@ -520,7 +524,8 @@ class FakeHc:
             return ""
         if info.get("state") != "live":
             return "exited"
-        state = (info.get("status") or {}).get("state")
+        from pmlib.terminals.hc import terminal_record_status
+        state = terminal_record_status(info)[0]
         return state if state in ("idle", "done", "blocked", "error") else ""
 
     def run(
@@ -536,9 +541,21 @@ class FakeHc:
         no_parent: bool = False,
         placement: Iterable[str] = (),
         env: Any = None,
+        errors: bool = False,
     ) -> dict[str, Any] | None:
         if not self.server_running:
             return None
+        if self.strict_unique_names and name:
+            for existing_addr in list(self.terminals):
+                if "/" in existing_addr:
+                    continue
+                existing = self._get_entry(existing_addr, consume=False)
+                if existing is not None and existing.get("state", "live") == "live" and existing.get("name") == name:
+                    return (
+                        {"error": {"kind": "name_taken", "message": f"terminal name {name!r} is already taken"}}
+                        if errors
+                        else None
+                    )
         p_opts, _, _ = _take_cli_opts(
             [str(x) for x in placement],
             {"--parent", "--tab", "--space"},
@@ -579,8 +596,18 @@ class FakeHc:
         labels: Iterable[str] = (),
         env: Any = None,
     ) -> str | None:
-        res = self.run(argv, name=name, cwd=cwd, labels=labels, bg=True, placement=placement, env=env)
-        return res.get("address") if isinstance(res, dict) else None
+        self.last_start_error = None
+        if type(self).run is FakeHc.run:
+            res = self.run(argv, name=name, cwd=cwd, labels=labels, bg=True, placement=placement, env=env, errors=True)
+        else:
+            res = self.run(argv, name=name, cwd=cwd, labels=labels, bg=True, placement=placement, env=env)
+        if isinstance(res, dict):
+            if res.get("error"):
+                err = res["error"]
+                self.last_start_error = dict(err) if isinstance(err, Mapping) else {"message": str(err)}
+                return None
+            return res.get("address")
+        return None
 
     def server_status(self) -> dict[str, Any] | None:
         return {"running": True} if self.server_running else None
@@ -1319,6 +1346,8 @@ class FakeProcs:
         self.terminated_pids: list[int] = []
         self.terminated_calls: list[dict[str, Any]] = []
         self.pid_commands: dict[int, str] = {}
+        self.pid_envs: dict[int, Mapping[str, str]] = {}
+        self._process_env_var_fn: Callable[[int, str], tuple[str, str | None]] | None = None
         self._tool_alive_fn: Callable[[int, int | None], bool] | None = None
         self._signal_tool_fn: Callable[[int, int, int | None], dict[str, Any]] | None = None
         self._next_pid = 10_000
@@ -1331,6 +1360,9 @@ class FakeProcs:
 
     def code_mark(self) -> list[tuple[str, int, int, int]] | None:
         return list(self._mark) if self._mark is not None else None
+
+    def pm_argv(self, args: Iterable[str] = ()) -> list[str]:
+        return [osutil.python_command(), str(self._launcher), *[str(a) for a in args]]
 
     def pm_script(self) -> str:
         return f"{osutil.python_command()} {osutil.shell_quote(self._launcher)}"
@@ -1400,6 +1432,16 @@ class FakeProcs:
                 return False
         self.terminated_pids.append(int(pid))
         return True
+
+    def process_env_var(self, pid: int, name: str) -> tuple[str, str | None]:
+        if self._process_env_var_fn is not None:
+            return self._process_env_var_fn(int(pid), name)
+        env = self.pid_envs.get(int(pid))
+        if env is None:
+            return "unknown", None
+        if name in env:
+            return "present", str(env[name])
+        return "missing", None
 
     def spawn_pm(
         self,
@@ -1506,11 +1548,13 @@ class StubGit:
             return self.git_results[key_args]
         return ""
 
-    def main_root(self, path: str | Path) -> str | None:
+    def main_root(self, path: str | Path, *, timeout: float | None = 30) -> str | None:
+        _ = timeout
         key = str(Path(path).resolve())
         return self.roots.get(key)
 
-    def project_root(self, path: str | Path) -> str | None:
+    def project_root(self, path: str | Path, *, timeout: float | None = 30) -> str | None:
+        _ = timeout
         key = str(Path(path).resolve())
         return self.roots.get(key, key if Path(path).is_dir() else None)
 
@@ -1715,6 +1759,7 @@ def make_ctx(
     home_kwargs: Mapping[str, Any] | None = None,
     candidate_pruner: Any = None,
     agy_dir: Path | str | None = None,
+    secret_backend: Any = None,
 ) -> Context:
     """Build a structurally isolated `Context` under `tmp_dir` with `Home` + `FileStore` + test fakes."""
     base = Path(tmp_dir)
@@ -1766,6 +1811,7 @@ def make_ctx(
         pi_sessions=base / "pi" / "sessions",
         herdr_docs=base / "herdr-app",
         candidate_pruner=candidate_pruner,
+        secret_backend=secret_backend,
     )
     ctx.agents = agents if agents is not None else AgentRegistry.from_context(ctx)
     ctx.caller = caller if caller is not None else Caller(ctx)

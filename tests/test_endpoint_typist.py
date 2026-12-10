@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -105,11 +106,11 @@ class EndpointTypistTest(unittest.TestCase):
 
     def _hold_lease(self, owner: str = "other:1") -> None:
         mb = endpoint_mailbox(self.ctx, self.ep)
-        self.assertTrue(mb.acquire_typist_lease(self.ep.uid, 4242, ttl_ms=75_000,
+        self.assertTrue(mb.acquire_typist_lease(self.ep.uid, os.getpid(), ttl_ms=75_000,
                                                 now_ms=int(self.clock.time() * 1000), owner=owner))
 
     def _release_lease(self, owner: str = "other:1") -> None:
-        endpoint_mailbox(self.ctx, self.ep).release_typist_lease(self.ep.uid, 4242, owner=owner)
+        endpoint_mailbox(self.ctx, self.ep).release_typist_lease(self.ep.uid, os.getpid(), owner=owner)
 
     # --- mailbox delivery ---
 
@@ -165,6 +166,28 @@ class EndpointTypistTest(unittest.TestCase):
         self.assertEqual(ft.deliveries, [])
         self.assertEqual(failed, [(item.envelope.env_id, "typist_busy")])
         self.assertEqual(endpoint_mailbox(self.ctx, self.ep).get(item.envelope.env_id).state, "failed")
+
+    def test_drain_reclaims_orphan_typist_json_from_dead_pid_without_waiting(self) -> None:
+        ft = FakeTransport(clock=self.clock)
+        mb, item = enqueue_for_endpoint(self.ctx, self.ep, self._env("after killed drain"))
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=10)
+        dead_pid = proc.pid
+        now_ms = int(self.clock.time() * 1000)
+        self.assertTrue(
+            mb.acquire_typist_lease(self.ep.uid, dead_pid, ttl_ms=75_000, now_ms=now_ms, owner=f"{dead_pid}:typist:dead")
+        )
+        _, meta_path = mb._typist_lease_paths(self.ep.uid)
+        self.assertTrue(meta_path.is_file())
+
+        t0 = self.clock.time()
+        res = drain_endpoint(self.ctx, self.ep, wait_for=[item.envelope.env_id], transport=ft, wait_s=30)
+        self.assertEqual(self.clock.time(), t0)
+        self.assertFalse(res.waited_out)
+        self.assertEqual([d["env_id"] for d in ft.deliveries], [item.envelope.env_id])
+        self.assertEqual(mb.get(item.envelope.env_id).state, "answered")
+        self.assertFalse(meta_path.exists())
+        self.assertIsNone(mb.typist_lease_holder(self.ep.uid))
 
     def test_a_send_left_queued_by_a_dead_drain_expires_instead_of_going_in_late(self) -> None:
         ft = FakeTransport(clock=self.clock)
@@ -325,21 +348,23 @@ class EndpointTypistTest(unittest.TestCase):
 
     def test_prompt_keys_are_pressed_only_while_holding_the_lease(self) -> None:
         ft = FakeTransport(clock=self.clock)
+        self.hc.terminals["t20"]["screen"] = "fixture menu"
         self._hold_lease()
-        self.assertIsNone(unblock_endpoint(self.ctx, self.ep, ["enter"], transport=ft))  # not tried: busy
+        self.assertIsNone(unblock_endpoint(self.ctx, self.ep, ["enter"], expected_screen="fixture menu", transport=ft))  # not tried: busy
         self.assertEqual(ft.unblocks, [])
         self._release_lease()
-        self.assertTrue(unblock_endpoint(self.ctx, self.ep, ["enter"], transport=ft))
+        self.assertTrue(unblock_endpoint(self.ctx, self.ep, ["enter"], expected_screen="fixture menu", transport=ft))
         self.assertEqual(ft.unblocks, [(self.ep.uid, ("enter",))])
         self.assertIsNone(endpoint_mailbox(self.ctx, self.ep).typist_lease_holder(self.ep.uid))
 
     def test_the_stall_watcher_presses_known_prompt_keys_through_the_lease(self) -> None:
         stalls = StallWatcher(self.ctx)
+        self.hc.terminals["t20"]["screen"] = "fixture menu"
         self._hold_lease()
-        self.assertIsNone(stalls._unblock("t20", ["1", "enter"]))
+        self.assertIsNone(stalls._unblock("t20", ["1", "enter"], "fixture menu"))
         self.assertNotIn("keys", self.hc.terminals["t20"])
         self._release_lease()
-        self.assertTrue(stalls._unblock("t20", ["1", "enter"]))
+        self.assertTrue(stalls._unblock("t20", ["1", "enter"], "fixture menu"))
         self.assertEqual(self.hc.terminals["t20"]["keys"], [["1", "enter"]])
 
     def test_a_brief_typed_without_its_turn_starting_is_retyped_only_while_nothing_moved(self) -> None:

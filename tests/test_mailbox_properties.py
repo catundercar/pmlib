@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
+from pmlib import osutil
 from pmlib.messaging.address import LogicalAddress
 from pmlib.messaging.envelope import P0_CONTROL, P1_USER, P2_RESUME, P4_BATCH, Envelope, new_env_id
 from pmlib.messaging.mailbox import MailboxStore
@@ -217,21 +221,176 @@ class TestMailboxProperties(unittest.TestCase):
         shared = self.root / "typists"
         a = MailboxStore(self.root / "pm", typist_dir=shared)
         b = MailboxStore(self.root / "endpoint", typist_dir=shared)
-        self.assertTrue(a.acquire_typist_lease("hc:local:t1", 100, ttl_ms=10_000, now_ms=0, owner="100:driver:x"))
-        # Another mailbox, same endpoint: excluded, even from the same pid under another token.
-        self.assertFalse(b.acquire_typist_lease("hc:local:t1", 100, ttl_ms=10_000, now_ms=1_000, owner="100:y"))
-        self.assertFalse(b.acquire_typist_lease("hc:local:t1", 200, ttl_ms=10_000, now_ms=1_000))
+        live_pid = os.getpid()
+        self.assertTrue(
+            a.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=0, owner=f"{live_pid}:driver:x")
+        )
+        # Another mailbox, same endpoint: excluded while the live holder's token holds an unexpired lease.
+        self.assertFalse(
+            b.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=1_000, owner=f"{live_pid}:y")
+        )
+        self.assertFalse(
+            b.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=1_000, owner="other:200")
+        )
         # The holder renews past its first expiry; nobody else gets in meanwhile.
-        self.assertTrue(a.acquire_typist_lease("hc:local:t1", 100, ttl_ms=10_000, now_ms=9_000, owner="100:driver:x"))
-        self.assertFalse(b.acquire_typist_lease("hc:local:t1", 200, ttl_ms=10_000, now_ms=15_000))
+        self.assertTrue(
+            a.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=9_000, owner=f"{live_pid}:driver:x")
+        )
+        self.assertFalse(
+            b.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=15_000, owner="other:200")
+        )
         self.assertEqual(a.typist_lease_holder("hc:local:t1", now_ms=15_000)["acquired_ms"], 0)
         # Release by someone else is a no-op; by the holder it frees the endpoint.
-        b.release_typist_lease("hc:local:t1", 200)
+        b.release_typist_lease("hc:local:t1", live_pid, owner="other:200")
         self.assertIsNotNone(b.typist_lease_holder("hc:local:t1", now_ms=15_000))
-        a.release_typist_lease("hc:local:t1", 100, owner="100:driver:x")
-        self.assertTrue(b.acquire_typist_lease("hc:local:t1", 200, ttl_ms=10_000, now_ms=16_000))
+        a.release_typist_lease("hc:local:t1", live_pid, owner=f"{live_pid}:driver:x")
+        self.assertTrue(
+            b.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=16_000, owner="other:200")
+        )
         # An expired lease is taken over.
-        self.assertTrue(a.acquire_typist_lease("hc:local:t1", 300, ttl_ms=10_000, now_ms=26_001))
+        self.assertTrue(
+            a.acquire_typist_lease("hc:local:t1", live_pid, ttl_ms=10_000, now_ms=26_001, owner="other:300")
+        )
+
+    def test_orphan_typist_lease_dead_same_host_pid_reclaimed_immediately(self) -> None:
+        shared = self.root / "typists"
+        a = MailboxStore(self.root / "pm", typist_dir=shared)
+        b = MailboxStore(self.root / "endpoint", typist_dir=shared)
+        # Spawn a short-lived child process and wait for it to exit so its PID is genuinely dead on this host.
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=10)
+        dead_pid = proc.pid
+        live_pid = os.getpid()
+
+        # 1. Unexpired lease owned by dead same-host PID -> immediately recognized as dead and reclaimed.
+        self.assertTrue(
+            a.acquire_typist_lease("hc:local:t7", dead_pid, ttl_ms=75_000, now_ms=1_000, owner=f"{dead_pid}:typist:dead")
+        )
+        self.assertIsNone(b.typist_lease_holder("hc:local:t7", now_ms=2_000))
+        self.assertTrue(
+            b.acquire_typist_lease("hc:local:t7", live_pid, ttl_ms=75_000, now_ms=2_000, owner=f"{live_pid}:typist:new")
+        )
+        holder = a.typist_lease_holder("hc:local:t7", now_ms=2_000)
+        self.assertIsNotNone(holder)
+        self.assertEqual(holder["owner_pid"], live_pid)
+        self.assertEqual(holder["owner"], f"{live_pid}:typist:new")
+        self.assertEqual(holder["acquired_ms"], 2_000)
+
+        # 2. Legacy typist.json without owner_host pointing to dead PID -> also reclaimed immediately.
+        _, meta_path = a._typist_lease_paths("hc:local:t8")
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            json.dumps({
+                "endpoint_uid": "hc:local:t8",
+                "owner": f"{dead_pid}:typist:legacy",
+                "owner_pid": dead_pid,
+                "acquired_ms": 1_000,
+                "renewed_ms": 1_000,
+                "lease_until_ms": 76_000,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(b.typist_lease_holder("hc:local:t8", now_ms=2_000))
+        self.assertTrue(b.reap_orphan_typist_lease("hc:local:t8", now_ms=2_000))
+        self.assertFalse(meta_path.exists())
+
+        # 3. Lease owned by a DIFFERENT host -> never stolen via local PID check before TTL expires.
+        self.assertTrue(
+            a.acquire_typist_lease(
+                "hc:local:t9", dead_pid, ttl_ms=10_000, now_ms=1_000, owner=f"{dead_pid}:typist:remote",
+                owner_host="other-host.invalid",
+            )
+        )
+        self.assertIsNotNone(b.typist_lease_holder("hc:local:t9", now_ms=2_000))
+        self.assertFalse(
+            b.acquire_typist_lease("hc:local:t9", live_pid, ttl_ms=10_000, now_ms=2_000, owner=f"{live_pid}:typist:local")
+        )
+        self.assertFalse(b.reap_orphan_typist_lease("hc:local:t9", now_ms=2_000))
+        # Once TTL expires, takeover succeeds.
+        self.assertTrue(
+            b.acquire_typist_lease("hc:local:t9", live_pid, ttl_ms=10_000, now_ms=11_001, owner=f"{live_pid}:typist:local")
+        )
+
+    def test_unknown_pid_state_falls_back_to_ttl_without_stealing_lease(self) -> None:
+        shared = self.root / "typists"
+        a = MailboxStore(self.root / "pm", typist_dir=shared)
+        b = MailboxStore(self.root / "endpoint", typist_dir=shared)
+        live_pid = os.getpid()
+        other_pid = live_pid + 10_000
+
+        self.assertTrue(
+            a.acquire_typist_lease(
+                "hc:local:t10", other_pid, ttl_ms=10_000, now_ms=1_000, owner=f"{other_pid}:typist:active"
+            )
+        )
+        _, meta_path = a._typist_lease_paths("hc:local:t10")
+        self.assertTrue(meta_path.is_file())
+
+        # Windows tasklist timeout / OSError / non-zero returncode / empty output must report "unknown"
+        # and NEVER steal an unexpired lease.
+        timeout_exc = subprocess.TimeoutExpired(cmd=["tasklist"], timeout=10)
+        for side_effect in (
+            timeout_exc,
+            OSError("tasklist unavailable"),
+            subprocess.CompletedProcess(["tasklist"], 1, stdout="", stderr="error"),
+            subprocess.CompletedProcess(["tasklist"], 0, stdout="   \n", stderr=""),
+        ):
+            with (
+                mock.patch.object(osutil, "WINDOWS", True),
+                mock.patch.object(osutil, "ctypes", None),
+                mock.patch.object(osutil.subprocess, "run", side_effect=[side_effect]),
+            ):
+                self.assertEqual(osutil.pid_state(other_pid), "unknown")
+
+        with (
+            mock.patch.object(osutil, "WINDOWS", True),
+            mock.patch.object(osutil, "ctypes", None),
+            mock.patch.object(osutil.subprocess, "run", side_effect=timeout_exc),
+        ):
+            self.assertIsNotNone(b.typist_lease_holder("hc:local:t10", now_ms=2_000))
+            self.assertFalse(
+                b.acquire_typist_lease(
+                    "hc:local:t10", live_pid, ttl_ms=10_000, now_ms=2_000, owner=f"{live_pid}:typist:contender"
+                )
+            )
+            self.assertFalse(b.reap_orphan_typist_lease("hc:local:t10", now_ms=2_000))
+            self.assertTrue(meta_path.is_file())
+            # Once TTL expires, takeover succeeds even while pid_state remains "unknown".
+            self.assertTrue(
+                b.acquire_typist_lease(
+                    "hc:local:t10", live_pid, ttl_ms=10_000, now_ms=11_001, owner=f"{live_pid}:typist:contender"
+                )
+            )
+
+        # Positive Windows tasklist CSV match -> "alive"; explicit INFO no-tasks response -> "dead".
+        with (
+            mock.patch.object(osutil, "WINDOWS", True),
+            mock.patch.object(osutil, "ctypes", None),
+            mock.patch.object(
+                osutil.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["tasklist"], 0, stdout=f'"python.exe","{other_pid}","Console","1","12,000 K"\r\n', stderr=""
+                ),
+            ),
+        ):
+            self.assertEqual(osutil.pid_state(other_pid), "alive")
+
+        with (
+            mock.patch.object(osutil, "WINDOWS", True),
+            mock.patch.object(osutil, "ctypes", None),
+            mock.patch.object(
+                osutil.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["tasklist"],
+                    0,
+                    stdout="INFO: No tasks are running which match the specified criteria.\r\n",
+                    stderr="",
+                ),
+            ),
+        ):
+            self.assertEqual(osutil.pid_state(other_pid), "dead")
 
     def test_idempotency_window_outlives_the_completed_item_cache(self) -> None:
         """A key dedupes for the whole `recent_keys` window (2048), not only while its finished item is still in

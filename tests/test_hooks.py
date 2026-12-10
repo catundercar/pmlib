@@ -357,6 +357,26 @@ class TakenIn(unittest.TestCase):
         self.assertEqual([e["at"] for e in events[1:5]], [self.local(2), self.local(3), self.local(4), self.local(5)])
         self.assertEqual(unanswered(events), [])  # the reply of the turn that took the words in answers them
 
+    def test_bare_hc_exit_notification_mid_turn_is_ignored_while_user_hc_mention_is_recorded(self):
+        path = self.write([self.prompt(0, "开始排查")])
+        self.hook("UserPromptSubmit", prompt="开始排查", transcript_path=path)
+        self.write([
+            self.reply(1),
+            self.queued(2, "<hc>t17m exited (exit 0). Read: hc read t17m</hc>"),
+            self.queued(3, "<hc>t18n exited (exit 1). Read: hc read t18n</hc>", kind="peer"),
+            self.queued(4, "为什么 <hc>t17m exited (exit 0)</hc> 之前会进气泡？"),
+            self.reply(5, "已修复。"),
+        ], append=True)
+        self.hook("Stop", last_assistant_message="已修复。", transcript_path=path)
+        self.assertEqual(
+            self.said(),
+            [
+                ("user", "开始排查"),
+                ("user", "为什么 <hc>t17m exited (exit 0)</hc> 之前会进气泡？"),
+                ("pm", "已修复。"),
+            ],
+        )
+
     def test_each_row_is_recorded_once_however_often_the_turn_ends(self):
         path = self.write([self.prompt(0, "先做看板"), self.queued(1, "先别合并")])
         self.hook("Stop", last_assistant_message="一", transcript_path=path)
@@ -980,8 +1000,9 @@ class TerminalUI(unittest.TestCase):
         start = next(c for c in self.herdr_calls if c[:2] == ("agent", "start"))
         name = start[2]
         self.assertTrue(len(name) <= 32 and name.endswith("-review"), name)  # herdr's limit for agent names
-        self.assertEqual(start[start.index("--", 3) + 1:],
-                         ("--model", "sonnet"))
+        rev_flags = start[start.index("--", 3) + 1:]
+        self.assertEqual(rev_flags[:2], ("--model", "sonnet"))
+        self.assertIn("--settings", rev_flags)
         prompt = next(c for c in self.herdr_calls if c[:2] == ("agent", "prompt"))
         self.assertEqual(prompt[2], name)
         self.assertIn("update tui-r-review --status done", prompt[3])
@@ -1810,6 +1831,228 @@ class PmSlowCommandGuardTests(unittest.TestCase):
                 self.hc.terminals["t7"] = {"address": "t7", "labels": labels}
                 self.assertEqual(self.fire("clocksleep", {"duration_ms": 1}), {})
         self.assertEqual(self.fire("clocksleep", {"duration_ms": 1}, pane=""), {})
+
+    def _fire_agy(self, name, args, *, pane="hc:t7", config=None, extra=None):
+        ctx = self.make(pane=pane, config=config)
+        data = {"cwd": self.repo, "hookEventName": "PreToolUse",
+                "toolCall": {"id": "call-1", "name": name, "args": args}, **(extra or {})}
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))), contextlib.redirect_stdout(out):
+            hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
+        return json.loads(out.getvalue()) if out.getvalue().strip() else {}
+
+    def test_agy_pm_blocks_repo_edit_write_and_allows_brief_write_file(self):
+        brief = Path(self.repo) / "briefs" / "task-1.md"
+        brief.parent.mkdir(exist_ok=True)
+        # write_file with agy's `Path` arg: repo files denied, briefs/*.md allowed; edit_file always denied.
+        self.assertEqual(self._fire_agy("write_file", {"Path": str(Path(self.repo) / "app.py")}).get("decision"), "deny")
+        self.assertEqual(self._fire_agy("write_file", {"Path": str(Path(self.repo) / "README.md")}).get("decision"), "deny")
+        self.assertEqual(self._fire_agy("edit_file", {"Path": str(brief)}).get("decision"), "deny")
+        self.assertEqual(self._fire_agy("write_file", {"Path": str(brief)}), {})
+        # Worker terminal is unaffected.
+        self.assertEqual(self._fire_agy("write_file", {"Path": str(Path(self.repo) / "app.py")}, pane="hc:t99"), {})
+        self.assertEqual(self._fire_agy("edit_file", {"Path": str(Path(self.repo) / "app.py")}, pane="hc:t99"), {})
+
+    def test_agy_pm_blocks_investigation_commands_schedule_and_daemon(self):
+        for cmd in (
+            "ssh remote-a 'ls -la'",
+            "SSHPASS=secret sshpass -e ssh remote-a 'uptime'",
+            "curl -s https://example.com/health",
+            "grep -rn token mods/",
+            "rg -n token mods/",
+            "find . -name '*.py'",
+            "git log -n 10 --oneline",
+            "git show HEAD",
+            "git diff main...HEAD",
+            "git grep token",
+            "python3 pm.py land task-1",
+        ):
+            with self.subTest(cmd=cmd):
+                res = self._fire_agy("run_command", {"CommandLine": cmd})
+                self.assertEqual(res.get("decision"), "deny", f"expected deny for {cmd}")
+        # IsDaemon background run_command, native schedule, manage_task, and native search tools are denied.
+        self.assertEqual(self._fire_agy("run_command", {"CommandLine": "git status", "IsDaemon": True}).get("decision"), "deny")
+        sched = self._fire_agy("schedule", {"DurationSeconds": 60, "Prompt": "check"})
+        self.assertEqual(sched.get("decision"), "deny")
+        self.assertIn("timer set", sched.get("reason", ""))
+        self.assertEqual(self._fire_agy("manage_task", {"Action": "status", "TaskId": "t1"}).get("decision"), "deny")
+        self.assertEqual(self._fire_agy("grep_search", {"Query": "foo"}).get("decision"), "deny")
+        self.assertEqual(self._fire_agy("find_by_name", {"Pattern": "*.py"}).get("decision"), "deny")
+        # Coordination commands and lightweight git status/diff --stat stay allowed.
+        for ok_cmd in (
+            "git status",
+            "git rev-parse HEAD",
+            "git diff --stat main...HEAD",
+            "python3 pm.py status",
+            "python3 pm.py diff task-1",
+            "python3 pm.py helper start --async 'inspect logs'",
+        ):
+            with self.subTest(ok_cmd=ok_cmd):
+                self.assertEqual(self._fire_agy("run_command", {"CommandLine": ok_cmd}), {})
+
+    def test_pm_per_turn_tool_threshold_enforces_handoff_and_preserves_coordination(self):
+        turn_meta = {"conversationId": "conv-1", "lastUserInput": "check deployment"}
+        ctx0 = self.make()
+        slug = project_slug(self.repo)
+        helper_report = ctx0.home.project(slug).root / "helpers" / "pm" / "probe.md"
+        helper_report.parent.mkdir(parents=True, exist_ok=True)
+        helper_report.write_text("# probe\n", encoding="utf-8")
+        repo_src = Path(self.repo) / "src" / "app.py"
+        repo_src.parent.mkdir(parents=True, exist_ok=True)
+        repo_src.write_text("x = 1\n", encoding="utf-8")
+        repo_brief = Path(self.repo) / "briefs" / "spec.md"
+        repo_brief.parent.mkdir(parents=True, exist_ok=True)
+        repo_brief.write_text("# spec\n", encoding="utf-8")
+        repo_evidence = Path(self.repo) / "evidence" / "tok" / "README.md"
+        repo_evidence.parent.mkdir(parents=True, exist_ok=True)
+        repo_evidence.write_text("# evidence\n", encoding="utf-8")
+
+        # Coordination commands & coordination reads (helpers/**, BOARD.md, briefs/, evidence/, /tmp report)
+        # must NOT count toward the investigation tool threshold.
+        for idx in range(1, 5):
+            self.assertEqual(
+                self._fire_agy("run_command", {"CommandLine": "python3 pm.py status"}, extra={**turn_meta, "stepIdx": idx}),
+                {},
+            )
+        for idx, coord_path in enumerate(
+            (helper_report, ctx0.home.board, repo_brief, repo_evidence, Path("/tmp/pm-analysis-report.md")),
+            start=5,
+        ):
+            self.assertEqual(
+                self._fire_agy("read_file", {"Path": str(coord_path)}, extra={**turn_meta, "stepIdx": idx}),
+                {},
+                f"coordination read {coord_path} should be exempt",
+            )
+        # 6 non-coordination investigation reads on repo source files are allowed.
+        for step in range(10, 16):
+            res = self._fire_agy("read_file", {"Path": str(repo_src)}, extra={**turn_meta, "stepIdx": step})
+            self.assertEqual(res, {}, f"investigation call {step - 9} within limit should pass")
+        # 7th non-coordination call (> default threshold 6) is denied with helper delegation prompt.
+        blocked = self._fire_agy("read_file", {"Path": str(repo_src)}, extra={**turn_meta, "stepIdx": 16})
+        self.assertEqual(blocked.get("decision"), "deny")
+        self.assertIn("helper start", blocked.get("reason", ""))
+        self.assertIn("7/6", blocked.get("reason", ""))
+        # Even after exceeding threshold, coordination reads (helpers/**, /tmp) and pm.py commands stay allowed.
+        self.assertEqual(
+            self._fire_agy("read_file", {"Path": str(helper_report)}, extra={**turn_meta, "stepIdx": 17}),
+            {},
+        )
+        self.assertEqual(
+            self._fire_agy("read_file", {"Path": "/tmp/pm-analysis-report.md"}, extra={**turn_meta, "stepIdx": 18}),
+            {},
+        )
+        self.assertEqual(
+            self._fire_agy("run_command", {"CommandLine": "python3 pm.py helper start --async 'check'"},
+                           extra={**turn_meta, "stepIdx": 19}),
+            {},
+        )
+        # A new user turn resets the counter.
+        self.assertEqual(
+            self._fire_agy("read_file", {"Path": str(repo_src)},
+                           extra={"conversationId": "conv-1", "lastUserInput": "next turn", "stepIdx": 20}),
+            {},
+        )
+        # Disabling via config pm.max_turn_tools=0 allows >6 calls.
+        for step in range(1, 9):
+            self.assertEqual(
+                self._fire_agy("read_file", {"Path": str(repo_src)},
+                               config={"pm": {"max_turn_tools": 0}},
+                               extra={"conversationId": "conv-2", "lastUserInput": "unbounded", "stepIdx": step}),
+                {},
+            )
+        # Claude/Codex PM with session_id emits additionalContext warning past threshold on repo reads.
+        for step in range(1, 7):
+            ctx = self.make(config={"lang": "zh"})
+            payload = {"hook_event_name": "PreToolUse", "tool_name": "Read", "session_id": "cc-s1",
+                       "tool_input": {"file_path": str(repo_src)}, "cwd": self.repo}
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(out):
+                hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
+            self.assertEqual(out.getvalue().strip(), "")
+        ctx = self.make(config={"lang": "zh"})
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "Read", "session_id": "cc-s1",
+                   "tool_input": {"file_path": str(repo_src)}, "cwd": self.repo}
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(out):
+            hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
+        warn = json.loads(out.getvalue())["hookSpecificOutput"]
+        self.assertIn("additionalContext", warn)
+        self.assertIn("helper start", warn["additionalContext"])
+
+    def test_pm_turn_hook_isolates_foreign_engines_and_custom_codex_home(self):
+        # 1. Agy PM ignores UserPromptSubmit/Stop even from a custom CODEX_HOME outside ~/.codex/.
+        custom_cx_home = self.base / "custom-cx-profile"
+        custom_cx_tr = custom_cx_home / "sessions" / "2026" / "12" / "05" / "custom-session.jsonl"
+        custom_cx_tr.parent.mkdir(parents=True, exist_ok=True)
+        custom_cx_tr.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "cx-custom-1", "cwd": self.repo, "source": "cli"}}) + "\n",
+            encoding="utf-8",
+        )
+        ctx = self.make()
+        ctx.env = {**dict(ctx.env), "CODEX_HOME": str(custom_cx_home)}
+        reg_path = ctx.home.registration(project_slug(self.repo))
+        reg_path.write_text(json.dumps({**json.loads(reg_path.read_text()), "agent": "agy"}))
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": self.repo,
+            "session_id": "cx-custom-1",
+            "transcript_path": str(custom_cx_tr),
+            "prompt": "Reply with exactly OK",
+        }
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+            hooks.cmd_hook_turn(argparse.Namespace(), ctx=ctx)
+        proj_dir = ctx.home.project_for(self.repo).root
+        self.assertFalse((proj_dir / "taken-in.json").exists())
+        self.assertFalse((proj_dir / "pm-turn.json").exists())
+        self.assertFalse((proj_dir / "conversation.jsonl").exists())
+
+        # 2. Claude PM ignores Codex subprocess with custom CODEX_HOME (no /.codex/ in path).
+        reg_path.write_text(json.dumps({**json.loads(reg_path.read_text()), "agent": "claude"}))
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({**payload, "turn_id": "turn-1"}))):
+            hooks.cmd_hook_turn(argparse.Namespace(), ctx=ctx)
+        self.assertFalse((proj_dir / "taken-in.json").exists())
+        self.assertFalse((proj_dir / "pm-turn.json").exists())
+        self.assertFalse((proj_dir / "conversation.jsonl").exists())
+
+        # 3. Codex PM ignores one-shot `codex exec` child (`source: "exec"`), even with a >22 KiB session_meta line.
+        exec_tr = custom_cx_home / "sessions" / "2026" / "12" / "05" / "exec-probe.jsonl"
+        large_meta = {
+            "type": "session_meta",
+            "payload": {
+                "id": "cx-exec-1",
+                "cwd": self.repo,
+                "base_instructions": {"text": "x" * 32_768},
+                "source": "exec",
+                "originator": "codex_exec",
+            },
+        }
+        exec_line = json.dumps(large_meta) + "\n"
+        self.assertGreater(len(exec_line.encode("utf-8")), 32_768)
+        exec_tr.write_text(exec_line, encoding="utf-8")
+        reg_path.write_text(json.dumps({**json.loads(reg_path.read_text()), "agent": "codex"}))
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({**payload, "session_id": "cx-exec-1", "transcript_path": str(exec_tr), "turn_id": "turn-2"}))):
+            hooks.cmd_hook_turn(argparse.Namespace(), ctx=ctx)
+        self.assertFalse((proj_dir / "taken-in.json").exists())
+        self.assertFalse((proj_dir / "pm-turn.json").exists())
+        self.assertFalse((proj_dir / "conversation.jsonl").exists())
+
+        # 4. Codex PM ignores Claude subprocess with custom CLAUDE_CONFIG_DIR.
+        custom_cl_home = self.base / "custom-cl-profile"
+        custom_cl_tr = custom_cl_home / "projects" / "repo" / "cl-sub.jsonl"
+        custom_cl_tr.parent.mkdir(parents=True, exist_ok=True)
+        custom_cl_tr.write_text("", encoding="utf-8")
+        ctx_cl = self.make()
+        reg_path.write_text(json.dumps({**json.loads(reg_path.read_text()), "agent": "codex"}))
+        ctx_cl.env = {**dict(ctx_cl.env), "CLAUDE_CONFIG_DIR": str(custom_cl_home)}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({**payload, "session_id": "cl-sub", "transcript_path": str(custom_cl_tr)}))):
+            hooks.cmd_hook_turn(argparse.Namespace(), ctx=ctx_cl)
+        self.assertFalse((proj_dir / "conversation.jsonl").exists())
+
+        # 5. Real interactive Codex PM (`source: "cli"`) IS recorded normally.
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({**payload, "prompt": "看下状态", "turn_id": "turn-3"}))):
+            hooks.cmd_hook_turn(argparse.Namespace(), ctx=ctx)
+        self.assertTrue((proj_dir / "conversation.jsonl").exists())
+        self.assertIn("看下状态", (proj_dir / "conversation.jsonl").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

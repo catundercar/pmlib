@@ -995,7 +995,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "name": f"pm-{slug}", "project": "proj", "repo": str(repo), "pane": "hc:t7",
                 "terminal": "t7", "runtime": "hc", "agent": "claude", "epoch": 1, "endpoint": ep.to_dict(),
             })
-            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0)
+            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, coalesce_seconds=0, passive_confirmations=False)
             changes = FakeChangeWaiter()
             Conversation(ctx, repo).record("user", msg_id="u10", text="Fix build")
             dlv._supervisor.tracker.begin_turn(terminal="t7", agent_kind="claude", cause="user", msg_ids=["u10"], from_hook=True)
@@ -1049,7 +1049,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
             })
             Conversation(ctx2, repo2).record("thread", task="proj2-t1", title="t1", status="review", by="hc:t20", text="status=review", wake=True)
             log_sz = (ctx2.home.project_for(repo2).conversation).stat().st_size
-            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0)
+            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0, coalesce_seconds=0, passive_confirmations=False)
             changes2 = FakeChangeWaiter()
             dlv2._supervisor.tracker.ensure_mailbox_migrated()
             batch_env = Envelope(
@@ -1184,7 +1184,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "terminal": "t7", "runtime": "hc", "seat": True, "agent": "claude", "epoch": 1, "endpoint": ep.to_dict(),
             })
             ctx.seat_alive = lambda _r, _rec, _t=None: False
-            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0)
+            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, coalesce_seconds=0, passive_confirmations=False)
             env = Envelope(
                 env_id="env_u7s", idempotency_key="chat.user:u7s", schema_version=1,
                 created_ms=int(clock.time() * 1000), kind="chat.user",
@@ -1284,7 +1284,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "terminal": "t7", "runtime": "hc", "agent": "claude", "epoch": 1, "endpoint": ep.to_dict(),
             })
             Conversation(ctx, repo).record("thread", task="proj-t1", title="t1", status="review", by="hc:t20", text="status=review", wake=True)
-            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0)
+            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, coalesce_seconds=0, passive_confirmations=False)
             changes = FakeChangeWaiter()
 
             # Initial delivery #1
@@ -1440,7 +1440,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "name": f"pm-{slug2}", "project": "proj", "repo": str(repo2), "pane": "hc:t7",
                 "terminal": "t7", "runtime": "hc", "seat": True, "agent": "claude", "epoch": 1, "endpoint": ep2.to_dict(),
             })
-            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0)
+            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0, coalesce_seconds=0, passive_confirmations=False)
             changes2 = FakeChangeWaiter()
             Conversation(ctx2, repo2).record("user", msg_id="u_err_wedge", text="Check prod")
             dlv2._supervisor.tracker.begin_turn(terminal="t7", agent_kind="claude", cause="user", msg_ids=["u_err_wedge"], from_hook=True)
@@ -1621,7 +1621,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "terminal": "t1k6", "runtime": "hc", "seat": True, "agent": "agy", "epoch": 2,
                 "endpoint": ep.to_dict(),
             })
-            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, unknown_wait=0)
+            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, unknown_wait=0, coalesce_seconds=0, passive_confirmations=False)
             changes = FakeChangeWaiter()
 
             # Prime idle baseline, then append a waking worker report.
@@ -1695,7 +1695,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "terminal": "t2", "runtime": "hc", "seat": True, "agent": "codex", "epoch": 1,
                 "endpoint": ep2.to_dict(),
             })
-            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0, unknown_wait=0)
+            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0, unknown_wait=0, coalesce_seconds=0, passive_confirmations=False)
             tr2 = FakeTransport(clock=clock2)
             tr2.configure(
                 ep2,
@@ -1765,7 +1765,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "terminal": "t1", "runtime": "hc", "seat": True, "agent": "agy", "epoch": 1,
                 "endpoint": ep.to_dict(),
             })
-            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, unknown_wait=0)
+            dlv = Deliverer(ctx, repo, watchers=(), holds=(), settle=0, unknown_wait=0, coalesce_seconds=0, passive_confirmations=False)
             changes = FakeChangeWaiter()
             Conversation(ctx, repo).record(
                 "thread", task="p1-a", title="Task A", status="done",
@@ -1841,7 +1841,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 by="hc:t2", text="PM approved merge", source="pm",
             )
 
-            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0)
+            dlv2 = Deliverer(ctx2, repo2, watchers=(), holds=(), settle=0, coalesce_seconds=0, passive_confirmations=False)
             mb2 = dlv2._supervisor.tracker.pm_mailbox
             stale_env = Envelope(
                 env_id="env_01a2208260c6_55e4abef",
@@ -1874,6 +1874,213 @@ class CarbonReviewFixesTests(unittest.TestCase):
             dlv2.look(FakeChangeWaiter(), {}, {})
             self.assertEqual(len(hc2.sent), 1)
             self.assertIn("p2-b-review", hc2.sent[0][1])
+
+    def test_w6_prose_401_not_misclassified_and_real_dialog_handoff_closes_incident_row(self) -> None:
+        # Case A (#698): PM's normal reply mentions `鉴权返回 401` above the prompt -> W6 classify_screen must
+        # return `no_dialog` and proceed to `nudge_enter`, never falsely entering `blocked`/`auth`.
+        with tempfile.TemporaryDirectory() as tmp1:
+            h = FakePmAgentHarness(Path(tmp1))
+            h.send_user_message("Check staging-a", msg_id="u698")
+            h.transport.configure(
+                h.ep,
+                next_deliver=DeliverOutcome(status="typed", started_turn=False, observed_turn=1, detail="unstarted"),
+            )
+            h.pump_delivery()
+            prose_401_screen = (
+                "● （clean-staging-a 实测 staging-a /api/* 确实开启了鉴权返回 401，仅 ext-plugin 已为空基线。）\n"
+                "────────────────────────────────────────\n"
+                "> \n"
+                "auto · Gemini 4 Neon · high\n"
+            )
+            h.set_terminal(agent_status="idle", screen=prose_401_screen, has_draft=False)
+            for _ in range(8):
+                h.tick_supervisor(5.0, screen=prose_401_screen)
+                if any(keys == ("enter",) for _uid, keys in h.transport.unblocks):
+                    break
+            self.assertIn((h.ep.uid, ("enter",)), h.transport.unblocks)
+            self.assertNotEqual(h.supervisor.tracker.read()["turn"]["phase"], "blocked")
+
+        # Case B: When W5/W6 classify_screen genuinely hits a dialog (e.g. update or auth), the opened
+        # `pm-incident` row in `conversation.jsonl` MUST get a closing `resolved` event (never dangle open).
+        with tempfile.TemporaryDirectory() as tmp2:
+            h2 = FakePmAgentHarness(Path(tmp2))
+            h2.send_user_message("Run build", msg_id="u698b")
+            h2.transport.configure(
+                h2.ep,
+                next_deliver=DeliverOutcome(status="typed", started_turn=False, observed_turn=1, detail="unstarted"),
+            )
+            h2.pump_delivery()
+            auth_banner = "Authentication failed: token expired. Please login again.\n"
+            h2.set_terminal(agent_status="idle", screen=auth_banner, has_draft=False)
+            for _ in range(6):
+                h2.tick_supervisor(5.0, screen=auth_banner)
+                if h2.supervisor.tracker.read()["turn"]["phase"] == "blocked":
+                    break
+            st_blocked = h2.supervisor.tracker.read()
+            self.assertEqual(st_blocked["turn"]["phase"], "blocked")
+            self.assertEqual((st_blocked.get("incident") or {}).get("status"), "resolved")
+            inc_rows = h2.incident_events()
+            self.assertTrue(inc_rows, "expected pm-incident events in conversation.jsonl")
+            self.assertEqual(inc_rows[0]["status"], "open")
+            self.assertEqual(inc_rows[-1]["status"], "resolved")
+            self.assertEqual(inc_rows[0]["key"], inc_rows[-1]["key"])
+
+    def test_supervisor_closes_dangling_incident_and_reaps_stale_typed_batch_when_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = FakePmAgentHarness(Path(tmp))
+            # Seed a pre-existing dangling `open/classify_screen` row in conversation.jsonl (like skill L3420).
+            dangling_key = "hc:local:t7:4100:1033:W6"
+            Conversation(h.ctx, h.repo).record(
+                "event",
+                source="pm-incident",
+                wake=False,
+                by="hc:t7",
+                key=dangling_key,
+                incident_id="inc:1325:W6:1796521455079",
+                incident_class="W6",
+                status="open",
+                stage=0,
+                step="classify_screen",
+                folded=False,
+                reason="submitted_timeout",
+                text="正在自动恢复：classify_screen",
+            )
+            # Seed an orphaned `typed` event.batch in pm_mailbox after later batches were received and a later turn ended.
+            mb = h.supervisor.tracker.pm_mailbox
+            stale_env = Envelope(
+                env_id="env_01a2490586c5_81c70a9a",
+                idempotency_key=f"batch:{h.slug}:100-200",
+                schema_version=1,
+                created_ms=h.now_ms() - 120_000,
+                kind="event.batch",
+                sender=Principal.supervisor(h.slug),
+                recipient=LogicalAddress.pm(h.slug),
+                project=h.slug,
+                cause={"kind": "deliver_batch", "start": 100, "end": 200},
+                priority=P4_BATCH,
+                body={"text": "[from pm.py deliver] 1 event(s) (100-200)", "start": 100, "end": 200},
+                require_reply=True,
+            )
+            mb.enqueue(stale_env, initial_state="accepted", now_ms=h.now_ms() - 120_000, target_endpoint_uid=h.ep.uid, endpoint_epoch=1)
+            mb.transition(stale_env.env_id, "typed", now_ms=h.now_ms() - 115_000, attempts=1, target_endpoint_uid=h.ep.uid, endpoint_epoch=1)
+            # Keep a `typed` chat.user item as well to prove user messages are NEVER auto-superseded.
+            user_env = Envelope(
+                env_id="env_01a2490586c5_userkeep",
+                idempotency_key=f"ui:{h.slug}:u-keep",
+                schema_version=1,
+                created_ms=h.now_ms() - 120_000,
+                kind="chat.user",
+                sender=Principal.user(),
+                recipient=LogicalAddress.pm(h.slug),
+                project=h.slug,
+                cause={"kind": "user"},
+                priority=P1_USER,
+                body={"text": "Still waiting", "msg_id": "u-keep"},
+                require_reply=True,
+            )
+            mb.enqueue(user_env, initial_state="accepted", now_ms=h.now_ms() - 120_000, target_endpoint_uid=h.ep.uid, endpoint_epoch=1)
+            mb.transition(user_env.env_id, "typed", now_ms=h.now_ms() - 115_000, attempts=1, target_endpoint_uid=h.ep.uid, endpoint_epoch=1)
+
+            # Later batch [300, 400] was received and a later hook-confirmed turn finished cleanly
+            # (on hooked claude/agy sessions `settle_typed_on_reply` is False, so orphaned `typed` items linger).
+            Delivery(h.ctx, h.repo, settle=0).ack_delivery(300, 400)
+            h.supervisor.tracker.append_observation(
+                {"src": "hook", "kind": "hook_prompt", "t": h.now_ms() - 30_000, "terminal": h.ep.terminal, "agent_kind": "agy", "cause": "deliver", "batch": [300, 400]},
+                reduce_now=True,
+            )
+            h.supervisor.tracker.append_observation(
+                {"src": "supervisor", "kind": "hc_state", "t": h.now_ms() - 29_500, "state": "live", "status": "working", "status_ms": h.now_ms() - 29_500, "turn": 2, "reported": True, "endpoint": h.ep.to_dict()},
+                reduce_now=True,
+            )
+            h.supervisor.tracker.append_observation(
+                {"src": "watcher:agy", "kind": "step_reply", "t": h.now_ms() - 10_000, "close_turn": True},
+                reduce_now=True,
+            )
+            # Confirm the orphaned `typed` batch is still sitting in `typed` before EndpointDriver reaps it.
+            self.assertEqual(mb.get(stale_env.env_id).state, "typed")
+
+            h.set_terminal(agent_status="idle", turn=2, screen="> ")
+            h.tick_supervisor(1.0, screen="> ")
+            h.tick_supervisor(1.0, screen="> ")  # idempotent on repeated ticks
+            h.pump_delivery()
+
+            inc_rows = [e for e in h.incident_events() if e.get("key") == dangling_key]
+            self.assertEqual([e["status"] for e in inc_rows], ["open", "resolved"])
+            self.assertTrue(inc_rows[-1]["folded"])
+            self.assertEqual(mb.get(stale_env.env_id).state, "superseded")
+            self.assertEqual(mb.get(stale_env.env_id).hold_reason, "superseded_by_later_batch")
+            self.assertEqual(mb.get(user_env.env_id).state, "typed")
+
+    def test_api_error_above_empty_composer_never_enters_blocked_dialog_or_emits_w3_alert(self) -> None:
+        api_err_screen = (
+            "> #env_01d289835838_9ca57986\n"
+            "  Can the platform knowledge base also be used as agent knowledge?\n"
+            "\n"
+            "  Ran 2 shell commands · 1 failed\n"
+            "\n"
+            ":: API Error: The response stopped arriving. The response above may be incomplete.\n"
+            "\n"
+            "────────────────────────────────────\n"
+            "────────────────────────────────────\n"
+        )
+
+        # Case A: W6 `classify_screen` sees the exact API Error screen above an empty double-line composer ->
+        # must classify as non-dialog `api_error` and escalate to W2, NEVER setting phase="blocked" or firing W3.
+        with tempfile.TemporaryDirectory() as tmp1:
+            h = FakePmAgentHarness(Path(tmp1))
+            h.send_user_message("Check knowledge base integration", msg_id="u-api-err-1")
+            h.transport.configure(
+                h.ep,
+                next_deliver=DeliverOutcome(status="typed", started_turn=False, observed_turn=1, detail="unstarted"),
+            )
+            h.pump_delivery()
+            h.set_terminal(agent_status="idle", screen=api_err_screen, has_draft=False)
+            for _ in range(6):
+                h.tick_supervisor(5.0, screen=api_err_screen)
+            st = h.supervisor.tracker.read()
+            self.assertNotEqual(st["turn"]["phase"], "blocked")
+            self.assertEqual(st["turn"]["phase"], "idle")
+            self.assertIsInstance(st.get("incident"), dict)
+            self.assertEqual(st["incident"]["class"], "W2")
+            self.assertEqual(st["incident"]["reason"], "api_error")
+            self.assertIn("The response stopped arriving", st["incident"]["error"])
+            self.assertNotIn("#env_", st["incident"]["error"])
+            self.assertFalse(any(a[2].get("class") == "W3" for a in h.alerts))
+            self.assertEqual(h.transport.unblocks, [])
+
+        # Case B: `hc_state` reports `blocked` while screen shows the plain API Error -> supervisor downgrades
+        # it to `error` (never `phase="blocked"`, never emits W3 dialog alert), and degraded / live_snapshot
+        # views also refuse to report `phase="blocked"` for `error` or API-error screens.
+        with tempfile.TemporaryDirectory() as tmp2:
+            h2 = FakePmAgentHarness(Path(tmp2))
+            h2.send_user_message("Check knowledge base integration", msg_id="u-api-err-2")
+            h2.pump_delivery()
+            h2.supervisor.tracker.append_observation(
+                {"src": "hook", "kind": "hook_prompt", "t": h2.now_ms(), "cause": "user", "msg_ids": ["u-api-err-2"]},
+                reduce_now=True,
+            )
+            h2.set_terminal(agent_status="blocked", screen=api_err_screen)
+            st2, _ = h2.tick_supervisor(2.0, screen=api_err_screen)
+            self.assertNotEqual(st2["turn"]["phase"], "blocked")
+            self.assertEqual(st2["turn"]["phase"], "idle")
+            self.assertFalse(any(a[2].get("class") == "W3" for a in h2.alerts))
+
+            # Stale supervisor heartbeat (degraded view) with `status="error"` or `status="blocked"` + API Error screen.
+            h2.clock.advance(60.0)
+            reg = h2.ctx.store.registration(h2.slug)
+            info_blk = h2.hc.get_raw("t7")
+            view_blk = read_pm_turn_view(h2.ctx, h2.repo, reg, term_info=info_blk, revive=False)
+            self.assertNotEqual(view_blk["turn"]["phase"], "blocked")
+            self.assertEqual(view_blk["turn"]["phase"], "idle")
+
+            h2.set_terminal(agent_status="error", screen=api_err_screen)
+            info_err = h2.hc.get_raw("t7")
+            view_err = read_pm_turn_view(h2.ctx, h2.repo, reg, term_info=info_err, revive=False)
+            self.assertNotEqual(view_err["turn"]["phase"], "blocked")
+            self.assertEqual(view_err["turn"]["phase"], "idle")
+            live_err = h2.supervisor.tracker.live_snapshot(reg, term_info=info_err)
+            self.assertNotEqual(live_err["phase"], "blocked")
+            self.assertEqual(live_err["phase"], "idle")
 
 
 if __name__ == "__main__":

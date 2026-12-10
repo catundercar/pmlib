@@ -24,7 +24,7 @@ if str(TESTS_DIR) not in sys.path:
 
 from fakes import FakeClock, make_ctx, run_main  # noqa: E402
 from pmlib.agents.sessions import claude_folder  # noqa: E402
-from pmlib.views.tokens import estimate_cost_and_savings, token_analytics  # noqa: E402
+from pmlib.views.tokens import estimate_cost_and_savings, estimate_weighted_tokens, token_analytics  # noqa: E402
 from pmlib.views.tokens_cache import (  # noqa: E402
     parse_agy_line,
     parse_claude_line,
@@ -147,9 +147,37 @@ class ParserUnitTests(unittest.TestCase):
         parse_agy_line({"type": "CHECKPOINT", "status": "DONE", "step_index": 12, "created_at": ts},
                        line_end=550, seen_list=seen_list, seen_set=seen_set, deltas=deltas, meta=meta)
 
+        # Non-DONE terminal rows (ERROR / CANCELED) with tokens MUST be counted; in-progress (RUNNING/PENDING) ignored.
+        parse_agy_line({
+            "type": "PLANNER_RESPONSE",
+            "status": "ERROR",
+            "step_index": 13,
+            "created_at": ts,
+            "input_tokens": 2500,
+            "output_tokens": 600,
+            "cache_read_tokens": 150000,
+        }, line_end=600, seen_list=seen_list, seen_set=seen_set, deltas=deltas, meta=meta)
+        parse_agy_line({
+            "type": "PLANNER_RESPONSE",
+            "status": "CANCELED",
+            "step_index": 14,
+            "created_at": ts,
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cache_read_tokens": 10000,
+        }, line_end=650, seen_list=seen_list, seen_set=seen_set, deltas=deltas, meta=meta)
+        parse_agy_line({
+            "type": "PLANNER_RESPONSE",
+            "status": "PENDING",
+            "step_index": 15,
+            "created_at": ts,
+            "input_tokens": 9999,
+        }, line_end=700, seen_list=seen_list, seen_set=seen_set, deltas=deltas, meta=meta)
+
         vals = list(deltas.values())[0]
-        # calls=2 (1 PLANNER_RESPONSE + 1 CHECKPOINT), errors=1, input=7300, output=4400, cache_read=192000
-        self.assertEqual(vals[:7], [2, 1, 7300, 4400, 192000, 0, 0])
+        # calls=4 (1 DONE PLANNER_RESPONSE + 1 DONE CHECKPOINT + 1 ERROR + 1 CANCELED), errors=1
+        # input=7300+2500+500=10300, output=4400+600+100=5100, cache_read=192000+150000+10000=352000
+        self.assertEqual(vals[:7], [4, 1, 10300, 5100, 352000, 0, 0])
 
     def test_codex_subtracts_cached_without_double_counting(self):
         seen_list, seen_set, deltas = [], set(), {}
@@ -268,6 +296,28 @@ class ParserUnitTests(unittest.TestCase):
             cache_write_1h_tok=0,
         )
         self.assertAlmostEqual(write_only_delta, -1.25, places=6)
+
+    def test_price_weighted_tokens_formula(self):
+        # Gemini ($2 in, $12 out [6x], $0.20 cache_read [0.1x]):
+        # 1000*1 + 500*6 + 100000*0.1 = 1000 + 3000 + 10000 = 14000
+        self.assertEqual(
+            estimate_weighted_tokens(
+                "gemini-4-neon-medium",
+                input_tok=1000, output_tok=500, cache_read_tok=100_000,
+                cache_write_5m_tok=0, cache_write_1h_tok=0,
+            ),
+            14_000,
+        )
+        # Claude Opus ($5 in, $25 out [5x], $0.50 cr [0.1x], $6.25 cw5 [1.25x], $10 cw1 [2x]):
+        # 1000 + 200*5 + 10000*0.1 + 400*1.25 + 100*2 = 1000 + 1000 + 1000 + 500 + 200 = 3700
+        self.assertEqual(
+            estimate_weighted_tokens(
+                "claude-opus-4-6",
+                input_tok=1000, output_tok=200, cache_read_tok=10_000,
+                cache_write_5m_tok=400, cache_write_1h_tok=100,
+            ),
+            3_700,
+        )
 
 
 class TokenAnalyticsIntegrationTests(unittest.TestCase):
@@ -926,21 +976,261 @@ class TokenAnalyticsIntegrationTests(unittest.TestCase):
                  "model": "gemini-4-neon-medium", "input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 9000},
                 {"step_index": 2, "type": "CHECKPOINT", "status": "DONE", "created_at": ts_today,
                  "input_tokens": 2000, "output_tokens": 3000, "cache_read_tokens": 150000},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "ERROR", "created_at": ts_today,
+                 "model": "gemini-4-neon-medium", "input_tokens": 500, "output_tokens": 100, "cache_read_tokens": 9400},
             ])
-            # Seed a stale v3 DB (from before CHECKPOINT support) to verify SCHEMA_VERSION bump forces clean rebuild.
+            # Seed a stale v4 DB (from before non-DONE + codex_exec support) to verify SCHEMA_VERSION bump forces clean rebuild.
             db_path = ctx.home.token_usage_db
             db_path.parent.mkdir(parents=True, exist_ok=True)
             con = sqlite3.connect(str(db_path))
             con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            con.execute("INSERT INTO meta(key, value) VALUES('schema_version', '3')")
+            con.execute("INSERT INTO meta(key, value) VALUES('schema_version', '4')")
             con.commit()
             con.close()
 
-            self.assertEqual(SCHEMA_VERSION, "4")
+            self.assertEqual(SCHEMA_VERSION, "5")
             sl = token_analytics(ctx)["projects"]["alpha"]["ranges"]["today"]
-            # Total = (1000+200+9000) + (2000+3000+150000) = 10200 + 155000 = 165200
-            self.assertEqual(sl["pm"]["total_tokens"], 165200)
-            self.assertEqual(sl["pm"]["requests"], 2)
+            # Total = (1000+200+9000) + (2000+3000+150000) + (500+100+9400) = 10200 + 155000 + 10000 = 175200
+            self.assertEqual(sl["pm"]["total_tokens"], 175200)
+            self.assertEqual(sl["pm"]["requests"], 3)
+            # Weighted (gemini 1x in, 6x out, 0.1x cr):
+            # in=3500, out=3300*6=19800, cr=168400*0.1=16840 -> 40140
+            self.assertEqual(sl["pm"]["weighted_tokens"], 40140)
+            self.assertEqual(sl["pm"]["estimated_cost_usd"], sl["pm"]["cost_usd"])
+            self.assertEqual(sl["kpi"]["pm_weighted_tokens"], 40140)
+            self.assertEqual(sl["kpi"]["pm_estimated_cost_usd"], sl["pm"]["cost_usd"])
+
+    def test_codex_exec_and_worker_sessions_never_misattributed_to_pm(self):
+        """Codex exec probes and worker Codex sessions must not be attributed to PM even if they leaked
+        into taken-in.json or pm-turn.json (e.g. from an agy PM shell), while real Codex PM sessions stay PM."""
+        now_dt = datetime.datetime(2026, 11, 28, 14, 30, 0)
+        ts_today = _iso_utc(now_dt - datetime.timedelta(minutes=5))
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, repo, wt = self._seed_project(tmp, now_dt)
+            ctx.home.registration("alpha").write_text(json.dumps({
+                "name": "pm-alpha",
+                "project": "alpha",
+                "repo": str(repo),
+                "agent": "agy",
+                "agent_session": {"kind": "agy", "id": "agy-pm-live"},
+            }), encoding="utf-8")
+            ctx.home.task("alpha-cx-worker").write_text(json.dumps({
+                "id": "alpha-cx-worker",
+                "number": 20,
+                "title": "Codex worker task",
+                "project": "alpha",
+                "repo": str(repo),
+                "worktree": str(wt),
+                "status": "in_progress",
+                "session": {"kind": "codex", "id": "cx-wrk-1"},
+            }), encoding="utf-8")
+
+            cx_exec_path = ctx.codex_sessions / "2026" / "11" / "28" / "rollout-exec.jsonl"
+            cx_wrk_path = ctx.codex_sessions / "2026" / "11" / "28" / "rollout-worker.jsonl"
+            cx_mismatch_path = ctx.codex_sessions / "2026" / "11" / "28" / "rollout-mismatch.jsonl"
+            cx_real_pm_path = ctx.codex_sessions / "2026" / "11" / "28" / "rollout-real-pm.jsonl"
+
+            # 1. codex exec one-shot probe leaked into taken-in.json AND pm-turn.json
+            _write_jsonl(cx_exec_path, [
+                {"type": "session_meta", "timestamp": ts_today,
+                 "payload": {"id": "cx-exec-1", "cwd": str(repo), "source": "exec", "originator": "codex_exec"}},
+                {"type": "response_item", "timestamp": ts_today,
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Reply with exactly OK"}]}},
+                {"type": "turn_context", "timestamp": ts_today, "payload": {"model": "gpt-6.1-sol"}},
+                {"type": "token_usage_record", "timestamp": ts_today,
+                 "payload": {"response_id": "r-exec", "input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 100}},
+            ])  # 1100 tokens -> other:alpha
+            # 2. Codex worker leaked into taken-in.json
+            _write_jsonl(cx_wrk_path, [
+                {"type": "session_meta", "timestamp": ts_today,
+                 "payload": {"id": "cx-wrk-1", "cwd": str(wt), "source": "cli"}},
+                {"type": "response_item", "timestamp": ts_today,
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[Task: Codex worker task. From the PM]\nReporting (task #20 alpha-cx-worker):"}]}},
+                {"type": "turn_context", "timestamp": ts_today, "payload": {"model": "gpt-6.1-sol"}},
+                {"type": "token_usage_record", "timestamp": ts_today,
+                 "payload": {"response_id": "r-wrk", "input_tokens": 2000, "cached_input_tokens": 1000, "output_tokens": 200}},
+            ])  # 2200 tokens -> alpha-cx-worker
+            # 3. Interactive Codex session leaked into pm-turn.json under agent_kind="agy"
+            _write_jsonl(cx_mismatch_path, [
+                {"type": "session_meta", "timestamp": ts_today,
+                 "payload": {"id": "cx-mis-1", "cwd": str(repo), "source": "cli"}},
+                {"type": "response_item", "timestamp": ts_today,
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect tests"}]}},
+                {"type": "turn_context", "timestamp": ts_today, "payload": {"model": "gpt-6.1-sol"}},
+                {"type": "token_usage_record", "timestamp": ts_today,
+                 "payload": {"response_id": "r-mis", "input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 50}},
+            ])  # 550 tokens -> other:alpha
+            # 4. Real Codex PM with PM opening prompt -> MUST stay pm:alpha
+            _write_jsonl(cx_real_pm_path, [
+                {"type": "session_meta", "timestamp": ts_today,
+                 "payload": {"id": "cx-pm-real", "cwd": str(repo), "source": "cli"}},
+                {"type": "response_item", "timestamp": ts_today,
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[from pm.py start] You are the PM of alpha."}]}},
+                {"type": "turn_context", "timestamp": ts_today, "payload": {"model": "gpt-6.1-sol"}},
+                {"type": "token_usage_record", "timestamp": ts_today,
+                 "payload": {"response_id": "r-pm", "input_tokens": 800, "cached_input_tokens": 400, "output_tokens": 100}},
+            ])  # 900 tokens -> pm:alpha
+
+            proj_dir = ctx.home.project("alpha").ensure()
+            (proj_dir / "taken-in.json").write_text(json.dumps({
+                "files": {str(cx_exec_path): {"offset": 10}, str(cx_wrk_path): {"offset": 10}},
+            }), encoding="utf-8")
+            (proj_dir / "pm-turn.json").write_text(json.dumps({
+                "session": {"agent_kind": "agy", "session_id": "cx-mis-1"},
+            }), encoding="utf-8")
+
+            sl = token_analytics(ctx)["projects"]["alpha"]["ranges"]["today"]
+            by_task = {t["id"]: t for t in sl["by_task"]}
+            self.assertEqual(sl["pm"]["total_tokens"], 900)
+            self.assertEqual(by_task["pm:alpha"]["total_tokens"], 900)
+            self.assertEqual(by_task["alpha-cx-worker"]["total_tokens"], 2200)
+            self.assertEqual(by_task["other:alpha"]["total_tokens"], 1100 + 550)
+            # Conservation check for both raw and price-weighted tokens
+            self.assertEqual(sl["kpi"]["weighted_tokens"], sum(t["weighted_tokens"] for t in sl["by_task"]))
+            self.assertEqual(sl["kpi"]["estimated_cost_usd"], sl["kpi"]["cost_usd"])
+            # CLI text view displays estimated cost and weighted tokens
+            code, out, err = run_main(ctx, "tokens", "alpha", "--range", "today")
+            self.assertEqual(code, 0, err)
+            self.assertIn("weighted ", out)
+            self.assertIn("$", out)
+
+    def test_v4_to_v5_inplace_migration_preserves_offdisk_history_and_recomputes_ondisk_agy(self):
+        """Upgrading token-usage-v1.db from v4 to v5 must keep off-disk historical rollups intact,
+        derive weighted_tokens / estimated_cost_usd for them, re-parse only on-disk agy transcripts
+        for CHECKPOINT / non-DONE rows, and backfill codex_exec opening_role in place."""
+        from pmlib.views.tokens_cache import SCHEMA_VERSION, parse_hour_epoch
+
+        now_dt = datetime.datetime(2026, 11, 28, 14, 30, 0)
+        ts_today = _iso_utc(now_dt - datetime.timedelta(minutes=5))
+        hour_ep = parse_hour_epoch(ts_today)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ctx, repo, _ = self._seed_project(tmp, now_dt)
+            ctx.home.registration("alpha").write_text(json.dumps({
+                "name": "pm-alpha",
+                "project": "alpha",
+                "repo": str(repo),
+                "agent": "agy",
+                "agent_session": {"kind": "agy", "id": "agy-ondisk"},
+                "retired_sessions": ["offdisk-agy-sid", "offdisk-cl-sid"],
+            }), encoding="utf-8")
+
+            # On-disk agy file with DONE + CHECKPOINT + ERROR rows
+            agy_ondisk = ctx.agy_dir / "brain" / "agy-ondisk" / ".system_generated" / "logs" / "transcript.jsonl"
+            _write_jsonl(agy_ondisk, [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_today,
+                 "content": "<USER_REQUEST>\n[from pm.py start] You are the PM of alpha.\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts_today,
+                 "model": "gemini-4-neon-medium", "input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 9000},
+                {"step_index": 2, "type": "CHECKPOINT", "status": "DONE", "created_at": ts_today,
+                 "input_tokens": 2000, "output_tokens": 3000, "cache_read_tokens": 150000},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "ERROR", "created_at": ts_today,
+                 "model": "gemini-4-neon-medium", "input_tokens": 500, "output_tokens": 100, "cache_read_tokens": 9400},
+            ])
+            st_agy = os.stat(agy_ondisk)
+
+            # On-disk codex exec file whose v4 row had empty opening_role and leaked into taken-in.json
+            cx_ondisk = ctx.codex_sessions / "2026" / "11" / "28" / "rollout-v4-exec.jsonl"
+            _write_jsonl(cx_ondisk, [
+                {"type": "session_meta", "timestamp": ts_today,
+                 "payload": {"id": "cx-v4-exec", "cwd": str(repo), "source": "exec", "originator": "codex_exec"}},
+                {"type": "response_item", "timestamp": ts_today,
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Reply with OK"}]}},
+                {"type": "turn_context", "timestamp": ts_today, "payload": {"model": "gpt-6.1-sol"}},
+                {"type": "token_usage_record", "timestamp": ts_today,
+                 "payload": {"response_id": "r-v4", "input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 100}},
+            ])
+            st_cx = os.stat(cx_ondisk)
+            proj_dir = ctx.home.project("alpha").ensure()
+            (proj_dir / "taken-in.json").write_text(json.dumps({"files": {str(cx_ondisk): {"offset": 10}}}), encoding="utf-8")
+
+            # Seed a real v4 SQLite DB containing 2 off-disk historical sessions + stale v4 on-disk rows
+            offdisk_cl = str(tmp / "archived" / "deleted-claude.jsonl")
+            offdisk_agy = str(tmp / "archived" / "deleted-agy.jsonl")
+            db_path = ctx.home.token_usage_db
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(str(db_path))
+            con.executescript("""
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE files (
+                    path TEXT PRIMARY KEY, agent TEXT NOT NULL, ino INTEGER NOT NULL,
+                    size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, byte_offset INTEGER NOT NULL,
+                    cwd TEXT NOT NULL DEFAULT '', sid TEXT NOT NULL DEFAULT '',
+                    parent_sid TEXT NOT NULL DEFAULT '', opening_role TEXT NOT NULL DEFAULT '',
+                    opening_task_hint TEXT NOT NULL DEFAULT '', last_model TEXT NOT NULL DEFAULT '',
+                    tail_seen_ids_json TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE hourly_rollups (
+                    path TEXT NOT NULL, hour_epoch INTEGER NOT NULL, model TEXT NOT NULL,
+                    is_advisor INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0, input_tok INTEGER NOT NULL DEFAULT 0,
+                    output_tok INTEGER NOT NULL DEFAULT 0, cache_read_tok INTEGER NOT NULL DEFAULT 0,
+                    cache_write_5m_tok INTEGER NOT NULL DEFAULT 0, cache_write_1h_tok INTEGER NOT NULL DEFAULT 0,
+                    explicit_usd REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (path, hour_epoch, model, is_advisor)
+                );
+                CREATE TABLE seen_claude_msgs (msg_id TEXT PRIMARY KEY, owner_path TEXT NOT NULL);
+            """)
+            con.execute("INSERT INTO meta VALUES ('schema_version', '4')")
+            # Off-disk Claude PM session (102,500 tokens)
+            con.execute(
+                "INSERT INTO files VALUES (?, 'claude', 1, 100, 100, 100, ?, 'offdisk-cl-sid', '', 'pm', '', 'claude-opus-4-6', '[]')",
+                (offdisk_cl, str(repo)),
+            )
+            con.execute(
+                "INSERT INTO hourly_rollups VALUES (?, ?, 'claude-opus-4-6', 0, 2, 0, 2000, 500, 100000, 0, 0, 0.0)",
+                (offdisk_cl, hour_ep),
+            )
+            # Off-disk Agy PM session (51,200 tokens)
+            con.execute(
+                "INSERT INTO files VALUES (?, 'agy', 2, 100, 100, 100, ?, 'offdisk-agy-sid', '', 'pm', '', 'gemini-4-neon-medium', '[]')",
+                (offdisk_agy, str(repo)),
+            )
+            con.execute(
+                "INSERT INTO hourly_rollups VALUES (?, ?, 'gemini-4-neon-medium', 0, 1, 0, 1000, 200, 50000, 0, 0, 0.0)",
+                (offdisk_agy, hour_ep),
+            )
+            # Stale v4 on-disk Agy row (only had 10,200 tokens, missing CHECKPOINT + ERROR, matching stat so sync would skip without migration!)
+            con.execute(
+                "INSERT INTO files VALUES (?, 'agy', ?, ?, ?, ?, ?, 'agy-ondisk', '', 'pm', '', 'gemini-4-neon-medium', '[\"agy:1\"]')",
+                (str(agy_ondisk), int(st_agy.st_ino), int(st_agy.st_size), int(st_agy.st_mtime_ns), int(st_agy.st_size), str(repo)),
+            )
+            con.execute(
+                "INSERT INTO hourly_rollups VALUES (?, ?, 'gemini-4-neon-medium', 0, 1, 0, 1000, 200, 9000, 0, 0, 0.0)",
+                (str(agy_ondisk), hour_ep),
+            )
+            # Stale v4 on-disk Codex exec row (empty opening_role, matching stat!)
+            con.execute(
+                "INSERT INTO files VALUES (?, 'codex', ?, ?, ?, ?, ?, 'cx-v4-exec', '', '', '', 'gpt-6.1-sol', '[\"cx:r-v4\"]')",
+                (str(cx_ondisk), int(st_cx.st_ino), int(st_cx.st_size), int(st_cx.st_mtime_ns), int(st_cx.st_size), str(repo)),
+            )
+            con.execute(
+                "INSERT INTO hourly_rollups VALUES (?, ?, 'gpt-6.1-sol', 0, 1, 0, 500, 100, 500, 0, 0, 0.0)",
+                (str(cx_ondisk), hour_ep),
+            )
+            con.commit()
+            con.close()
+
+            sl = token_analytics(ctx)["projects"]["alpha"]["ranges"]["today"]
+            by_task = {t["id"]: t for t in sl["by_task"]}
+            # PM preserves BOTH off-disk sessions (102500 + 51200) AND recomputed on-disk agy (175200) = 328900
+            self.assertEqual(sl["pm"]["total_tokens"], 102500 + 51200 + 175200)
+            self.assertEqual(sl["pm"]["sessions"], 3)
+            self.assertEqual(sl["pm"]["by_agent"]["claude"]["total_tokens"], 102500)
+            self.assertEqual(sl["pm"]["by_agent"]["agy"]["total_tokens"], 51200 + 175200)
+            # Off-disk sessions receive accurate weighted_tokens and estimated_cost_usd
+            # claude off-disk: 2000 + 500*5 + 100000*0.1 = 14500
+            self.assertEqual(sl["pm"]["by_agent"]["claude"]["weighted_tokens"], 14500)
+            self.assertGreater(sl["pm"]["by_agent"]["claude"]["estimated_cost_usd"], 0.0)
+            # codex_exec backfilled in place -> attributed to other:alpha (1100), NOT pm:alpha
+            self.assertEqual(by_task["other:alpha"]["total_tokens"], 1100)
+            self.assertEqual(sl["kpi"]["weighted_tokens"], sum(t["weighted_tokens"] for t in sl["by_task"]))
+
+            con_after = sqlite3.connect(str(db_path))
+            self.assertEqual(con_after.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(con_after.execute("SELECT opening_role FROM files WHERE path=?", (str(cx_ondisk),)).fetchone()[0], "codex_exec")
+            con_after.close()
 
     def test_multifolder_zerofolder_shared_folder_dedup_and_total_closure(self):
         with tempfile.TemporaryDirectory() as tmp:

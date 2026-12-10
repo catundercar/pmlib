@@ -19,7 +19,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from fakes import FakeChangeWaiter, FakeClock, FakeHc, FakeProcs, make_ctx, run_spawned_drains  # noqa: E402
 from pmlib import procs as procs_mod  # noqa: E402
 from pmlib.errors import WaitOutcome  # noqa: E402
-from pmlib.events.deliver import Delivery  # noqa: E402
+from pmlib.events.deliver import DEFAULT_COALESCE_SECONDS, Delivery  # noqa: E402
 from pmlib.events.deliverer import Deliverer  # noqa: E402
 from pmlib.messaging.router import DELIVER_UNKNOWN_WAIT, manager_ready_for_batch  # noqa: E402
 from pmlib.events.stalls import StallWatcher, stop_state  # noqa: E402
@@ -608,7 +608,10 @@ class DelivererBackgroundShellAndBoundariesTests(unittest.TestCase):
     def test_no_status_and_no_turn_record_uses_bounded_wait_and_respects_blocking_dialog(self):
         clk = FakeClock("2026-11-26 09:00:00", mono=0.0)
         hc = FakeHc(
-            terminals={"t3": {"state": "live", "status": None, "reported": False, "turn": 0, "screen": "Do you trust the files in this folder?"}},
+            # A real dialog (question plus its option menu): a bare question line is prose, not a dialog.
+            terminals={"t3": {"state": "live", "status": None, "reported": False, "turn": 0, "screen": (
+                " Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to cancel"
+            )}},
             clock=clk,
         )
         ctx = make_ctx(self.tmp.name, hc=hc, clock=clk)
@@ -640,6 +643,54 @@ class DelivererBackgroundShellAndBoundariesTests(unittest.TestCase):
         self.assertIn("unhooked alert", hc.sent[0][1])
         end = ctx.home.project_for(self.repo).conversation.stat().st_size
         self.assertEqual(d.delivered_offset(), end)
+
+    def _idle_pm_with_a_routine_report(self, home: str):
+        clk = FakeClock("2026-11-26 09:00:00", mono=0.0)
+        hc = FakeHc(terminals={"t3": {"state": "live", "status": {"state": "idle"}}}, clock=clk)
+        ctx = make_ctx(home, hc=hc, clock=clk)
+        _register_hc_pm(ctx, self.repo, "t3")
+        _append_turn_log(ctx, "hc:t3", "Stop", at="2026-11-25 20:02")
+        Conversation(ctx, self.repo).record(
+            "thread", task="demo-t1", title="Fix widget", status="review", by="hc:tw",
+            text="status=review; ready", number=7, source="worker", wake=True,
+        )
+        return clk, hc, ctx
+
+    def test_default_policy_holds_a_routine_report_for_the_coalesce_window(self):
+        # The policy as shipped (no `coalesce_seconds=0` override): a routine report does not wake an idle PM at once.
+        clk, hc, ctx = self._idle_pm_with_a_routine_report(self.tmp.name)
+        d = Deliverer(ctx, self.repo, watchers=(), holds=(), settle=0)
+        due = d.look(FakeChangeWaiter(), {}, {})
+        self.assertEqual(hc.sent, [])
+        self.assertTrue(0 < due <= DEFAULT_COALESCE_SECONDS, due)
+        self.assertEqual(d.delivered_offset(), 0)  # held, not dropped
+
+        clk.advance(DEFAULT_COALESCE_SECONDS - 1)
+        self.assertEqual(d.look(FakeChangeWaiter(), {}, {}), 1.0)  # the rest of the window
+        self.assertEqual(hc.sent, [])
+
+        clk.advance(1)
+        self.assertEqual(d.look(FakeChangeWaiter(), {}, {}), 0)
+        self.assertEqual(len(hc.sent), 1)
+        self.assertIn("status=review; ready", hc.sent[0][1])
+        self.assertEqual(d.delivered_offset(), ctx.home.project_for(self.repo).conversation.stat().st_size)
+
+    def test_an_urgent_event_ends_the_coalesce_window_and_takes_the_held_report_along(self):
+        clk, hc, ctx = self._idle_pm_with_a_routine_report(self.tmp.name)
+        d = Deliverer(ctx, self.repo, watchers=(), holds=(), settle=0)
+        d.look(FakeChangeWaiter(), {}, {})
+        self.assertEqual(hc.sent, [])
+
+        clk.advance(10)  # well inside the window
+        Conversation(ctx, self.repo).record(
+            "thread", task="demo-t2", title="Stuck", status="blocked", by="hc:ty",
+            text="status=blocked; need a decision", number=8, source="worker", wake=True,
+        )
+        self.assertEqual(d.look(FakeChangeWaiter(), {}, {}), 0)
+        self.assertEqual(len(hc.sent), 1)  # one batch, both events, in the order they were written
+        batch = hc.sent[0][1]
+        self.assertIn("2 event(s)", batch)
+        self.assertLess(batch.index("status=review; ready"), batch.index("status=blocked; need a decision"))
 
 
 class DeliveryDelayNoticeTests(unittest.TestCase):

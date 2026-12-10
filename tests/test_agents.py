@@ -113,7 +113,7 @@ class AgentKindsAndSpecTest(unittest.TestCase):
             self.assertEqual(reg.start_argv("agy", "neon", prompt="run"), ["agy", "--yes", "--model", "neon", "run"])
             self.assertEqual(
                 reg.launch_wrap("claude", ["claude", "--model", "opus", "--effort", "high"]),
-                ["zsh", "-ic", "my-claude --model opus --effort high"],
+                ["zsh", "-ic", "set +m; my-claude --model opus --effort high"],
             )
             self.assertEqual(
                 reg.launch_wrap("codex", ["codex", "-m", "gpt-5"]),
@@ -125,7 +125,7 @@ class AgentKindsAndSpecTest(unittest.TestCase):
             # Windows shell_join quoting through launcher
             with mock.patch.object(osutil, "WINDOWS", True):
                 wrapped = reg.launch_wrap("claude", ["claude", "--effort", "x high"])
-                self.assertEqual(wrapped, ["zsh", "-ic", 'my-claude --effort "x high"'])
+                self.assertEqual(wrapped, ["zsh", "-ic", 'set +m; my-claude --effort "x high"'])
 
     def test_claude_codex_pi_pm_helpers(self):
         with tempfile.TemporaryDirectory() as td:

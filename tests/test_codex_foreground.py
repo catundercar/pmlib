@@ -13,7 +13,22 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from pmlib.agents.foreground import host_command
 from pmlib.agents.foreground_native import codex_identity, restricted_request
-from pmlib.manager.foreground import request_model
+from pmlib.manager.foreground import VERIFIED_VERSIONS, request_model
+
+
+def pinned_cli(engine):
+    """True when the installed CLI is the exact version `request_model` accepts (it refuses any other)."""
+    binary = shutil.which(engine)
+    if not binary:
+        return False
+    try:
+        out = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip() == VERIFIED_VERSIONS[engine]
+
+
+PINNED = f"needs Codex CLI {VERIFIED_VERSIONS['codex'].decode()} (the version request_model verifies)"
 
 
 class Responses(BaseHTTPRequestHandler):
@@ -53,6 +68,7 @@ class Responses(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(shutil.which("codex"), "Codex CLI unavailable")
 class CodexForeground(unittest.TestCase):
+    @unittest.skipUnless(pinned_cli("codex"), PINNED)
     def test_real_login_and_selected_file_provider_in_private_home(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Responses) as server:
             root = Path(tmp)
@@ -111,6 +127,7 @@ class CodexForeground(unittest.TestCase):
             finally:
                 server.shutdown()
 
+    @unittest.skipUnless(pinned_cli("codex"), PINNED)
     def test_completed_turn_reads_the_serving_model(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Responses) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()

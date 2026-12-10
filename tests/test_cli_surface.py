@@ -100,14 +100,22 @@ class CliSurfaceTest(unittest.TestCase):
                       "is meant):\n" + diff)
 
     def test_golden_lists_every_command(self):
-        # The contract names 78 commands (+tokens, +remote-sync (P6a), +4 self-hosted (P6b), +quick (#413), +advise (#460), +rpc, +setup, +service, +timer, +outbox, +approval, +dormancy); a golden file written from a broken parser would not.
+        # The contract names 81 commands (79 upstream + rpc, setup); a golden file written from a broken parser would not.
         tree = json.loads(GOLDEN.read_text(encoding="utf-8"))
-        self.assertEqual(len(tree["subcommands"]), 78)
+        self.assertEqual(len(tree["subcommands"]), 81)  # +rpc, +setup, +tokens, +remote-sync (P6a), +worker/mailbox-sync/worker-hub/worker-agent (P6b), +quick (#413), +advise (#460), +service (#637), +timer (#641), +outbox (#647), +approval (#648), +dormancy (#649), +secret (#714), +workbench (#729), +flywheel (#800)
+        self.assertEqual(
+            sorted(tree["subcommands"]["workbench"]["subcommands"]),
+            [
+                "click", "close", "console", "hover", "ls", "navigate", "open", "press",
+                "reload", "screenshot", "scroll", "select", "show", "snapshot", "type", "wait",
+            ],
+        )
+        self.assertEqual(sorted(tree["subcommands"]["secret"]["subcommands"]), ["check", "doctor", "export", "ls", "rm", "rotate", "run", "scrub", "set"])
         self.assertEqual(sorted(tree["subcommands"]["task"]["subcommands"]), ["archive", "config", "restore", "sweep"])
         self.assertEqual(len(tree["subcommands"]["project"]["subcommands"]), 27)
         self.assertEqual(
             sorted(tree["subcommands"]["quick"]["subcommands"]),
-            ["archive", "delete", "files", "ls", "new", "promote", "rename", "restore", "send", "session", "show", "start", "stop", "unarchive"],
+            ["archive", "delete", "files", "handoff", "link", "ls", "new", "promote", "rename", "restore", "send", "send-to-pm", "session", "show", "start", "stop", "summary", "unarchive", "unlink"],
         )
         self.assertEqual(sorted(tree["subcommands"]["project"]["subcommands"]["folders"]["subcommands"]),
                          ["add", "ls", "remove", "rename-alias"])

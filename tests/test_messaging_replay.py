@@ -1,7 +1,9 @@
 """Replay tests for Phase 3a Wave 2 coordinator single-typist & crash/rotation/interruption recovery (§10.4)."""
 from __future__ import annotations
 
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -144,13 +146,17 @@ class TestMessagingReplay(unittest.TestCase):
         res_u = tracker.send_user_message(msg_id="u-prio-1", text="urgent user prompt")
 
         driver = EndpointDriver(self.ctx, self.repo_dir)
-        # While another PID holds typist lease, driver must NOT type anything
-        self.assertTrue(tracker.pm_mailbox.acquire_typist_lease(ep.uid, 999_999, ttl_ms=60_000, now_ms=int(self.clock.time() * 1000)))
+        # While another live holder owns typist lease, driver must NOT type anything
+        self.assertTrue(
+            tracker.pm_mailbox.acquire_typist_lease(
+                ep.uid, os.getpid(), ttl_ms=60_000, now_ms=int(self.clock.time() * 1000), owner="other:999999"
+            )
+        )
         out_busy, due_busy = driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
         self.assertIsNone(out_busy)
         self.assertEqual(due_busy, 0.5)
         self.assertEqual(self.hc.sent, [])
-        tracker.pm_mailbox.release_typist_lease(ep.uid, 999_999)
+        tracker.pm_mailbox.release_typist_lease(ep.uid, os.getpid(), owner="other:999999")
 
         # Once lease free: P1 user prompt goes first, then P4 batch second
         driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
@@ -232,12 +238,16 @@ class TestMessagingReplay(unittest.TestCase):
         driver = EndpointDriver(self.ctx, self.repo_dir)
 
         # (a) still_running while typist.lock is held: enqueues only, zero direct hc.send, single delivery once lock released
-        self.assertTrue(tracker.pm_mailbox.acquire_typist_lease(ep.uid, 888_888, ttl_ms=60_000, now_ms=int(self.clock.time() * 1000)))
+        self.assertTrue(
+            tracker.pm_mailbox.acquire_typist_lease(
+                ep.uid, os.getpid(), ttl_ms=60_000, now_ms=int(self.clock.time() * 1000), owner="other:888888"
+            )
+        )
         rotate_mod.still_running("t0", ["pytest"], ctx=self.ctx)
         self.assertEqual(self.hc.sent, [])
         accepted = [it for it in tracker.pm_mailbox.active_items(("accepted",)) if it.envelope.kind == "event.notify"]
         self.assertEqual(len(accepted), 1)
-        tracker.pm_mailbox.release_typist_lease(ep.uid, 888_888)
+        tracker.pm_mailbox.release_typist_lease(ep.uid, os.getpid(), owner="other:888888")
 
         driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
         self.assertEqual(len(self.hc.sent), 1)
@@ -283,7 +293,11 @@ class TestMessagingReplay(unittest.TestCase):
         import argparse
         # Nothing drains a TUI PM's mailbox, so a busy lease is waited out (bounded) and then reported as a failure:
         # never typed over the holder, and never left `accepted` forever as a "queued" notify nobody will send.
-        self.assertTrue(tui_tracker.pm_mailbox.acquire_typist_lease(ep_tui.uid, 888_889, ttl_ms=120_000, now_ms=int(self.clock.time() * 1000)))
+        self.assertTrue(
+            tui_tracker.pm_mailbox.acquire_typist_lease(
+                ep_tui.uid, os.getpid(), ttl_ms=120_000, now_ms=int(self.clock.time() * 1000), owner="other:888889"
+            )
+        )
         notify_ctx.out.clear()
         events_cmds.cmd_notify(argparse.Namespace(repo=str(tui_repo), text="ping while busy"), ctx=notify_ctx)
         self.assertEqual(tui_fake.prompts, [])
@@ -292,7 +306,7 @@ class TestMessagingReplay(unittest.TestCase):
         self.assertEqual(
             [it for it in tui_tracker.pm_mailbox.active_items(("accepted",)) if it.envelope.kind == "event.notify"], []
         )
-        tui_tracker.pm_mailbox.release_typist_lease(ep_tui.uid, 888_889)
+        tui_tracker.pm_mailbox.release_typist_lease(ep_tui.uid, os.getpid(), owner="other:888889")
 
         notify_ctx.out.clear()
         events_cmds.cmd_notify(argparse.Namespace(repo=str(tui_repo), text="ping when free"), ctx=notify_ctx)
@@ -312,11 +326,15 @@ class TestMessagingReplay(unittest.TestCase):
                 self.calls += 1
                 return None if self.calls <= 3 else 0
 
-        self.assertTrue(tracker.pm_mailbox.acquire_typist_lease(ep.uid, 888_890, ttl_ms=60_000, now_ms=int(self.clock.time() * 1000)))
+        self.assertTrue(
+            tracker.pm_mailbox.acquire_typist_lease(
+                ep.uid, os.getpid(), ttl_ms=60_000, now_ms=int(self.clock.time() * 1000), owner="other:888890"
+            )
+        )
         t_busy = _seat_prompt_sender(_FakeProc(), "t1", "claude", "opening busy", repo=self.repo_dir, ctx=self.ctx)
         t_busy.join(timeout=2.0)
         self.assertEqual(len(self.hc.sent), 2)  # could not acquire typist.lock; stays queued in mailbox
-        tracker.pm_mailbox.release_typist_lease(ep.uid, 888_890)
+        tracker.pm_mailbox.release_typist_lease(ep.uid, os.getpid(), owner="other:888890")
         driver.drive_pm_endpoint(self.ctx.store.registration(self.slug) or {}, self.hc.get_raw("t1"))
         self.assertEqual(len(self.hc.sent), 3)
         self.assertIn("opening busy", self.hc.sent[2][1])
@@ -473,7 +491,7 @@ class TestMessagingReplay(unittest.TestCase):
                         self.bump_after = 1  # after the send's own post-check: the turn shows up a moment later
                 return res
 
-            def get_raw(self, term, *, errors=False):  # type: ignore[override]
+            def get_raw(self, term, *, errors=False, timeout=60):  # type: ignore[override]
                 if self.bump_after is not None:
                     if self.bump_after == 0:
                         row = self._mutable_dict("t1")
@@ -481,7 +499,7 @@ class TestMessagingReplay(unittest.TestCase):
                         self.bump_after = None
                     else:
                         self.bump_after -= 1
-                return FakeHc.get_raw(self, term, errors=errors)
+                return FakeHc.get_raw(self, term, errors=errors, timeout=timeout)
 
         hc = _ScriptedHc(terminals={"t1": {"address": "t1", "state": "live", "labels": {"pm": self.slug}, "agent": "claude",
                                            "status": {"state": "idle"}, "turn": 1}})
@@ -830,21 +848,52 @@ class TestMessagingReplay(unittest.TestCase):
         tracker = TurnTracker(self.ctx, self.repo_dir)
         ep = Endpoint(runtime="hc", machine=None, terminal="t1", epoch=1)
         now_ms = int(self.clock.time() * 1000)
-        self.assertTrue(tracker.pm_mailbox.acquire_typist_lease(ep.uid, 777_777, ttl_ms=60_000, now_ms=now_ms))
+        self.assertTrue(
+            tracker.pm_mailbox.acquire_typist_lease(ep.uid, os.getpid(), ttl_ms=60_000, now_ms=now_ms, owner="other:777777")
+        )
         env = self._notify_env("no repo given")
         self.assertIsNone(deliver_under_typist_lock(self.ctx, ep, env))
         self.assertEqual(self.hc.sent, [])
         self.assertEqual(tracker.pm_mailbox.get(env.env_id).state, "accepted")  # in the drained PM mailbox
         self.assertFalse((self.ctx.home.root / "mailboxes" / "endpoints").exists())
-        tracker.pm_mailbox.release_typist_lease(ep.uid, 777_777)
+        tracker.pm_mailbox.release_typist_lease(ep.uid, os.getpid(), owner="other:777777")
 
         # An endpoint no project owns: its own mailbox, but the same shared lease directory.
         ep9 = Endpoint(runtime="hc", machine=None, terminal="t9", epoch=1)
         other = MailboxStore(pathlib.Path(self._tmp.name) / "elsewhere", typist_dir=self.ctx.home.typists)
-        self.assertTrue(other.acquire_typist_lease(ep9.uid, 777_778, ttl_ms=120_000, now_ms=now_ms))
+        self.assertTrue(
+            other.acquire_typist_lease(ep9.uid, os.getpid(), ttl_ms=120_000, now_ms=now_ms, owner="other:777778")
+        )
         out = deliver_under_typist_lock(self.ctx, ep9, self._notify_env("to t9"))
         self.assertEqual((out.status, out.detail), ("rejected", "typist_busy"))
         self.assertEqual(self.hc.sent, [])
+
+    def test_13_endpoint_driver_reclaims_orphan_typist_lease_from_dead_pid(self) -> None:
+        tracker = TurnTracker(self.ctx, self.repo_dir)
+        reg = self.ctx.store.registration(self.slug) or {}
+        ep = Endpoint(runtime="hc", machine=None, terminal="t1", epoch=1)
+        res_u = tracker.send_user_message(msg_id="u-orphan-1", text="deliver past dead typist")
+
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=10)
+        dead_pid = proc.pid
+        now_ms = int(self.clock.time() * 1000)
+        self.assertTrue(
+            tracker.pm_mailbox.acquire_typist_lease(
+                ep.uid, dead_pid, ttl_ms=75_000, now_ms=now_ms, owner=f"{dead_pid}:typist:dead"
+            )
+        )
+        _, meta_path = tracker.pm_mailbox._typist_lease_paths(ep.uid)
+        self.assertTrue(meta_path.is_file())
+
+        driver = EndpointDriver(self.ctx, self.repo_dir)
+        settled, _ = driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
+        self.assertIsNotNone(settled)
+        self.assertEqual(settled.status, "typed")
+        self.assertEqual(len(self.hc.sent), 1)
+        self.assertIn("deliver past dead typist", self.hc.sent[0][1])
+        self.assertEqual(tracker.pm_mailbox.get(res_u["env_id"]).state, "typed")
+        self.assertFalse(meta_path.exists())
 
     def test_7_project_send_accepts_leading_dash_tokens(self) -> None:
         import json
