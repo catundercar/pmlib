@@ -4,7 +4,6 @@ from contextlib import closing
 import io
 import json
 import os
-import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -31,7 +30,7 @@ from pmlib.project.operations import Operations
 from pmlib.project.turn_state import TurnTracker
 from pmlib.workers.send import worker_endpoint
 from pmlib.workers.service import Workers
-from test_agy_foreground import LocalModel
+from test_agy_foreground import NEEDS_PINNED_AGY, PINNED_AGY, LocalModel
 
 PROJECT = "project-a"
 LOCAL = {"machine": "local", "project": PROJECT}
@@ -161,7 +160,7 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(terminal["parent"], "seat-a")
         self.assertEqual(len(self.ctx.hc.terminals[terminal["address"]]["received"]), 1)
 
-    @unittest.skipUnless(shutil.which("agy"), "agy CLI unavailable")
+    @unittest.skipUnless(PINNED_AGY, NEEDS_PINNED_AGY)
     def test_restricted_native_discussion_then_dispatch_send_review_approve_rotate(self):
         server = LocalModel()
         self.addCleanup(server.close)

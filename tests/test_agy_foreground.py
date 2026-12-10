@@ -15,9 +15,16 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src"))
+sys.path.insert(0, str(HERE))
 from pmlib.agents.foreground import prepare
 from pmlib.errors import Refused
-from pmlib.manager.foreground import request_model
+from pmlib.manager.foreground import VERIFIED_VERSIONS, request_model
+from test_codex_foreground import pinned_cli
+
+# `request_model` and the seat refuse any agy but the version they verified, so a live round-trip through them
+# needs exactly that one; a different agy on PATH would only report `restricted_engine_version_unverified`.
+PINNED_AGY = pinned_cli("agy")
+NEEDS_PINNED_AGY = f"needs agy CLI {VERIFIED_VERSIONS['agy'].decode()} (the version request_model verifies)"
 
 
 class LocalModel:
@@ -82,6 +89,7 @@ class NativeAgyTest(unittest.TestCase):
         self.assertEqual(model, self.options[1])
         return action
 
+    @unittest.skipUnless(PINNED_AGY, NEEDS_PINNED_AGY)
     def test_real_engine_enforces_hook_and_registry_while_worker_can_execute(self):
         args = {"CommandLine": "echo fixture > marker", "toolSummary": "write a marker", "WaitMsBeforeAsync": 1000}
         command = self.server.tool("run_command", args)
@@ -118,8 +126,9 @@ class NativeAgyTest(unittest.TestCase):
         hooks.write_text(json.dumps(other))
         env = {**self.env, "HOME": str(self.profile), "USERPROFILE": str(self.profile),
                "PM_HOME": str(self.root / "ledger")}
-        setup = HERE.parent / "src" / "pmlib" / "installer.py"
-        subprocess.run([sys.executable, str(setup), "--agents", "agy"], env=env, cwd=self.work,
+        # The documented entry point: run by path, the file's folder leads sys.path and pmlib/secrets hides stdlib secrets.
+        subprocess.run([sys.executable, "-m", "pmlib.installer", "--agents", "agy"],
+                       env={**env, "PYTHONPATH": str(HERE.parent / "src")}, cwd=self.work,
                        check=True, capture_output=True, timeout=15)
         self.assertEqual(json.loads(hooks.read_text())["project-a"], other["project-a"])
         ledger = Path(env["PM_HOME"])
@@ -155,6 +164,7 @@ print(json.dumps({"address": args[1], "state": "live", "labels": labels[args[1]]
             else:
                 self.assertEqual(marker.read_text().strip(), "fixture")
 
+    @unittest.skipUnless(PINNED_AGY, NEEDS_PINNED_AGY)
     def test_native_background_write_and_wait_requests(self):
         for name, args in (
             ("write_to_file", {"TargetFile": str(self.work / "marker"), "CodeContent": "one"}),
@@ -168,6 +178,7 @@ print(json.dumps({"address": args[1], "state": "live", "labels": labels[args[1]]
                 self.assertTrue(any(reason in error for reason in ("unknown", "denied", "not found")))
                 self.assertFalse((self.work / "marker").exists())
 
+    @unittest.skipUnless(PINNED_AGY, NEEDS_PINNED_AGY)
     def test_host_ends_repeated_denials_and_silent_inference(self):
         action = self.server.tool("manage_task", {"Action": "list"})
         self.server.actions = [action, action]
@@ -183,6 +194,7 @@ print(json.dumps({"address": args[1], "state": "live", "labels": labels[args[1]]
         self.server.stall.set()
         self.assertEqual(self.ask()["text"].strip(), "answer")
 
+    @unittest.skipUnless(PINNED_AGY, NEEDS_PINNED_AGY)
     def test_live_seat_consumes_next_question_while_operation_is_queued(self):
         from fakes import make_ctx
         from pmlib.project.turn_state import TurnTracker

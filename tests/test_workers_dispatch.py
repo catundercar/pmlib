@@ -2630,10 +2630,6 @@ class ThinDispatchAskTests(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def _agy_menu_at_width(directory: str, width: int, *, cursor_on_yes: bool = True, status: str = "") -> str:
     """Agy 1.5.24+'s workspace trust menu as a pane `width` columns wide shows it (hc read rows)."""
     path_rows = [directory[i:i + width] for i in range(0, len(directory), width)]
@@ -2765,3 +2761,7 @@ class AgyManagedWorktreeTrust(unittest.TestCase):
                 self.assertEqual(sent, [], out)
                 self.assertEqual(task["status"], "blocked", out)
                 self.assertIn("Agy", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
