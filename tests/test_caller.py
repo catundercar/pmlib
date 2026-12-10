@@ -374,12 +374,35 @@ class DevMachine(unittest.TestCase):
         mcp = DiscordMirror(self.ctx).mcp_config_path(self.repo)
         mcp.parent.mkdir(parents=True, exist_ok=True)
         mcp.write_text("{}")  # left by an earlier install
-        self.assertEqual(self.run_main("launch", "--repo", self.repo, "--resume", "s1")[1],
-                         "claude --resume s1 <your usual flags>\n")
-        self.ctx.home.config.write_text(json.dumps({"discord": True}))
-        self.assertEqual(self.run_main("launch", "--repo", self.repo)[1],
-                         f"claude --mcp-config {mcp} --dangerously-load-development-channels server:discord-pm "
-                         "<your usual flags>\n")
+        self.register(Path(self.repo).name, discord={"channel_id": "101", "users": ["201"]})
+        for enabled in (False, True):
+            self.ctx.home.config.write_text(json.dumps({"discord": enabled, "pm": {"restricted_pm_projects": [Path(self.repo).name]}}))
+            command = self.run_main("launch", "--repo", self.repo, "--resume", "s1")[1]
+            self.assertIn("foreground_host.py", command)
+            self.assertIn("--resume s1", command)
+            self.assertEqual("--discord-channel 101" in command, enabled)
+            self.assertNotIn("--mcp-config", command)
+
+    def test_bound_channel_reconnect_passes_the_channel_to_the_host_for_native_engines(self):
+        from pmlib.agents.base import unwrap_seat_argv
+        from pmlib.agents.foreground import is_host_command
+        for kind in ("codex", "pi", "agy"):
+            self.register(Path(self.repo).name, agent=kind, discord={"channel_id": "101", "users": ["201"]})
+            for enabled in (False, True):
+                with self.subTest(kind=kind, enabled=enabled):
+                    self.ctx.home.config.write_text(json.dumps({"discord": enabled}))
+                    rc, out, _ = self.run_main("launch", "--repo", self.repo)
+                    self.assertEqual(rc, 0)
+                    seat = shlex.split(out)
+                    _, inner = unwrap_seat_argv(seat)
+                    self.assertEqual(is_host_command(inner), enabled)
+                    if enabled:
+                        self.assertEqual(inner[inner.index("--engine") + 1], kind)
+                        self.assertEqual(inner[-2:], ["--discord-channel", "101"])
+                        self.assertIn("--prompt", seat[:seat.index("--")])
+                    else:
+                        self.assertEqual(inner[0], kind)
+                        self.assertNotIn("--discord-channel", seat)
 
     def test_without_the_switch_nothing_reaches_discord(self):
         # Configured by an earlier install, as by an earlier install: a board channel, a bound PM and a token.

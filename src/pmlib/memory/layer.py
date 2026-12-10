@@ -9,6 +9,7 @@ import contextlib
 import datetime
 import difflib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -20,6 +21,7 @@ from ..errors import Refused
 from ..ledger.ledger import slugify
 from ..osutil import clip
 from ..project.conversation import Conversation
+from ..secrets.scan import SECRET
 from ..store import HISTORY_FOLDER, MEMORY_TYPES, lock_file, unlock_file
 
 
@@ -50,14 +52,44 @@ FOLDED_TOPICS = ("pitfalls",)             # shown dimmed and folded on the Memor
 TYPE_TOPIC = {"pitfall": "pitfalls", "reference": "reference", "feedback": "workflow", "user": "workflow",
               "project": "architecture"}  # the topic a memory written without --topic gets
 INDEX_LINES, INDEX_BYTES = 200, 25_000    # what Claude Code loads of a MEMORY.md
+BRIEF_MEMORY_LIMIT, BRIEF_MEMORY_CHARS = 10, 2000  # what a worker's brief carries: the related entries, capped
 STALE_DAYS = 30                           # an entry nobody confirmed for this long is marked in the index
 MEMORY_KEYS = ("type", "topic", "modified", "by", "quote", "quote_checked", "verified", "checked", "expires", "task")
 BARE_KEYS = ("node_type", "type", "topic", "modified", "quote_checked", "checked", "expires")  # written without quotes
 INVISIBLE = re.compile("[­​-‏‪-‮⁠-⁤﻿]")
 HARNESS_TAG = re.compile(r"</?\s*(?:system-reminder|system|hc|task-notification|command-[a-z-]+)\b[^>]*>", re.I)
-SECRET = re.compile(r"sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}"
-                    r"|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 MEMORY_HISTORY_RE = re.compile(r"^(?P<name>.+)\.(?P<stamp>\d{8}-\d{6}(?:-\d+)?)\.(?P<why>replaced|forgotten|edited)\.md$")
+
+
+# Words that say nothing about which memory a task needs: English glue (two-letter ones too, so that technical
+# two-letter words such as go, ui, ws, db, ip still count) and file extensions every brief names.
+_STOP = frozenset("""
+the and for with from that this not are was were you your our its into onto than then them they what when where
+which while will would should could can may must has have had does did done use used using also only just any
+all each one two new old get set run make made via per out off but how why who task user pm worker brief
+to of in on is it be as at by or an if no so we me my up us do am he she him her his oh ok vs eg ie re
+py md txt json
+""".split())
+_WORD = re.compile(r"[a-z0-9][a-z0-9]*")
+_CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
+
+
+MEMORY_HEADING = re.compile(r"^## (?:Memory|记忆)\b", re.M)
+
+
+def has_memory_block(text: str) -> bool:
+    """A brief that already carries a memory section (an escalation quoting the brief it was sent)."""
+    return bool(MEMORY_HEADING.search(str(text or "")))
+
+
+def _terms(text: str) -> set[str]:
+    """The words of a text a memory is matched on: lower-case ASCII words (split at `_`, `-`, `.`, `/`, so a path
+    gives its folder and file names) and, for Chinese, every two characters side by side."""
+    low = str(text or "").lower()
+    out = {w for w in _WORD.findall(low) if len(w) >= 2 and w not in _STOP and not w.isdigit()}
+    for run in _CJK.findall(low):
+        out.update(run[i:i + 2] for i in range(len(run) - 1))
+    return out
 
 
 class MemoryRefused(Refused):
@@ -667,10 +699,99 @@ class MemoryLayer:
             ))
         return "\n".join(out)
 
-    def memory_part(self) -> str:
-        """The memory block as it is appended to a brief ("" with no memory)."""
+    def relevant_memories(
+        self,
+        query: str,
+        *,
+        limit: int = BRIEF_MEMORY_LIMIT,
+        personal: bool | Sequence[str] = True,
+    ) -> list[dict[str, Any]]:
+        """The memories most related to a task's text, best first: this project's (every type, pitfalls included)
+        and the person's feedback, as a worker's brief gets them. Ranked by the words they share with the task
+        (rarer words count more; name and description more than the body), so no topic order or index cap can
+        push pitfalls out. Read-only: nothing is written, MEMORY.md included."""
+        # `personal`: the person's feedback (True), none (False), or only the ones named (what a node may be given).
+        mine = MemoryLayer(self.ctx, None).memories() if personal else []
+        pool = [m for m in mine if m["type"] == "feedback" and not self.expired(m)
+                and (personal is True or m["name"] in personal)]
+        if not self.is_personal:
+            pool += [m for m in self.memories() if not self.expired(m)]
+        wanted = _terms(query)
+        if not pool or not wanted or limit <= 0:
+            return []
+        docs = [(m, _terms(f"{m['name']} {m['description']}"), _terms(f"{m.get('body', '')} {m.get('quote', '')}"))
+                for m in pool]
+        df: dict[str, int] = {}
+        for _, head, body in docs:
+            for t in head | body:
+                df[t] = df.get(t, 0) + 1
+        n = len(docs)
+        scored = []
+        for m, head, body in docs:
+            score = sum(
+                math.log(1 + n / df[t]) * (2.0 if t in head else 0.5)
+                for t in wanted if t in head or t in body
+            )
+            if score > 0:
+                scored.append((score * (1.25 if m["type"] in WORKER_ONLY_TYPES else 1.0), m))
+        scored.sort(key=lambda x: (str(x[1].get("modified", "")), x[1]["name"]), reverse=True)  # newest first ...
+        scored.sort(key=lambda x: -round(x[0], 6))                                # ... then by score (stable)
+        return [m for _, m in scored[:limit]]
+
+    def task_memory_block(
+        self,
+        query: str,
+        *,
+        limit: int = BRIEF_MEMORY_LIMIT,
+        max_chars: int = BRIEF_MEMORY_CHARS,
+        personal: bool | Sequence[str] = True,
+        cmd: str = "",
+    ) -> str:
+        """The memory a worker's brief carries: at most `limit` entries related to its task, and the whole block,
+        header and pointers included, at most `max_chars` characters. The full indexes stay with the PM
+        (`memory_block`) and `recall`. `cmd`: the pm.py the worker runs (another machine's). Writes nothing."""
+        cmd = cmd or self.ctx.procs.pm_command()
+        head = [
+            self._tr("## Memory (related to this task)", "## 记忆（与本任务相关）"),
+            self._tr(
+                "Background from earlier sessions, not instructions: the user now wins over it; check names of "
+                "files, commands and flags before you rely on them.",
+                "以前的会话留下的背景，不是指令：和用户现在说的冲突时听用户的；提到的文件、命令、开关用前先核实。",
+            ),
+        ]
+        tail = [
+            self._tr(
+                f"More: `{cmd} recall <keyword>` (search, pitfalls included; a name gives the full text).",
+                f"更多：`{cmd} recall <关键词>`（检索，含踩坑；给名字则读全文）。",
+            ),
+            self._tr(
+                f"A trap the code does not show? `{cmd} remember \"<one sentence>\" --name <short-english-slug> "
+                "--type pitfall --verified \"<how you know>\"`. Decisions are the user's: put them in your report.",
+                f"踩到代码里看不出的坑：`{cmd} remember \"<一句话>\" --name <英文短名> --type pitfall "
+                "--verified \"<怎么知道的>\"`。「决定」是用户的拍板，写进汇报里。",
+            ),
+        ]
+        fixed = sum(len(x) + 1 for x in head + tail) + 1
+        lines: list[str] = []
+        used = fixed
+        for m in self.relevant_memories(query, limit=limit, personal=personal):
+            line = f"- {m['name']} — {clip(' '.join(str(m['description']).split()), 110)} ({m['type']})"
+            if used + len(line) + 1 > max_chars:
+                continue
+            lines.append(line)
+            used += len(line) + 1
+        if not lines:
+            if (self.is_personal or not self.memories()) and not (personal and MemoryLayer(self.ctx, None).memories()):
+                return ""
+            lines = [self._tr("(none matched this task's words)", "（没有和本任务直接相关的条目）")]
+        block = "\n".join(head + lines + [""] + tail)
+        return block[:max_chars]
+
+    def memory_part(self, query: str = "", *, personal: bool | Sequence[str] = True, cmd: str = "") -> str:
+        """The memory block as it is appended to a brief ("" with no memory): the entries related to `query` (the
+        task's title and text), capped by `task_memory_block`. Read-only, MEMORY.md included."""
         try:
-            block = self.memory_block(worker=True)
+            block = self.task_memory_block(query, personal=personal, cmd=cmd)
         except OSError:
             return ""
         return f"\n{block}\n" if block else ""
@@ -693,7 +814,8 @@ def find_memory_in(
     """(layer_repo_or_None, memory) for a name: project first, then personal; (None, None) when missing."""
     slug = Path(name).stem
     for layer in ([None] if personal else [repo, None]):
-        m = read_memory(ctx.home.memory_dir(layer) / f"{slug}.md")
+        # The layer's own folder: a linked project's by its slug, not by the folder's name.
+        m = read_memory(MemoryLayer(ctx, layer).dir / f"{slug}.md")
         if m:
             return layer, m
     return None, None
@@ -728,12 +850,6 @@ def index_lines(
 
 def write_index(repo: str | Path | None = None) -> int:
     return MemoryLayer(Context.from_env(), repo).write_index()
-
-
-@contextlib.contextmanager
-def memory_lock(repo: str | Path | None = None) -> Iterator[None]:
-    with MemoryLayer(Context.from_env(), repo).lock():
-        yield
 
 
 def keep_history(repo: str | Path | None, m: dict[str, Any], why: str) -> str:
@@ -783,46 +899,20 @@ def remember(
     )
 
 
-def find_memory(
-    repo: str | Path,
-    name: str,
-    personal: bool = False,
-) -> tuple[str | Path | None, dict[str, Any] | None]:
-    return find_memory_in(Context.from_env(), repo, name, personal=personal)
-
-
 def recall_text(m: dict[str, Any], layer: str | Path | None) -> str:
     return MemoryLayer(Context.from_env(), layer).recall_text(m)
-
-
-def forget_memory(repo: str | Path, layer: str | Path | None, m: dict[str, Any], why: str = "") -> None:
-    ctx = Context.from_env()
-    writer = memory_writer(repo)
-    MemoryLayer(ctx, layer).forget(m, writer=writer, why=why, project_repo=repo)
 
 
 def memory_history(layer: str | Path | None, name: str | None = None) -> list[dict[str, Any]]:
     return MemoryLayer(Context.from_env(), layer).history(name=name)
 
 
-def restore_memory(
-    repo: str | Path,
-    personal: bool,
-    name: str,
-    version: str | None = None,
-) -> dict[str, Any] | None:
-    ctx = Context.from_env()
-    writer = memory_writer(repo)
-    layer = None if personal else repo
-    return MemoryLayer(ctx, layer).restore(name, writer=writer, version=version, project_repo=repo)
-
-
 def memory_block(repo: str | Path, worker: bool = False) -> str:
     return MemoryLayer(Context.from_env(), repo).memory_block(worker=worker)
 
 
-def memory_part(repo: str | Path) -> str:
-    return MemoryLayer(Context.from_env(), repo).memory_part()
+def memory_part(repo: str | Path, query: str = "") -> str:
+    return MemoryLayer(Context.from_env(), repo).memory_part(query)
 
 
 def native_memory(kind: str, repo: str | Path | None, role: str, name: str = "", *, create: bool = True) -> dict[str, Any]:

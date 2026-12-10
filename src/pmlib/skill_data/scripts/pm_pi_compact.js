@@ -102,6 +102,20 @@ export function emitPiTurnHook(payload, spawnFn = spawn) {
 export default function pmCompactExtension(pi, deps = {}) {
   const threshold = deps.threshold ?? compactThreshold();
   const run = deps.execFileSync ?? execFileSync;
+  if (process.env.PM_FOREGROUND_POLICY) {
+    pi.on("tool_call", event => {
+      try {
+        const host = process.env.PM_FOREGROUND_HOOK;
+        const output = run(process.env.PM_FOREGROUND_PYTHON, ["-I", host, "pretool"], {
+          input: JSON.stringify({tool_name: event?.toolName}), encoding: "utf8", timeout: 2000,
+        });
+        return {block: true, reason: JSON.parse(output).hookSpecificOutput.permissionDecisionReason};
+      } catch {
+        return {block: true, reason: "Foreground tool policy unavailable."};
+      }
+    });
+    return;
+  }
   const spawnHook = deps.spawnHook ?? (deps.execFileSync ? null : spawn);
   const customInstructions = deps.instructions ?? readPreCompactInstructions(run);
   let compacting = false;
@@ -192,6 +206,20 @@ export default function pmCompactExtension(pi, deps = {}) {
 
   pi.on("tool_call", (event, ctx) => {
     const name = String(event?.toolName || event?.name || "").trim();
+    if (["bash", "wait_agent", "wait_for_agent", "wait_for_subagents"].includes(name)) {
+      const payload = {tool_name: name, tool_input: event.input ?? event.args ?? {}, cwd: ctx?.cwd};
+      try {
+        const raw = run(PYTHON, [PM_SCRIPT, "hook-pre-tool"], {
+          input: JSON.stringify(payload), encoding: "utf8", timeout: 2000,
+        });
+        const decision = raw?.trim() && JSON.parse(raw).hookSpecificOutput;
+        if (decision?.permissionDecision === "deny") return {block: true, reason: decision.permissionDecisionReason};
+        if (decision?.additionalContext) ctx?.ui?.notify?.(decision.additionalContext, "warning");
+      } catch (_) {
+        return {block: true, reason: "PM tool policy unavailable."};
+      }
+      return;
+    }
     if (!["AskUserQuestion", "request_user_input", "ask_user", "ask_question"].includes(name)) return;
     const cwd = ctx?.cwd || process.cwd();
     return {

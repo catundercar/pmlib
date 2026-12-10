@@ -57,10 +57,6 @@ def review_findings_for(ctx: Context, task: Any) -> list[str]:
     return [f"- {at}:\n  " + clip(text, 1200).replace("\n", "\n  ") for at, text in review_reports(review)]
 
 
-def review_findings(task: Any) -> list[str]:
-    return review_findings_for(Context.from_env(), task)
-
-
 def escalation_brief_for(ctx: Context, task: Any, spec: Any, worktree: str | Path, why: str) -> str:
     """What the new worker of an escalated task is told."""
     raw = task.raw if isinstance(task, Task) else task
@@ -95,10 +91,6 @@ def escalation_brief_for(ctx: Context, task: Any, spec: Any, worktree: str | Pat
                 break
     text += "\n\n" + ctx.config.tr("The brief:", "原任务书：") + "\n" + (brief or ctx.config.tr("(none recorded)", "（未登记）"))
     return text + "\n" if f"update {tid} --status review" in brief else text + report_section_for(ctx, tid)
-
-
-def escalation_brief(task: Any, b: Any, worktree: str | Path, why: str) -> str:
-    return escalation_brief_for(Context.from_env(), task, b, worktree, why)
 
 
 def escalated_name(name: str, profile: str) -> str:
@@ -237,6 +229,7 @@ def start_escalated_for(
         try:
             reads = ctx.agents.outside_reads(raw["repo"], raw.get("brief") or "")
             argv = worker_argv_for(ctx, spec, reads, raw["repo"], wrap=True, local_cwd=worktree)
+            ctx.agents.ensure_workspace_trusted(spec.kind, worktree, repo=raw.get("repo") or None)
             made = ctx.hc.start_terminal(name, worktree, argv, worker_placement_for(ctx))
         finally:
             if pool_lock is not None:
@@ -251,7 +244,7 @@ def start_escalated_for(
         seen: dict[str, Any] = {}
         if send_when_ready_for(
             ctx, made, text, tries=30, pause=2, strict=spec.kind in ("claude", "codex"),
-            trust=worktree, stop_on_exit=True, kind=spec.kind, seen=seen,
+            trust=worktree, stop_on_exit=True, kind=spec.kind, seen=seen, task_id=raw["id"],
         ):
             return f"hc:{made}", "", "", warnings, resolved_tab, fast_said, seen.get("turn")
         seen_text = ctx.hc.screen_line(made, width=300)
@@ -266,6 +259,7 @@ def start_escalated_for(
         workspace = task_workspace_for(ctx, raw, fallback="")
         reads = ctx.agents.outside_reads(raw["repo"], raw.get("brief") or "")
         argv = worker_argv_for(ctx, spec, reads, raw["repo"], local_cwd=worktree)
+        ctx.agents.ensure_workspace_trusted(spec.kind, worktree, repo=raw.get("repo") or None)
         pane, failed = tui_tab_agent_for(ctx, workspace, worktree, name, spec.kind, argv)
     finally:
         if pool_lock is not None:
@@ -303,10 +297,6 @@ def task_workspace_for(ctx: Context, task: Any, fallback: str | None = None) -> 
     return found or (ctx.workspace if fallback is None else fallback)
 
 
-def task_workspace(task: Any, fallback: str | None = None) -> str:
-    return task_workspace_for(Context.from_env(), task, fallback=fallback)
-
-
 def tui_tab_agent_for(
     ctx: Context,
     workspace: str,
@@ -329,10 +319,6 @@ def tui_tab_agent_for(
     return pane, ""
 
 
-def tui_tab_agent(workspace: str, cwd: str | Path, name: str, kind: str, argv: list[str]) -> tuple[str | None, str]:
-    return tui_tab_agent_for(Context.from_env(), workspace, cwd, name, kind, argv)
-
-
 def tui_prompt_for(ctx: Context, name: str, pane: str, text: str) -> str:
     """Give a herdr TUI agent its first text: a `cmd.brief` envelope typed under the agent's typist lease."""
     env = terminal_envelope(ctx, text, kind="cmd.brief", target=name)
@@ -343,10 +329,6 @@ def tui_prompt_for(ctx: Context, name: str, pane: str, text: str) -> str:
         ctx.tui.pane_close(pane)
         return "gone"
     return "idle" if prompted else "refused"
-
-
-def tui_prompt(name: str, pane: str, text: str) -> str:
-    return tui_prompt_for(Context.from_env(), name, pane, text)
 
 
 def own_worker_for(ctx: Context, task: Any, pane: str) -> bool:
@@ -360,10 +342,6 @@ def own_worker_for(ctx: Context, task: Any, pane: str) -> bool:
     return raw.get("worker_pane") == pane and any(
         x.get("pane_id") == pane and x.get("name") == raw.get("agent") for x in ctx.tui.agents()
     )
-
-
-def own_worker(task: Any, pane: str) -> bool:
-    return own_worker_for(Context.from_env(), task, pane)
 
 
 def worker_busy_for(ctx: Context, pane: str) -> bool:
@@ -450,7 +428,3 @@ def unmark_switching_for(ctx: Context, task_id: str) -> None:
         return cur.raw
 
     Ledger(ctx).change(task_id, _unmark)
-
-
-def unmark_switching(task_id: str) -> None:
-    unmark_switching_for(Context.from_env(), task_id)

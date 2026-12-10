@@ -289,6 +289,64 @@ class AgyTranscriptWatcherTests(unittest.TestCase):
             ("pm", "第二句回复"),
         ])
 
+    def test_final_is_visible_before_stop_and_restart_closes_original_turn_once(self):
+        from pmlib.project.turn_state import TurnTracker
+
+        ctx = make_ctx(self.tmp.name, clock=_clock_at(30), agy_dir=self.agy_dir)
+        _register_pm(ctx, self.repo)
+        tp = self._transcript_path("session-a")
+        _append_rows(tp, [_user_row(0, f"[from pm.py rotate] You are the PM of project-a ({self.repo})"),
+                          _user_row(1, "question"), _pm_row(2, "draft", status="RUNNING"),
+                          _pm_row(2, "final", at="2026-11-23T16:14:20.345Z")])
+        watcher = AgyTranscriptWatcher(ctx)
+        conv = Conversation(ctx, self.repo)
+        with mock.patch.object(TurnTracker, "end_turn", side_effect=OSError("interrupted stop")):
+            with self.assertRaises(OSError):
+                watcher.sync(self.repo)
+        user, reply = conv.events()
+        self.assertEqual((user["text"], reply["text"]), ("question", "final"))
+        self.assertEqual(reply["at_ms"], int(BASE_UTC.timestamp() * 1000) + 20345)
+        tracker = TurnTracker(ctx, self.repo)
+        self.assertEqual(tracker.read()["phase"], "working")
+        AgyTranscriptWatcher(ctx).sync(self.repo)
+        self.assertEqual(conv.events(), [user, reply])
+        st = tracker.read()
+        self.assertEqual((st["last_turn"]["seq"], st["last_turn"]["outcome"]), (reply["turn_seq"], "replied"))
+        stops = [json.loads(line) for line in tracker.files.pm_turn_journal.read_text().splitlines()
+                 if json.loads(line).get("kind") == "hook_stop"]
+        self.assertEqual([(s["expected_seq"], s["has_reply"], s["t"]) for s in stops],
+                         [(reply["turn_seq"], True, int(ctx.clock.time() * 1000))])
+
+    def test_failed_reply_append_retains_owner_after_next_turn_starts(self):
+        from pmlib.project.turn_state import TurnTracker
+
+        ctx = make_ctx(self.tmp.name, clock=_clock_at(30), agy_dir=self.agy_dir)
+        _register_pm(ctx, self.repo)
+        transcript = self._transcript_path("session-a")
+        _append_rows(transcript, [_user_row(0, f"[from pm.py rotate] You are the PM of project-a ({self.repo})"),
+                                  _user_row(1, "first question")])
+        watcher = AgyTranscriptWatcher(ctx)
+        watcher.sync(self.repo)
+        tracker = TurnTracker(ctx, self.repo)
+        first = tracker.read()["turn_seq"]
+        _append_rows(transcript, [_pm_row(2, "first reply", at="2026-11-23T16:14:20.345Z")])
+        with mock.patch.object(ctx.store, "append_event_receipt", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                watcher.sync(self.repo)
+        tracker.end_turn(expected_seq=first, has_reply=False)
+        second = tracker.begin_turn(terminal="hc:t182", agent_kind="agy", cause="user", from_hook=True)
+        self.assertGreater(second, first)
+        journal = tracker.files.pm_turn_journal.read_bytes()
+        restarted = AgyTranscriptWatcher(ctx)
+        self.assertEqual(restarted.sync(self.repo), 1)
+        self.assertEqual(restarted.sync(self.repo), 0)
+        replies = [r for r in Conversation(ctx, self.repo).events() if r["type"] == "pm"]
+        self.assertEqual([(r["turn_seq"], r["at_ms"], r["text"]) for r in replies],
+                         [(first, int(BASE_UTC.timestamp() * 1000) + 20345, "first reply")])
+        self.assertEqual(tracker.files.pm_turn_journal.read_bytes(), journal)
+        st = tracker.read()
+        self.assertEqual((st["turn_seq"], st["phase"]), (second, "working"))
+
     def test_rotation_switches_to_new_session_without_duplicating_old(self):
         clk = _clock_at(30)
         ctx = make_ctx(self.tmp.name, clock=clk, agy_dir=self.agy_dir)
@@ -567,6 +625,7 @@ class AgyTranscriptWatcherTests(unittest.TestCase):
         hc = FakeHc(terminals={"t182": {"state": "live", "status": {"state": "idle", "app": "antigravity"}}}, clock=clk)
         ctx = make_ctx(self.tmp.name, hc=hc, clock=clk, agy_dir=self.agy_dir)
         _register_pm(ctx, self.repo, agent="agy", terminal="t182")
+        hc.label("t182", f"pm={project_slug(self.repo)}")
         _append_rows(self._transcript_path("conv-deliver"), [
             _user_row(0, f"[from pm.py rotate] You are the PM of the demo project ({self.repo})", at=_utc_iso(2)),
             _user_row(1, "进展如何？", at=_utc_iso(5)),
@@ -721,6 +780,7 @@ class AgyTranscriptWatcherTests(unittest.TestCase):
         ctx = Context.from_env(env=env)
         names = [getattr(w, "name", "") for w in ctx.deliver_watchers]
         self.assertIn("agy-transcript", names)
+        self.assertTrue(callable(next(w.watched_files for w in ctx.deliver_watchers if w.name == "agy-transcript")))
         self.assertEqual(ctx.agy_dir, self.agy_dir)
         self.assertTrue(callable(ctx.compact_sync))
 

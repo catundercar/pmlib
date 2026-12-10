@@ -3,6 +3,7 @@ own), who reviews each, what Fable falls back to, and the ladder escalate climbs
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Callable, Mapping
 
 from .. import config as config_mod
@@ -199,6 +200,182 @@ def profile_summaries(cfg: Mapping[str, Any] | None = None) -> list[dict[str, st
     return out
 
 
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t]+")
+_MULTI_SPACE_RE = re.compile(r" {2,}")
+_SAFE_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+_SAFE_EFFORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_LABEL_MAX_LEN = 80
+_PROFILE_NAME_MAX_LEN = 64
+
+
+def _clean_label(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = _ANSI_CSI_RE.sub("", raw)
+    text = _WHITESPACE_CTRL_RE.sub(" ", text)
+    text = _CONTROL_CHAR_RE.sub("", text)
+    text = _MULTI_SPACE_RE.sub(" ", text).strip()
+    if len(text) > _LABEL_MAX_LEN:
+        text = text[:_LABEL_MAX_LEN].rstrip()
+    return text
+
+
+def _clean_kind(raw: Any) -> str:
+    if not isinstance(raw, str) or _CONTROL_CHAR_RE.search(raw):
+        return ""
+    val = raw.strip()
+    return val if _SAFE_KIND_RE.fullmatch(val) else ""
+
+
+def _clean_model(raw: Any) -> str:
+    if not isinstance(raw, str) or _CONTROL_CHAR_RE.search(raw):
+        return ""
+    val = raw.strip()
+    if not _SAFE_MODEL_RE.fullmatch(val):
+        return ""
+    if ".." in val or "//" in val or ":/" in val:
+        return ""
+    return val
+
+
+def _clean_effort(raw: Any) -> str:
+    if not isinstance(raw, str) or _CONTROL_CHAR_RE.search(raw):
+        return ""
+    val = raw.strip()
+    return val if _SAFE_EFFORT_RE.fullmatch(val) else ""
+
+
+def _clean_profile_name(raw: Any) -> str:
+    if not isinstance(raw, str) or _CONTROL_CHAR_RE.search(raw):
+        return ""
+    val = raw.strip()
+    if not val or len(val) > _PROFILE_NAME_MAX_LEN:
+        return ""
+    if any(ch.isspace() for ch in val) or "/" in val or "\\" in val or ".." in val or val.startswith("-"):
+        return ""
+    return val
+
+
+def _clean_models(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            val = _clean_model(item)
+            lbl = val
+        elif isinstance(item, Mapping):
+            val = _clean_model(item.get("value"))
+            lbl = _clean_label(item.get("label")) or val
+        else:
+            continue
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append({"value": val, "label": lbl})
+    return out
+
+
+def _has_nonempty_argv(raw_spec: Mapping[str, Any]) -> bool:
+    argv = raw_spec.get("argv")
+    return isinstance(argv, list) and any(isinstance(x, str) and x.strip() for x in argv)
+
+
+def provider_catalog(cfg: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """Sanitized display catalog extracted from `config.json` for `dash_state` (`labels`, `agents`, `profiles`).
+
+    Returns `None` when `config.json` defines no provider display aliases, agent presets, or user profiles so
+    snapshots without custom configuration stay backward compatible. Never exposes `argv`, `env`, API keys,
+    tokens, secrets, or local filesystem paths.
+    """
+    cfg_map = config_mod.config() if cfg is None else cfg
+    if not isinstance(cfg_map, Mapping):
+        return None
+
+    labels: dict[str, str] = {}
+    raw_labels = cfg_map.get("provider_labels")
+    if isinstance(raw_labels, Mapping):
+        for raw_kind, raw_label in raw_labels.items():
+            kind = _clean_kind(raw_kind)
+            label = _clean_label(raw_label)
+            if kind and label:
+                labels[kind] = label
+
+    agents: list[dict[str, Any]] = []
+    raw_agents = cfg_map.get("agents")
+    if isinstance(raw_agents, Mapping):
+        seen_kinds: set[str] = set()
+        for raw_kind, raw_spec in raw_agents.items():
+            if not isinstance(raw_spec, Mapping):
+                continue
+            kind = _clean_kind(raw_kind)
+            if not kind or kind in seen_kinds:
+                continue
+            label = _clean_label(raw_spec.get("label"))
+            if label:
+                # agents.<kind>.label overrides provider_labels.<kind> on conflict.
+                labels[kind] = label
+            primary = raw_spec.get("primary") if isinstance(raw_spec.get("primary"), bool) else None
+            models = _clean_models(raw_spec.get("models"))
+            has_display = bool(label) or primary is not None or bool(models)
+            is_custom_runnable = kind not in base_mod.AGENT_KINDS and _has_nonempty_argv(raw_spec)
+            if not (has_display or is_custom_runnable):
+                continue
+            seen_kinds.add(kind)
+            entry: dict[str, Any] = {"kind": kind}
+            if label:
+                entry["label"] = label
+            if primary is not None:
+                entry["primary"] = primary
+            if models:
+                entry["models"] = models
+            agents.append(entry)
+
+    profiles_out: list[dict[str, str]] = []
+    raw_profiles = cfg_map.get("profiles")
+    if isinstance(raw_profiles, Mapping):
+        seen_profiles: set[str] = set()
+        for raw_name, raw_spec in raw_profiles.items():
+            if not isinstance(raw_spec, Mapping):
+                continue
+            name = _clean_profile_name(raw_name)
+            if not name or name in seen_profiles:
+                continue
+            raw_kind = raw_spec.get("kind")
+            if raw_kind is None or (
+                isinstance(raw_kind, str) and not _CONTROL_CHAR_RE.search(raw_kind) and not raw_kind.strip()
+            ):
+                kind = "claude"
+            else:
+                kind = _clean_kind(raw_kind)
+            if not kind:
+                continue
+            seen_profiles.add(name)
+            item: dict[str, str] = {"name": name, "kind": kind}
+            label = _clean_label(raw_spec.get("label"))
+            if label:
+                item["label"] = label
+            model = _clean_model(raw_spec.get("model"))
+            if model:
+                item["model"] = model
+            effort = _clean_effort(raw_spec.get("effort"))
+            if effort:
+                item["effort"] = effort
+            profiles_out.append(item)
+
+    if not labels and not agents and not profiles_out:
+        return None
+    return {
+        "labels": labels,
+        "agents": agents,
+        "profiles": profiles_out,
+    }
+
+
 def review_models(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
     cfg_map = config_mod.config() if cfg is None else cfg
     table = REVIEW_MODELS if fable_on(cfg_map) else {
@@ -279,16 +456,6 @@ def resolve_worker_spec(
     spec.fallback = fable_fallback(spec.kind, spec.model, "reviewer" if role == "reviewer" else "worker", cfg=cfg_map)
     spec.profile = name
     return spec
-
-
-def worker_defaults(a: Any, role: str = "worker") -> Any:
-    """Fill the worker's profile, kind, model, effort and advisor. The command line wins; then the profile it names;
-    else config.json (the role's key, a reviewer falling back to "worker"; that key may name a profile, its other
-    keys then change that profile); then the program's own defaults. Nothing configured: as before profiles."""
-    spec = resolve_worker_spec(a, role=role)
-    if isinstance(a, WorkerSpec):
-        return spec
-    return spec.apply_to(a)
 
 
 def worker_record(a: Any) -> dict[str, str]:

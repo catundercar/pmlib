@@ -19,6 +19,7 @@ from ..memory.decisions import QUOTED, Decisions
 from ..memory.layer import MemoryLayer
 from ..osutil import clip
 from ..project.conversation import Conversation
+from ..project.flywheel import handover_proposals_hint
 from ..project.project import ProjectRegistry, pm_name, project_display_name
 from ..project.turn_state import TurnTracker
 from ..store import project_folders, registration_slug
@@ -197,6 +198,9 @@ def handover_compact_text(repo: str, *, ctx: Context | None = None) -> str:
         out += ["", "## Not answered yet: the user said this after the PM's latest reply (Unanswered user messages)",
                 *[f"{e.get('at', '')} {tr('User', '用户')}: {clip(str(e.get('text') or ''), 2000)}" for e in waiting]]
     out += handover_waits(tasks, rec, ctx=c)
+    fw_hint = handover_proposals_hint(c, slug)
+    if fw_hint:
+        out.append(fw_hint)
     return "\n".join(out)
 
 
@@ -318,6 +322,9 @@ def handover_full_text(repo: str, turns: int = 6, *, ctx: Context | None = None)
         out += ["", "## Closed in the last 48 h"] + [f"- [{t['status']}] {ledger.task_ref(t, by_id)}: {t['title']}" for t in closed]
     out += handover_talk(proj_ref, rec, turns, 700, ctx=c)
     out += handover_waits(tasks, rec, ctx=c)
+    fw_hint = handover_proposals_hint(c, slug)
+    if fw_hint:
+        out.append(fw_hint)
     return "\n".join(out)
 
 
@@ -401,9 +408,7 @@ def handover_text(
         out.append(f"Closed in the last 48 h: {len(closed)} (`pm.py status --all` lists them)")
     out += handover_talk(proj_ref, rec, turns, HANDOVER_USER, HANDOVER_REPLY, ctx=c)
     out += handover_waits(tasks, rec, ctx=c)
+    fw_hint = handover_proposals_hint(c, slug)
+    if fw_hint:
+        out.append(fw_hint)
     return "\n".join(out)
-
-
-def handover_full(a: Any, repo: str, *, ctx: Context | None = None) -> str:
-    """Legacy wrapper returning the full handover text (callers in Layer 4 write it to `ctx.out`)."""
-    return handover_full_text(repo, turns=a.turns, ctx=ctx)

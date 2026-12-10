@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import re
 from typing import Any, Mapping
 
+from ..osutil import workspace_trust_allowed
+
 
 _HC_REMOTE_ADDR_RE = re.compile(r"^([^/:]+)/([tT][0-9a-zA-Z]+)$")
 _HOME_USER_POSIX_RE = re.compile(r"(/(?:Users|home))/([A-Za-z0-9._-]+)")
@@ -88,6 +90,30 @@ RECOVERY_LADDERS: dict[str, tuple[dict[str, Any], ...]] = {
         {"action": "notify_user", "min_auto": "off", "breaker": "", "delay_field": "", "verify_field": ""},
     ),
 }
+
+
+def _clone_json(obj: Any) -> Any:
+    """Fast deep copy for JSON-compatible values (dicts, lists, and immutable primitives)."""
+    t = type(obj)
+    if t is dict:
+        return {k: (_clone_json(v) if type(v) in (dict, list) else v) for k, v in obj.items()}
+    if t is list:
+        return [(_clone_json(v) if type(v) in (dict, list) else v) for v in obj]
+    if isinstance(obj, Mapping):
+        return {k: _clone_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clone_json(v) for v in obj]
+    return obj
+
+
+def _is_v2_ready(state: Mapping[str, Any] | None) -> bool:
+    if not isinstance(state, Mapping) or state.get("version") != 2:
+        return False
+    turn = state.get("turn")
+    if not isinstance(turn, Mapping):
+        return False
+    ev = turn.get("evidence")
+    return isinstance(ev, Mapping) and isinstance(ev.get("step"), Mapping) and isinstance(ev.get("pty"), Mapping)
 
 
 def _opt_int(val: Any) -> int | None:
@@ -201,85 +227,51 @@ def parse_legacy_endpoint(
 ) -> Endpoint | None:
     """Parse legacy bare `pane` / `terminal` strings into a structured `Endpoint` (§3.3)."""
     text = str(raw_pane or "").strip()
-    ws = str(raw_ws or "").strip()
-    kind = str(agent_kind or "").strip().lower()
-    sid = str(session_id or "").strip()
-    hint = str(runtime_hint or "").strip().lower()
-    ep_epoch = _opt_pos_int(epoch) or 1
-    pid = _opt_pos_int(fg_pid)
     if not text:
         return None
+    ws, kind, sid = str(raw_ws or "").strip(), str(agent_kind or "").strip().lower(), str(session_id or "").strip()
+    hint, ep_epoch, pid = str(runtime_hint or "").strip().lower(), _opt_pos_int(epoch) or 1, _opt_pos_int(fg_pid)
+    common = dict(session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch)
 
-    if text.startswith("hc:"):
+    if text.startswith(("hc:", "sh:")):
+        rt = "hc" if text.startswith("hc:") else "self_hosted"
         rest = text[3:].strip()
-        if not rest:
+        if not rest and rt == "hc":
             return None
         if "/" in rest:
-            machine, _, term = rest.partition("/")
-            if machine and term:
-                return Endpoint(
-                    runtime="hc", machine=machine, terminal=term, workspace=ws,
-                    session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-                )
-        return Endpoint(
-            runtime="hc", machine=None, terminal=rest, workspace=ws,
-            session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-        )
-
-    if text.startswith("sh:"):
-        rest = text[3:].strip()
-        if "/" in rest:
-            node, _, slot = rest.partition("/")
-            return Endpoint(
-                runtime="self_hosted", machine=node or None, terminal=slot, workspace=ws,
-                session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-            )
-        return Endpoint(
-            runtime="self_hosted", machine=None, terminal=rest, workspace=ws,
-            session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-        )
+            host, _, slot = rest.partition("/")
+            if rt == "self_hosted" or (host and slot):
+                return Endpoint(runtime=rt, machine=host or None, terminal=slot, workspace=ws, **common)
+        return Endpoint(runtime=rt, machine=None, terminal=rest, workspace=ws, **common)
 
     if ":" in text:
         if "/" in text:
             sess, _, pane_id = text.partition("/")
-            return Endpoint(
-                runtime="tui", machine=None, terminal=pane_id, workspace=sess or ws,
-                session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-            )
-        return Endpoint(
-            runtime="tui", machine=None, terminal=text, workspace=ws,
-            session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-        )
+            return Endpoint(runtime="tui", machine=None, terminal=pane_id, workspace=sess or ws, **common)
+        return Endpoint(runtime="tui", machine=None, terminal=text, workspace=ws, **common)
 
     m_remote = _HC_REMOTE_ADDR_RE.match(text)
     if m_remote:
-        return Endpoint(
-            runtime="hc", machine=m_remote.group(1), terminal=m_remote.group(2), workspace=ws,
-            session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-        )
+        return Endpoint(runtime="hc", machine=m_remote.group(1), terminal=m_remote.group(2), workspace=ws, **common)
 
     if "/" in text and hint == "hc":
         machine, _, term = text.partition("/")
         if machine and term:
-            return Endpoint(
-                runtime="hc", machine=machine, terminal=term, workspace=ws,
-                session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-            )
+            return Endpoint(runtime="hc", machine=machine, terminal=term, workspace=ws, **common)
 
-    runtime = "hc" if hint == "hc" else ("self_hosted" if hint == "self_hosted" else "tui")
-    return Endpoint(
-        runtime=runtime, machine=None, terminal=text, workspace=ws,
-        session_id=sid, agent_kind=kind, fg_pid=pid, epoch=ep_epoch,
-    )
+    runtime = hint if hint in ("hc", "self_hosted") else "tui"
+    return Endpoint(runtime=runtime, machine=None, terminal=text, workspace=ws, **common)
 
 
 def record_endpoint(rec: Mapping[str, Any] | None) -> Endpoint | None:
     """Resolve a structured `Endpoint` from a PM registration or task dict, supporting both v2 `endpoint`
     and legacy `pane`/`terminal` fields."""
-    if not isinstance(rec, Mapping):
+    if not (type(rec) is dict or isinstance(rec, Mapping)):
         return None
-    sess_meta = rec.get("agent_session") if isinstance(rec.get("agent_session"), Mapping) else {}
-    worker_meta = rec.get("worker") if isinstance(rec.get("worker"), Mapping) else {}
+    raw_sess = rec.get("agent_session")
+    sess_meta = raw_sess if (type(raw_sess) is dict or isinstance(raw_sess, Mapping)) else {}
+    raw_worker = rec.get("worker")
+    worker_meta = raw_worker if (type(raw_worker) is dict or isinstance(raw_worker, Mapping)) else {}
     agent_kind = str(rec.get("agent") or worker_meta.get("kind") or sess_meta.get("kind") or "").strip().lower()
     session_id = str(sess_meta.get("id") or rec.get("session") or "").strip()
     fg_pid = _opt_pos_int(rec.get("fg_pid"))
@@ -287,9 +279,15 @@ def record_endpoint(rec: Mapping[str, Any] | None) -> Endpoint | None:
     ws = str(rec.get("workspace") or "").strip()
 
     raw_ep = rec.get("endpoint")
-    if isinstance(raw_ep, Mapping):
+    if type(raw_ep) is dict or isinstance(raw_ep, Mapping):
         ep = endpoint_from_dict(raw_ep)
         if ep is not None:
+            # Older restores rebound the hc seat but left its structured route on the retired terminal.
+            # Never combine the new seat's foreground probe with that old endpoint or process identity.
+            seat_term = str(rec.get("terminal") or "")
+            if rec.get("seat") and rec.get("runtime") == "hc" and seat_term and seat_term != ep.hc_target:
+                return parse_legacy_endpoint(f"hc:{seat_term}", ws, agent_kind, session_id=session_id,
+                                             epoch=max(ep.epoch, epoch))
             return Endpoint(
                 runtime=ep.runtime,
                 machine=ep.machine,
@@ -367,6 +365,7 @@ class TurnConfig:
     verify_continue_ms: int = 15_000
     verify_nudge_ms: int = 5_000
     verify_restart_ms: int = 30_000
+    verify_done_grace_ms: int = 8_000
     incident_fold_window_ms: int = 60_000
     w7_stale_kill_ms: int = 60_000
 
@@ -441,12 +440,7 @@ def _parse_turn_config(
             kwargs[field_name] = _parse_fallback_profiles(raw_fp) if raw_fp is not None else base.fallback_profiles
             continue
         if field_name == "recovery_allow_trust":
-            raw_trust = rec_cfg.get("allow_trust") if "allow_trust" in rec_cfg else sec_cfg.get(
-                "recovery_allow_trust", turn_cfg.get("recovery_allow_trust")
-            )
-            if raw_trust is None and section != "pm" and isinstance(pm_rec, Mapping) and "allow_trust" in pm_rec:
-                raw_trust = pm_rec.get("allow_trust")
-            kwargs[field_name] = base.recovery_allow_trust if raw_trust is None else bool(raw_trust)
+            kwargs[field_name] = workspace_trust_allowed(raw, section=section, default=base.recovery_allow_trust)
             continue
         val = rec_cfg.get(field_name) if field_name in rec_cfg else turn_cfg.get(field_name)
         if field_name == "generating_no_step_stall_ms":
@@ -485,100 +479,67 @@ def _default_session() -> dict[str, Any]:
 
 def _empty_metrics(phase: str = "idle", anchor_ms: int = 0) -> dict[str, Any]:
     return {
-        "generate_ms": 0,
-        "tool_ms": 0,
-        "other_ms": 0,
-        "last_phase": phase,
-        "last_transition_ms": anchor_ms,
-        "longest_step_ms": 0,
-        "longest_step_kind": "",
-        "longest_step_summary": "",
-        "action_ms": {},
+        "generate_ms": 0, "tool_ms": 0, "other_ms": 0, "last_phase": phase, "last_transition_ms": anchor_ms,
+        "longest_step_ms": 0, "longest_step_kind": "", "longest_step_summary": "", "action_ms": {},
     }
 
 
 def _default_turn(cfg: TurnConfig | None = None) -> dict[str, Any]:
     c = cfg or TurnConfig()
     return {
-        "id": "",
-        "seq": 0,
-        "hc_turn": 0,
-        "phase": "idle",
-        "health": "ok",
-        "health_reason": "",
+        "id": "", "seq": 0, "hc_turn": 0, "phase": "idle", "health": "ok", "health_reason": "",
         "cause": {"kind": "", "msg_ids": [], "batch": None},
-        "started_ms": 0,
-        "opened_ms": 0,
-        "phase_since_ms": 0,
-        "last_progress_ms": 0,
-        "suspect_since_ms": 0,
-        "evidence": _empty_evidence(),
-        "activity": _empty_activity(),
-        "metrics": _empty_metrics(),
-        "budget": {
-            "soft_ms": c.turn_soft_budget_ms,
-            "hard_ms": c.turn_hard_budget_ms,
-            "over": False,
-        },
-        "hook_confirmed": False,
-        "pending_interrupt_ms": 0,
-        "interrupt_outcome": "",
-        "provisional": False,
-        "w3_attempts": 0,
+        "started_ms": 0, "opened_ms": 0, "phase_since_ms": 0, "last_progress_ms": 0, "suspect_since_ms": 0,
+        "evidence": _empty_evidence(), "activity": _empty_activity(), "metrics": _empty_metrics(),
+        "budget": {"soft_ms": c.turn_soft_budget_ms, "hard_ms": c.turn_hard_budget_ms, "over": False},
+        "hook_confirmed": False, "pending_interrupt_ms": 0, "interrupt_outcome": "", "provisional": False, "w3_attempts": 0,
     }
 
 
 def _default_recovery_breakers() -> dict[str, Any]:
-    return {
-        "turn_id": "",
-        "turn_interrupts": 0,
-        "rotation_times_ms": [],
-    }
+    return {"turn_id": "", "turn_interrupts": 0, "rotation_times_ms": []}
 
 
 def default_state_v2(cfg: TurnConfig | None = None) -> dict[str, Any]:
     """Create a fresh `pm-turn.json` v2 snapshot matching §3.4 & §9.1."""
-    state: dict[str, Any] = {
-        "version": 2,
-        "updated_ms": 0,
-        "journal_seq": 0,
-        "journal_offset": 0,
-        "session": _default_session(),
-        "turn": _default_turn(cfg),
-        "last_turn": None,
-        "last_summary_seq": 0,
-        "pending_occupation_hint": None,
-        "last_occupation_hint_ms": 0,
-        "inbox": [],
-        "incident": None,
-        "link_state": "connected",
-        "link_since_ms": 0,
-        "recovery_breakers": _default_recovery_breakers(),
-        "bg_shells": {"count": 0, "commands": []},
-        # v1 compatibility & Phase 3 transition fields:
-        "terminal": "",
-        "agent_kind": "",
-        "turn_seq": 0,
-        "terminal_turn": 0,
-        "hook_confirmed": False,
-        "session_id": "",
-        "session_turns": {},
-        "phase": "idle",
-        "cause": "",
-        "batch": None,
-        "active_msg_ids": [],
-        "started_ms": 0,
-        "last_activity_ms": 0,
-        "activity": None,
-        "interrupted_ms": 0,
-        "interrupt_outcome": "",
-        "turn_causes": {},
-        "inflight": None,
-        "outbox": [],
-        "unhooked_ui_prompts": [],
-        "recent_msg_ids": {},
+    return {
+        "version": 2, "updated_ms": 0, "journal_seq": 0, "journal_offset": 0,
+        "session": _default_session(), "turn": _default_turn(cfg), "last_turn": None, "last_summary_seq": 0,
+        "pending_occupation_hint": None, "last_occupation_hint_ms": 0,
+        "inbox": [], "incident": None, "link_state": "connected", "link_since_ms": 0,
+        "recovery_breakers": _default_recovery_breakers(), "bg_shells": {"count": 0, "commands": []},
+        "terminal": "", "agent_kind": "", "turn_seq": 0, "terminal_turn": 0, "hook_confirmed": False,
+        "session_id": "", "session_turns": {}, "phase": "idle", "cause": "", "batch": None,
+        "active_msg_ids": [], "started_ms": 0, "last_activity_ms": 0, "activity": None,
+        "interrupted_ms": 0, "interrupt_outcome": "", "turn_causes": {}, "inflight": None,
+        "outbox": [], "unhooked_ui_prompts": [], "recent_msg_ids": {},
     }
-    return state
+
+
+def _project_v1_activity(
+    v2_phase: str, act: Mapping[str, Any], step_count: int, *, started_ms: int | None = None, phase_since_ms: int = 0
+) -> dict[str, Any] | None:
+    """Build v1 `activity` dict shared by `sync_compat_fields` (with `started_ms`) and `project_v1_turn`."""
+    if v2_phase == "tool" and (act.get("tool") or act.get("summary")):
+        out: dict[str, Any] = {"kind": "tool", "tool": str(act.get("tool") or ""), "summary": str(act.get("summary") or ""), "steps": step_count}
+        if started_ms is not None:
+            out["started_ms"] = _opt_int(act.get("since_ms")) or started_ms
+        return out
+    if v2_phase == "recovering":
+        out = {"kind": "recovering", "tool": "", "summary": str(act.get("summary") or "")}
+        if started_ms is not None:
+            out.update(started_ms=_opt_int(act.get("since_ms")) or started_ms, steps=step_count)
+        elif step_count > 0:
+            out["steps"] = step_count
+        return out
+    if v2_phase in ACTIVE_TURN_PHASES:
+        out = {"kind": "thinking", "tool": "", "summary": ""}
+        if started_ms is not None:
+            out.update(started_ms=phase_since_ms or started_ms, steps=step_count)
+        elif step_count > 0:
+            out["steps"] = step_count
+        return out
+    return None
 
 
 def sync_compat_fields(state: dict[str, Any]) -> dict[str, Any]:
@@ -591,31 +552,16 @@ def sync_compat_fields(state: dict[str, Any]) -> dict[str, Any]:
     cause = turn.get("cause") if isinstance(turn.get("cause"), Mapping) else {}
 
     ep = endpoint_from_dict(sess)
-    term_val = ep.hc_target if ep and ep.runtime == "hc" else str(sess.get("terminal") or state.get("terminal") or "")
-    state["terminal"] = term_val
+    state["terminal"] = ep.hc_target if ep and ep.runtime == "hc" else str(sess.get("terminal") or state.get("terminal") or "")
     state["agent_kind"] = str(sess.get("agent_kind") or state.get("agent_kind") or "")
     state["session_id"] = str(sess.get("session_id") or state.get("session_id") or "")
-
-    seq = _opt_int(turn.get("seq")) or 0
-    state["turn_seq"] = seq
+    state["turn_seq"] = _opt_int(turn.get("seq")) or 0
     state["terminal_turn"] = _opt_int(turn.get("hc_turn")) or 0
     state["hook_confirmed"] = bool(turn.get("hook_confirmed"))
 
     v2_phase = str(turn.get("phase") or "idle")
     v2_health = str(turn.get("health") or "ok")
-    if v2_phase == "idle":
-        v1_phase = "idle"
-    elif v2_phase == "blocked":
-        v1_phase = "blocked"
-    elif v2_phase == "starting":
-        v1_phase = "starting"
-    elif v2_phase == "offline":
-        v1_phase = "offline"
-    elif v2_health == "stalled":
-        v1_phase = "stalled"
-    else:
-        v1_phase = "working"
-    state["phase"] = v1_phase
+    state["phase"] = v2_phase if v2_phase in ("idle", "blocked", "starting", "offline") else ("stalled" if v2_health == "stalled" else "working")
     state["cause"] = str(cause.get("kind") or "")
     batch = cause.get("batch")
     state["batch"] = list(batch) if isinstance(batch, list) else None
@@ -623,44 +569,13 @@ def sync_compat_fields(state: dict[str, Any]) -> dict[str, Any]:
     state["active_msg_ids"] = [str(x) for x in msg_ids if x] if isinstance(msg_ids, list) else []
     started_ms = _opt_int(turn.get("started_ms")) or 0
     state["started_ms"] = started_ms
-    last_act = max(
-        started_ms,
-        _opt_int(turn.get("last_progress_ms")) or 0,
-        _opt_int(step.get("last_ms")) or 0,
-        _opt_int(pty.get("changed_ms")) or 0,
-    )
+    last_act = max(started_ms, _opt_int(turn.get("last_progress_ms")) or 0, _opt_int(step.get("last_ms")) or 0, _opt_int(pty.get("changed_ms")) or 0)
     state["last_activity_ms"] = last_act if v2_phase != "idle" else (_opt_int(state.get("last_activity_ms")) or last_act)
 
     act = turn.get("activity") if isinstance(turn.get("activity"), Mapping) else {}
-    step_count = _opt_int(step.get("count")) or 0
-    if v2_phase == "idle":
-        state["activity"] = None
-    elif v2_phase == "tool" and (act.get("tool") or act.get("summary")):
-        state["activity"] = {
-            "kind": "tool",
-            "tool": str(act.get("tool") or ""),
-            "summary": str(act.get("summary") or ""),
-            "started_ms": _opt_int(act.get("since_ms")) or started_ms,
-            "steps": step_count,
-        }
-    elif v2_phase == "recovering":
-        state["activity"] = {
-            "kind": "recovering",
-            "tool": "",
-            "summary": str(act.get("summary") or ""),
-            "started_ms": _opt_int(act.get("since_ms")) or started_ms,
-            "steps": step_count,
-        }
-    elif v2_phase in ACTIVE_TURN_PHASES:
-        state["activity"] = {
-            "kind": "thinking",
-            "tool": "",
-            "summary": "",
-            "started_ms": _opt_int(turn.get("phase_since_ms")) or started_ms,
-            "steps": step_count,
-        }
-    else:
-        state["activity"] = None
+    state["activity"] = None if v2_phase == "idle" else _project_v1_activity(
+        v2_phase, act, _opt_int(step.get("count")) or 0, started_ms=started_ms, phase_since_ms=_opt_int(turn.get("phase_since_ms")) or 0,
+    )
     if _opt_int(turn.get("pending_interrupt_ms")):
         state["interrupted_ms"] = _opt_int(turn.get("pending_interrupt_ms")) or 0
     if turn.get("interrupt_outcome"):
@@ -668,72 +583,63 @@ def sync_compat_fields(state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+def _copy_json_fields(dst: dict[str, Any], src: Mapping[str, Any], keys: tuple[str, ...]) -> None:
+    for k in keys:
+        if k in src:
+            v = src[k]
+            dst[k] = _clone_json(v) if type(v) in (dict, list) or isinstance(v, (Mapping, list)) else v
+
+
+_V2_TOP_KEYS = (
+    "updated_ms", "journal_seq", "journal_offset", "last_turn", "last_summary_seq",
+    "pending_occupation_hint", "last_occupation_hint_ms", "incident",
+    "link_state", "link_since_ms", "inflight", "terminal_turn", "interrupted_ms", "interrupt_outcome",
+)
+_V2_TURN_KEYS = (
+    "id", "seq", "hc_turn", "phase", "health", "health_reason", "started_ms", "opened_ms", "phase_since_ms",
+    "last_progress_ms", "suspect_since_ms", "hook_confirmed", "pending_interrupt_ms",
+    "interrupt_outcome", "provisional", "w3_attempts",
+)
+
+
 def upgrade_state_v1_to_v2(raw: Mapping[str, Any] | None, *, cfg: TurnConfig | None = None) -> dict[str, Any]:
     """Idempotently upgrade a v1 `pm-turn.json` dict (or normalize a v2 dict) in place (§4.8)."""
-    base = default_state_v2(cfg)
+    out = default_state_v2(cfg)
     if not isinstance(raw, Mapping):
-        return sync_compat_fields(base)
+        return sync_compat_fields(out)
 
-    is_v2 = _opt_int(raw.get("version")) == 2 and isinstance(raw.get("turn"), Mapping)
-    if is_v2:
-        out = copy.deepcopy(base)
-        for key in (
-            "updated_ms", "journal_seq", "journal_offset", "last_turn", "last_summary_seq",
-            "pending_occupation_hint", "last_occupation_hint_ms", "incident",
-            "link_state", "link_since_ms",
-            "inflight", "terminal_turn", "interrupted_ms", "interrupt_outcome",
-        ):
-            if key in raw:
-                out[key] = copy.deepcopy(raw[key])
+    if _opt_int(raw.get("version")) == 2 and isinstance(raw.get("turn"), Mapping):
+        _copy_json_fields(out, raw, _V2_TOP_KEYS)
         if isinstance(raw.get("recovery_breakers"), Mapping):
             rb = raw["recovery_breakers"]
             out["recovery_breakers"] = {
                 "turn_id": str(rb.get("turn_id") or ""),
                 "turn_interrupts": _opt_int(rb.get("turn_interrupts")) or 0,
-                "rotation_times_ms": [
-                    int(x) for x in (rb.get("rotation_times_ms") or [])
-                    if isinstance(x, (int, float)) and not isinstance(x, bool)
-                ][-16:],
+                "rotation_times_ms": [int(x) for x in (rb.get("rotation_times_ms") or []) if isinstance(x, (int, float)) and not isinstance(x, bool)][-16:],
             }
-        for dict_key in ("session_turns", "turn_causes", "recent_msg_ids"):
-            if isinstance(raw.get(dict_key), Mapping):
-                out[dict_key] = copy.deepcopy(dict(raw[dict_key]))
-        for list_key in ("inbox", "outbox", "unhooked_ui_prompts"):
-            if isinstance(raw.get(list_key), list):
-                out[list_key] = copy.deepcopy(list(raw[list_key]))
-        # The mailbox projection (`TurnTracker.sync_mailbox_projection`): kept, or every read would drop it and
-        # every sync would rewrite pm-turn.json (which wakes the deliverer that watches it).
-        if isinstance(raw.get("undelivered"), Mapping):
-            out["undelivered"] = copy.deepcopy(dict(raw["undelivered"]))
+        for dk in ("session_turns", "turn_causes", "recent_msg_ids", "undelivered"):
+            if isinstance(raw.get(dk), Mapping):
+                out[dk] = _clone_json(raw[dk])
+        for lk in ("inbox", "outbox", "unhooked_ui_prompts"):
+            if isinstance(raw.get(lk), list):
+                out[lk] = _clone_json(raw[lk])
         if isinstance(raw.get("session"), Mapping):
             ep = endpoint_from_dict(raw["session"])
             if ep is not None:
                 out["session"] = ep.to_dict()
             else:
-                out["session"].update(copy.deepcopy(dict(raw["session"])))
-        raw_turn = raw["turn"]
-        t = out["turn"]
-        for k in (
-            "id", "seq", "hc_turn", "phase", "health", "health_reason", "started_ms", "opened_ms", "phase_since_ms",
-            "last_progress_ms", "suspect_since_ms", "hook_confirmed", "pending_interrupt_ms",
-            "interrupt_outcome", "provisional", "w3_attempts",
-        ):
-            if k in raw_turn:
-                t[k] = copy.deepcopy(raw_turn[k])
-        if isinstance(raw_turn.get("cause"), Mapping):
-            t["cause"].update(copy.deepcopy(dict(raw_turn["cause"])))
-        if isinstance(raw_turn.get("activity"), Mapping):
-            t["activity"].update(copy.deepcopy(dict(raw_turn["activity"])))
-        if isinstance(raw_turn.get("metrics"), Mapping):
-            t["metrics"].update(copy.deepcopy(dict(raw_turn["metrics"])))
-            if isinstance(raw_turn["metrics"].get("action_ms"), Mapping):
-                t["metrics"]["action_ms"] = dict(raw_turn["metrics"]["action_ms"])
-        if isinstance(raw_turn.get("budget"), Mapping):
-            t["budget"].update(copy.deepcopy(dict(raw_turn["budget"])))
+                out["session"].update(_clone_json(raw["session"]))
+        raw_turn, t = raw["turn"], out["turn"]
+        _copy_json_fields(t, raw_turn, _V2_TURN_KEYS)
+        for subk in ("cause", "activity", "metrics", "budget"):
+            if isinstance(raw_turn.get(subk), Mapping):
+                t[subk].update(_clone_json(raw_turn[subk]))
+        if isinstance(raw_turn.get("metrics"), Mapping) and isinstance(raw_turn["metrics"].get("action_ms"), Mapping):
+            t["metrics"]["action_ms"] = dict(raw_turn["metrics"]["action_ms"])
         if isinstance(raw_turn.get("evidence"), Mapping):
             for ev_k in ("hc", "step", "pty", "proc"):
                 if isinstance(raw_turn["evidence"].get(ev_k), Mapping):
-                    t["evidence"][ev_k].update(copy.deepcopy(dict(raw_turn["evidence"][ev_k])))
+                    t["evidence"][ev_k].update(_clone_json(raw_turn["evidence"][ev_k]))
         if isinstance(raw.get("bg_shells"), Mapping):
             bg = raw["bg_shells"]
             out["bg_shells"] = {
@@ -743,109 +649,61 @@ def upgrade_state_v1_to_v2(raw: Mapping[str, Any] | None, *, cfg: TurnConfig | N
         return sync_compat_fields(out)
 
     # Upgrade v1 -> v2
-    out = copy.deepcopy(base)
     out["updated_ms"] = _opt_int(raw.get("updated_ms")) or 0
     out["interrupted_ms"] = _opt_int(raw.get("interrupted_ms")) or 0
     out["interrupt_outcome"] = str(raw.get("interrupt_outcome") or "")
-    out["inflight"] = copy.deepcopy(raw.get("inflight")) if isinstance(raw.get("inflight"), Mapping) else None
-    out["session_turns"] = dict(raw.get("session_turns") or {}) if isinstance(raw.get("session_turns"), Mapping) else {}
-    out["turn_causes"] = dict(raw.get("turn_causes") or {}) if isinstance(raw.get("turn_causes"), Mapping) else {}
-    out["recent_msg_ids"] = dict(raw.get("recent_msg_ids") or {}) if isinstance(raw.get("recent_msg_ids"), Mapping) else {}
-    out["outbox"] = list(raw.get("outbox") or []) if isinstance(raw.get("outbox"), list) else []
-    out["unhooked_ui_prompts"] = (
-        list(raw.get("unhooked_ui_prompts") or []) if isinstance(raw.get("unhooked_ui_prompts"), list) else []
-    )
+    out["inflight"] = _clone_json(raw.get("inflight")) if isinstance(raw.get("inflight"), Mapping) else None
+    for dk in ("session_turns", "turn_causes", "recent_msg_ids"):
+        out[dk] = dict(raw.get(dk) or {}) if isinstance(raw.get(dk), Mapping) else {}
+    for lk in ("outbox", "unhooked_ui_prompts"):
+        out[lk] = list(raw.get(lk) or []) if isinstance(raw.get(lk), list) else []
 
-    raw_term = str(raw.get("terminal") or "").strip()
-    agent_kind = str(raw.get("agent_kind") or "").strip().lower()
-    sid = str(raw.get("session_id") or "").strip()
+    raw_term, agent_kind, sid = str(raw.get("terminal") or "").strip(), str(raw.get("agent_kind") or "").strip().lower(), str(raw.get("session_id") or "").strip()
     ep = parse_legacy_endpoint(raw_term, "", agent_kind, runtime_hint="hc", session_id=sid) if raw_term else None
     if ep is not None:
         out["session"] = ep.to_dict()
     else:
-        out["session"]["agent_kind"] = agent_kind
-        out["session"]["session_id"] = sid
+        out["session"]["agent_kind"], out["session"]["session_id"] = agent_kind, sid
 
-    turn_seq = _opt_int(raw.get("turn_seq")) or 0
-    hc_turn = _opt_int(raw.get("terminal_turn")) or 0
+    turn_seq, hc_turn = _opt_int(raw.get("turn_seq")) or 0, _opt_int(raw.get("terminal_turn")) or 0
     v1_phase = str(raw.get("phase") or "idle")
     started_ms = _opt_int(raw.get("started_ms")) or 0
     last_act_ms = _opt_int(raw.get("last_activity_ms")) or started_ms
     raw_act = raw.get("activity") if isinstance(raw.get("activity"), Mapping) else None
-
     if v1_phase in ("working", "stalled"):
-        if raw_act and raw_act.get("kind") == "tool" and (raw_act.get("tool") or raw_act.get("summary")):
-            v2_phase = "tool"
-        else:
-            v2_phase = "generating"
-    elif v1_phase in ("idle", "blocked", "starting", "offline"):
-        v2_phase = v1_phase
+        v2_phase = "tool" if (raw_act and raw_act.get("kind") == "tool" and (raw_act.get("tool") or raw_act.get("summary"))) else "generating"
     else:
-        v2_phase = "idle"
+        v2_phase = v1_phase if v1_phase in ("idle", "blocked", "starting", "offline") else "idle"
 
     t = out["turn"]
-    t["seq"] = turn_seq
-    t["hc_turn"] = hc_turn
-    t["id"] = format_turn_id(ep, hc_turn) if (ep is not None and (turn_seq > 0 or v2_phase != "idle")) else ""
-    t["phase"] = v2_phase
-    t["health"] = "ok"  # FS-2: never migrate sticky stalled into v2
-    t["cause"] = {
-        "kind": str(raw.get("cause") or ""),
-        "msg_ids": [str(x) for x in (raw.get("active_msg_ids") or []) if x]
-        if isinstance(raw.get("active_msg_ids"), list) else [],
-        "batch": list(raw["batch"]) if isinstance(raw.get("batch"), list) else None,
-    }
-    t["started_ms"] = started_ms
-    t["phase_since_ms"] = _opt_int((raw_act or {}).get("started_ms")) or started_ms
-    t["last_progress_ms"] = last_act_ms
-    t["hook_confirmed"] = bool(raw.get("hook_confirmed"))
-    t["pending_interrupt_ms"] = out["interrupted_ms"]
-    t["interrupt_outcome"] = out["interrupt_outcome"]
-    t["evidence"]["step"]["last_ms"] = last_act_ms
-    t["evidence"]["step"]["count"] = _opt_int((raw_act or {}).get("steps")) or 0
-    if v2_phase == "tool" and raw_act is not None:
-        t["activity"] = {
-            "kind": "tool",
-            "tool": str(raw_act.get("tool") or ""),
-            "summary": str(raw_act.get("summary") or ""),
-            "since_ms": _opt_int(raw_act.get("started_ms")) or started_ms,
-            "preamble": "",
-        }
-    elif v2_phase == "generating":
-        t["activity"] = {
-            "kind": "generate",
-            "tool": "",
-            "summary": "",
-            "since_ms": _opt_int((raw_act or {}).get("started_ms")) or started_ms,
-            "preamble": "",
-        }
-
-    # Copy v1 outbox entries into v2 inbox view (§4.8)
-    inbox_items: list[dict[str, Any]] = []
-    for item in out["outbox"]:
-        if isinstance(item, Mapping) and item.get("msg_id"):
-            inbox_items.append({
-                "id": str(item["msg_id"]),
-                "kind": "user",
-                "state": "accepted",
-                "accepted_ms": _opt_int(item.get("queued_ms")) or out["updated_ms"],
-                "typed_ms": 0,
-                "consumed_ms": 0,
-                "attempts": 0,
-                "reason": str(item.get("reason") or ""),
-            })
-    out["inbox"] = inbox_items
-    return sync_compat_fields(out)
-
-
-def _session_identity(sess: Mapping[str, Any]) -> tuple[str, str | None, str, int | None, int]:
-    return (
-        str(sess.get("runtime") or ""),
-        str(sess.get("machine")) if sess.get("machine") else None,
-        str(sess.get("terminal") or ""),
-        _opt_pos_int(sess.get("fg_pid")),
-        _opt_pos_int(sess.get("epoch")) or 1,
+    t.update(
+        seq=turn_seq, hc_turn=hc_turn,
+        id=format_turn_id(ep, hc_turn) if (ep is not None and (turn_seq > 0 or v2_phase != "idle")) else "",
+        phase=v2_phase, health="ok",
+        cause={
+            "kind": str(raw.get("cause") or ""),
+            "msg_ids": [str(x) for x in (raw.get("active_msg_ids") or []) if x] if isinstance(raw.get("active_msg_ids"), list) else [],
+            "batch": list(raw["batch"]) if isinstance(raw.get("batch"), list) else None,
+        },
+        started_ms=started_ms, phase_since_ms=_opt_int((raw_act or {}).get("started_ms")) or started_ms,
+        last_progress_ms=last_act_ms, hook_confirmed=bool(raw.get("hook_confirmed")),
+        pending_interrupt_ms=out["interrupted_ms"], interrupt_outcome=out["interrupt_outcome"],
     )
+    t["evidence"]["step"].update(last_ms=last_act_ms, count=_opt_int((raw_act or {}).get("steps")) or 0)
+    if v2_phase == "tool" and raw_act is not None:
+        t["activity"] = {"kind": "tool", "tool": str(raw_act.get("tool") or ""), "summary": str(raw_act.get("summary") or ""),
+                         "since_ms": _opt_int(raw_act.get("started_ms")) or started_ms, "preamble": ""}
+    elif v2_phase == "generating":
+        t["activity"] = {"kind": "generate", "tool": "", "summary": "",
+                         "since_ms": _opt_int((raw_act or {}).get("started_ms")) or started_ms, "preamble": ""}
+
+    out["inbox"] = [
+        {"id": str(it["msg_id"]), "kind": "user", "state": "accepted",
+         "accepted_ms": _opt_int(it.get("queued_ms")) or out["updated_ms"],
+         "typed_ms": 0, "consumed_ms": 0, "attempts": 0, "reason": str(it.get("reason") or "")}
+        for it in out["outbox"] if isinstance(it, Mapping) and it.get("msg_id")
+    ]
+    return sync_compat_fields(out)
 
 
 def _account_phase_segment(turn: dict[str, Any], now_ms: int, next_phase: str | None = None) -> None:
@@ -1312,6 +1170,7 @@ def _close_turn(
     now_ms: int,
     cfg: TurnConfig,
     aborted: bool = False,
+    hc_status: str = "",
 ) -> None:
     turn = state["turn"]
     _account_phase_segment(turn, now_ms, next_phase="idle")
@@ -1404,7 +1263,7 @@ def _close_turn(
     fresh["interrupt_outcome"] = str(turn.get("interrupt_outcome") or "")
     fresh["pending_interrupt_ms"] = _opt_int(turn.get("pending_interrupt_ms")) or 0
     # Preserve last hc state info for continuity checks (T1 / T4).
-    fresh["evidence"]["hc"] = copy.deepcopy(turn["evidence"]["hc"])
+    fresh["evidence"]["hc"] = _clone_json(turn["evidence"]["hc"])
     state["turn"] = fresh
 
     # Incident reconciliation on turn close (W2 dead turn & recovery verification).
@@ -1412,7 +1271,8 @@ def _close_turn(
     if outcome == "replied":
         if isinstance(inc, dict) and inc.get("status") in ("open", "recovering", "notified"):
             if (
-                cause_kind in ("user", "deliver", "recovery")
+                inc.get("status") == "notified"
+                or cause_kind in ("user", "deliver", "recovery")
                 or inc.get("cause_kind") not in ("user", "deliver")
                 or inc.get("awaiting_verify") == "turn_outcome"
             ):
@@ -1424,14 +1284,23 @@ def _close_turn(
         ):
             if err_text and not inc.get("error"):
                 inc["error"] = err_text[:200]
-            if inc.get("class") == "W1":
-                _advance_incident(state, now_ms, cfg, force_class="W2")
+            if hc_status == "done" and inc.get("awaiting_verify") == "turn_outcome":
+                # `hc_state(done)` often arrives slightly ahead of async `hook_stop` / transcript
+                # `step_reply`. Hold the current recovery stage for a grace window instead of
+                # immediately advancing (e.g. to `restart_seat`), so healthy replies converge cleanly.
+                grace_ms = max(1, _opt_int(cfg.verify_done_grace_ms) or 8_000)
+                inc["verify_deadline_ms"] = now_ms + grace_ms
+                inc["next_due_ms"] = now_ms + grace_ms
+                inc["updated_ms"] = now_ms
             else:
-                _advance_incident(state, now_ms, cfg)
-            if outcome == "silent" and isinstance(state.get("incident"), dict):
-                cur_due = _opt_int(state["incident"].get("next_due_ms")) or 0
-                if cur_due <= now_ms:
-                    state["incident"]["next_due_ms"] = now_ms + 2_000
+                if inc.get("class") == "W1":
+                    _advance_incident(state, now_ms, cfg, force_class="W2")
+                else:
+                    _advance_incident(state, now_ms, cfg)
+                if outcome == "silent" and isinstance(state.get("incident"), dict):
+                    cur_due = _opt_int(state["incident"].get("next_due_ms")) or 0
+                    if cur_due <= now_ms:
+                        state["incident"]["next_due_ms"] = now_ms + 2_000
         elif (
             isinstance(inc, dict)
             and inc.get("status") in ("open", "recovering")
@@ -1526,7 +1395,19 @@ def _amend_silent_last_turn(
     elif outcome == "errored":
         cause_kind = str(lt.get("cause") or "")
         has_open_inc = isinstance(inc, Mapping) and inc.get("status") in ("open", "recovering")
-        if not has_open_inc and cause_kind in ("user", "deliver"):
+        if (
+            isinstance(inc, dict)
+            and inc.get("status") in ("open", "recovering")
+            and inc.get("awaiting_verify") == "turn_outcome"
+            and (_opt_int(inc.get("verify_deadline_ms")) or 0) > 0
+        ):
+            if error and not inc.get("error"):
+                inc["error"] = error[:200]
+            if inc.get("class") == "W1":
+                _advance_incident(state, obs_ms, cfg, force_class="W2")
+            else:
+                _advance_incident(state, obs_ms, cfg)
+        elif not has_open_inc and cause_kind in ("user", "deliver"):
             causes = state.get("turn_causes") if isinstance(state.get("turn_causes"), Mapping) else {}
             c_entry = causes.get(str(cur_seq)) if isinstance(causes.get(str(cur_seq)), Mapping) else {}
             batch_val = list(c_entry["batch"]) if isinstance(c_entry.get("batch"), list) else None
@@ -1585,10 +1466,10 @@ def _on_confirmed_turn_started(
     if st_inc == "resolved":
         state["incident"] = None
         return
-    if st_inc not in ("open", "recovering"):
-        return
-    if inc.get("class") == "W6":
+    if inc.get("class") == "W6" and st_inc in ("open", "recovering", "notified"):
         _resolve_incident(state, now_ms, cfg, resolution="turn_started")
+        return
+    if st_inc not in ("open", "recovering"):
         return
     is_recovery_turn = (
         cause_kind == "recovery"
@@ -1651,7 +1532,7 @@ def _open_new_turn(
     fresh["metrics"] = _empty_metrics(phase, anchor)
     fresh["hook_confirmed"] = hook_confirmed
     fresh["provisional"] = provisional
-    fresh["evidence"]["hc"] = copy.deepcopy(state["turn"]["evidence"]["hc"])
+    fresh["evidence"]["hc"] = _clone_json(state["turn"]["evidence"]["hc"])
     fresh["evidence"]["step"]["last_ms"] = anchor
     if phase == "generating":
         fresh["activity"] = {
@@ -1893,7 +1774,7 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
         }
 
         if term_state in ("exited", "finished", "removed", "offline"):
-            prior_inc = copy.deepcopy(nxt.get("incident")) if isinstance(nxt.get("incident"), Mapping) else None
+            prior_inc = _clone_json(nxt.get("incident")) if isinstance(nxt.get("incident"), Mapping) else None
             cur_phase_off = str(turn.get("phase") or "idle")
             cur_cause_obj = turn.get("cause") if isinstance(turn.get("cause"), Mapping) else {}
             cur_cause_kind = str(cur_cause_obj.get("kind") or "")
@@ -1986,7 +1867,8 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
             return sync_compat_fields(nxt)
 
         if agent_status in ("blocked", "error"):
-            if agent_status == "blocked":
+            eff_status = "error" if (agent_status == "blocked" and dialog_kind in ("api_error", "quota")) else agent_status
+            if eff_status == "blocked":
                 turn["phase"] = "blocked"
                 turn["phase_since_ms"] = status_ms or obs_ms
                 turn["health"] = "ok"
@@ -1999,6 +1881,8 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
                     "preamble": "",
                 }
             else:
+                if status_msg and not ev["step"].get("last_error"):
+                    ev["step"]["last_error"] = status_msg[:200]
                 cur_phase_err = str(turn.get("phase") or "idle")
                 same_stale_error = (
                     str(prev_hc.get("state") or "") == "error"
@@ -2014,6 +1898,10 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
                     _close_turn(nxt, outcome="errored", now_ms=obs_ms, cfg=c)
                 else:
                     turn["phase"] = "idle"
+                    if dialog_kind in ("api_error", "quota"):
+                        turn["health"] = "ok"
+                        turn["health_reason"] = dialog_kind
+                        turn["activity"] = _empty_activity()
             nxt["updated_ms"] = max(_opt_int(nxt.get("updated_ms")) or 0, obs_ms)
             return sync_compat_fields(nxt)
 
@@ -2022,7 +1910,7 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
                 # Keep `submitted` briefly while waiting for terminal to flip to `working`.
                 pass
             elif str(turn.get("phase") or "idle") != "idle":
-                _close_turn(nxt, outcome=_infer_close_outcome(nxt), now_ms=obs_ms, cfg=c)
+                _close_turn(nxt, outcome=_infer_close_outcome(nxt), now_ms=obs_ms, cfg=c, hc_status=agent_status)
             nxt["bg_shells"] = {"count": 0, "commands": []}
             nxt["updated_ms"] = max(_opt_int(nxt.get("updated_ms")) or 0, obs_ms)
             return sync_compat_fields(nxt)
@@ -2339,9 +2227,11 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
         if str(turn.get("phase") or "idle") in ACTIVE_TURN_PHASES or str(turn.get("phase") or "") == "recovering":
             turn["last_progress_ms"] = max(_opt_int(turn.get("last_progress_ms")) or 0, obs_ms)
             if retrying:
+                prev_phase = str(turn.get("phase") or "")
                 _account_phase_segment(turn, obs_ms, next_phase="waiting_upstream")
                 turn["phase"] = "waiting_upstream"
-                turn["phase_since_ms"] = obs_ms
+                if prev_phase != "waiting_upstream" or not _opt_int(turn.get("phase_since_ms")):
+                    turn["phase_since_ms"] = obs_ms
                 turn["health"] = "slow"
                 turn["health_reason"] = "upstream_retry"
                 turn["activity"] = {
@@ -2568,6 +2458,18 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
         outcome_r = str(obs.get("outcome") or "").strip().lower()
         detail_r = str(obs.get("detail") or "").strip()[:200]
         if cls_r == "W3":
+            if outcome_r == "api_error":
+                if str(turn.get("phase") or "") == "blocked":
+                    turn["phase"] = "idle"
+                    turn["phase_since_ms"] = obs_ms
+                    turn["health"] = "ok"
+                    turn["health_reason"] = str(obs.get("error_kind") or "api_error")
+                    turn["activity"] = _empty_activity()
+                    turn["w3_attempts"] = 0
+                if detail_r:
+                    ev["step"]["last_error"] = detail_r[:200]
+                nxt["updated_ms"] = max(_opt_int(nxt.get("updated_ms")) or 0, obs_ms)
+                return sync_compat_fields(nxt)
             turn["w3_attempts"] = (_opt_int(turn.get("w3_attempts")) or 0) + 1
             nxt["updated_ms"] = max(_opt_int(nxt.get("updated_ms")) or 0, obs_ms)
             return sync_compat_fields(nxt)
@@ -2602,7 +2504,7 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
             if action_r == "classify_screen":
                 if outcome_r == "dialog":
                     dk = str(obs.get("dialog_kind") or detail_r or "dialog")
-                    nxt["incident"] = None
+                    _resolve_incident(nxt, obs_ms, c, resolution=f"dialog:{dk}")
                     turn["phase"] = "blocked"
                     turn["phase_since_ms"] = obs_ms
                     turn["health"] = "ok"
@@ -2615,6 +2517,23 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
                         "since_ms": obs_ms,
                         "preamble": "",
                     }
+                elif outcome_r == "api_error":
+                    err_reason = str(obs.get("error_kind") or "api_error")
+                    err_detail = detail_r or err_reason
+                    inc["reason"] = err_reason
+                    inc["error"] = err_detail[:200]
+                    ev["step"]["last_error"] = err_detail[:200]
+                    if str(turn.get("phase") or "idle") != "idle":
+                        _close_turn(nxt, outcome="errored", now_ms=obs_ms, cfg=c)
+                        turn = nxt["turn"]
+                    cur_inc = nxt.get("incident")
+                    if isinstance(cur_inc, dict) and cur_inc.get("status") in ("open", "recovering"):
+                        if cur_inc.get("class") != "W2":
+                            _advance_incident(nxt, obs_ms, c, force_class="W2", next_stage=0)
+                            cur_inc = nxt.get("incident")
+                        if isinstance(cur_inc, dict):
+                            cur_inc["reason"] = err_reason
+                            cur_inc["error"] = err_detail[:200]
                 elif outcome_r == "draft":
                     inc["status"] = "open"
                     inc["step_name"] = "waiting_draft"
@@ -2695,6 +2614,24 @@ def reduce(state: Mapping[str, Any], obs: Mapping[str, Any], cfg: TurnConfig | N
                     _resolve_incident(nxt, obs_ms, c, resolution="superseded")
                     if str(turn.get("phase") or "") in ("submitted", "recovering"):
                         _close_turn(nxt, outcome="superseded", now_ms=obs_ms, cfg=c, aborted=False)
+                elif outcome_r == "draft" and action_r == "continue_turn":
+                    inc["status"] = "open"
+                    inc["step_name"] = "waiting_draft"
+                    inc["awaiting_verify"] = ""
+                    inc["verify_deadline_ms"] = 0
+                    inc["next_due_ms"] = obs_ms + 10_000
+                    if str(turn.get("phase") or "") == "recovering":
+                        turn["phase"] = "idle"
+                        turn["phase_since_ms"] = obs_ms
+                        turn["health"] = "ok"
+                        turn["health_reason"] = ""
+                        turn["activity"] = {
+                            "kind": "idle",
+                            "tool": "",
+                            "summary": "",
+                            "since_ms": obs_ms,
+                            "preamble": "",
+                        }
                 elif outcome_r in ("queued", "sent", "requeued", "started"):
                     verify_field = str(step_meta.get("verify_field") or "verify_continue_ms")
                     verify_ms = _opt_int(getattr(c, verify_field, 15_000)) or 15_000
@@ -2753,21 +2690,30 @@ def _tick_incident_verify(state: dict[str, Any], now_ms: int, cfg: TurnConfig) -
         return
     awaiting_v = str(inc.get("awaiting_verify") or "")
     deadline = _opt_int(inc.get("verify_deadline_ms")) or 0
-    if awaiting_v and awaiting_v != "turn_outcome" and deadline > 0 and now_ms >= deadline:
-        turn = state.get("turn")
-        if (
-            awaiting_v in ("continue_turn", "restart_seat", "switch_profile")
-            and isinstance(turn, dict)
-            and str(turn.get("phase") or "") == "submitted"
-            and bool(turn.get("provisional"))
-            and not bool(turn.get("hook_confirmed"))
-        ):
-            fresh = _default_turn(cfg)
-            fresh["seq"] = _opt_int(turn.get("seq")) or 0
-            fresh["hc_turn"] = _opt_int(turn.get("hc_turn")) or 0
-            fresh["evidence"]["hc"] = copy.deepcopy(turn["evidence"]["hc"])
-            state["turn"] = fresh
-        _advance_incident(state, now_ms, cfg)
+    if not awaiting_v or deadline <= 0 or now_ms < deadline:
+        return
+    turn = state.get("turn")
+    if awaiting_v == "turn_outcome":
+        if isinstance(turn, Mapping) and str(turn.get("phase") or "idle") != "idle":
+            return
+        if inc.get("class") == "W1":
+            _advance_incident(state, now_ms, cfg, force_class="W2")
+        else:
+            _advance_incident(state, now_ms, cfg)
+        return
+    if (
+        awaiting_v in ("continue_turn", "restart_seat", "switch_profile")
+        and isinstance(turn, dict)
+        and str(turn.get("phase") or "") == "submitted"
+        and bool(turn.get("provisional"))
+        and not bool(turn.get("hook_confirmed"))
+    ):
+        fresh = _default_turn(cfg)
+        fresh["seq"] = _opt_int(turn.get("seq")) or 0
+        fresh["hc_turn"] = _opt_int(turn.get("hc_turn")) or 0
+        fresh["evidence"]["hc"] = _clone_json(turn["evidence"]["hc"])
+        state["turn"] = fresh
+    _advance_incident(state, now_ms, cfg)
 
 
 def tick(
@@ -3050,11 +2996,10 @@ def project_v1_turn(
     supervised: bool = True,
 ) -> dict[str, Any]:
     """Project `pm-turn.json` v2 into the v1-shaped `turn` object for older UIs and Phase 0 callers (§4.8)."""
-    v2 = upgrade_state_v1_to_v2(state)
+    v2 = state if _is_v2_ready(state) else upgrade_state_v1_to_v2(state)
     turn = v2["turn"]
     ev = turn["evidence"]
-    step = ev["step"]
-    pty = ev["pty"]
+    step, pty = ev["step"], ev["pty"]
     bg_count = _opt_int((v2.get("bg_shells") or {}).get("count")) or 0
     queued_count = len(v2.get("outbox") or [])
     turn_seq = _opt_int(turn.get("seq")) or 0
@@ -3065,81 +3010,26 @@ def project_v1_turn(
         return {"phase": "offline", "health": health, "queued_count": queued_count}
     if v2_phase == "starting":
         return {"phase": "starting", "health": health, "turn_seq": turn_seq, "queued_count": queued_count}
-    if v2_phase == "blocked":
-        return {
-            "phase": "blocked",
-            "health": health,
-            "turn_seq": turn_seq,
-            "bg_shells": bg_count,
-            "queued_count": queued_count,
-        }
-    if v2_phase == "idle":
-        return {
-            "phase": "idle",
-            "health": health,
-            "turn_seq": turn_seq,
-            "bg_shells": bg_count,
-            "queued_count": queued_count,
-        }
+    if v2_phase in ("blocked", "idle"):
+        return {"phase": v2_phase, "health": health, "turn_seq": turn_seq, "bg_shells": bg_count, "queued_count": queued_count}
 
     started_ms = _opt_int(turn.get("started_ms")) or now_ms
-    last_activity_ms = max(
-        started_ms,
-        _opt_int(turn.get("last_progress_ms")) or 0,
-        _opt_int(step.get("last_ms")) or 0,
-        _opt_int(pty.get("changed_ms")) or 0,
-    )
-    elapsed_ms = max(0, now_ms - started_ms)
-    idle_for_ms = max(0, now_ms - last_activity_ms)
-
+    last_activity_ms = max(started_ms, _opt_int(turn.get("last_progress_ms")) or 0, _opt_int(step.get("last_ms")) or 0, _opt_int(pty.get("changed_ms")) or 0)
     if not supervised or health == "unknown":
-        slow = False
-        stalled = False
-        v1_phase = "working"
+        slow, stalled, v1_phase = False, False, "working"
     else:
         stalled = health == "stalled"
         slow = (health == "suspect") or (health == "slow" and turn.get("health_reason") != "tool_soft_budget")
         v1_phase = "stalled" if stalled else "working"
 
     act = turn.get("activity") if isinstance(turn.get("activity"), Mapping) else {}
-    step_count = _opt_int(step.get("count")) or 0
-    activity: dict[str, Any] | None = None
-    if v2_phase == "tool" and (act.get("tool") or act.get("summary")):
-        activity = {
-            "kind": "tool",
-            "tool": str(act.get("tool") or ""),
-            "summary": str(act.get("summary") or ""),
-            "steps": step_count,
-        }
-    elif v2_phase == "recovering":
-        activity = {
-            "kind": "recovering",
-            "tool": "",
-            "summary": str(act.get("summary") or ""),
-            **({"steps": step_count} if step_count > 0 else {}),
-        }
-    elif v2_phase in ACTIVE_TURN_PHASES:
-        activity = {
-            "kind": "thinking",
-            "tool": "",
-            "summary": "",
-            **({"steps": step_count} if step_count > 0 else {}),
-        }
-
     return {
-        "phase": v1_phase,
-        "health": health,
-        "turn_seq": turn_seq,
-        "turn_id": str(turn.get("id") or ""),
-        "started_ms": started_ms,
-        "last_activity_ms": last_activity_ms,
-        "elapsed_ms": elapsed_ms,
-        "idle_for_ms": idle_for_ms,
-        "slow": slow,
-        "stalled": stalled,
-        "activity": activity,
-        "bg_shells": bg_count,
-        "queued_count": queued_count,
+        "phase": v1_phase, "health": health, "turn_seq": turn_seq, "turn_id": str(turn.get("id") or ""),
+        "started_ms": started_ms, "last_activity_ms": last_activity_ms,
+        "elapsed_ms": max(0, now_ms - started_ms), "idle_for_ms": max(0, now_ms - last_activity_ms),
+        "slow": slow, "stalled": stalled,
+        "activity": _project_v1_activity(v2_phase, act, _opt_int(step.get("count")) or 0),
+        "bg_shells": bg_count, "queued_count": queued_count,
     }
 
 
@@ -3151,8 +3041,8 @@ def build_turn2_payload(
     beat_age_ms: int | None = None,
 ) -> dict[str, Any]:
     """Build the v2 `turn2` payload returned by `pm.py state` and `pm.py project events` (§3.3, §4.2)."""
-    v2 = upgrade_state_v1_to_v2(state)
-    turn = copy.deepcopy(v2["turn"])
+    v2 = state if _is_v2_ready(state) else upgrade_state_v1_to_v2(state)
+    turn = _clone_json(v2["turn"])
     if not supervised:
         turn["health"] = "unknown"
         if not turn.get("health_reason"):
@@ -3162,14 +3052,14 @@ def build_turn2_payload(
         "supervised": bool(supervised),
         "beat_age_ms": beat_age_ms,
         "journal_seq": _opt_int(v2.get("journal_seq")) or 0,
-        "session": copy.deepcopy(v2["session"]),
+        "session": _clone_json(v2["session"]),
         "turn": turn,
-        "last_turn": copy.deepcopy(v2.get("last_turn")),
-        "incident": copy.deepcopy(v2.get("incident")),
-        "bg_shells": copy.deepcopy(v2.get("bg_shells") or {"count": 0, "commands": []}),
+        "last_turn": _clone_json(v2.get("last_turn")),
+        "incident": _clone_json(v2.get("incident")),
+        "bg_shells": _clone_json(v2.get("bg_shells") or {"count": 0, "commands": []}),
         "queued_count": len(v2.get("outbox") or []),
         # Where each message is in the mailbox (§3.9 bubble states), and the backlog for the banner.
-        "inbox": copy.deepcopy(list(v2.get("inbox") or [])),
+        "inbox": _clone_json(list(v2.get("inbox") or [])),
         "undelivered": _undelivered_view(v2.get("undelivered"), now_ms),
         "server_now_ms": now_ms,
     }
@@ -3179,7 +3069,7 @@ def _undelivered_view(raw: Any, now_ms: int) -> dict[str, Any] | None:
     """The stored backlog (`TurnTracker.sync_mailbox_projection`) with its waiting time as of `now_ms`."""
     if not isinstance(raw, Mapping) or not (_opt_int(raw.get("count")) or 0):
         return None
-    out = copy.deepcopy(dict(raw))
+    out = _clone_json(dict(raw))
     oldest = _opt_int(out.get("oldest_ms")) or 0
     out["waiting_seconds"] = max(0, (now_ms - oldest) // 1000) if oldest > 0 else 0
     return out

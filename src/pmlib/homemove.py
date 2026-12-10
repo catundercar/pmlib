@@ -587,18 +587,3 @@ class HomeMover:
 
 
 # ── Legacy module-level wrappers (Stages 1-5 compatibility bridge) ─────────────────────────────────────────────
-
-def inspect_ledger_home(home_dir: str | Path | None = None) -> dict[str, Any]:
-    return HomeMover(Context.from_env()).inspect(home_dir=home_dir)
-
-
-def active_ledger_writers(source: Path, target: Path | None = None) -> list[dict[str, str]]:
-    return HomeMover(Context.from_env()).active_writers(source, target=target)
-
-
-def format_home_status(info: dict[str, Any]) -> list[str]:
-    return HomeMover(Context.from_env()).format_status(info)
-
-
-def _create_backfill_backup(backup_dir: str | Path | None = None) -> dict[str, Any]:
-    return HomeMover(Context.from_env()).create_backfill_backup(backup_dir=backup_dir)

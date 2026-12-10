@@ -12,6 +12,7 @@ import signal
 from typing import Any, Mapping
 
 from ..agents.base import HOOKED_KINDS, terminal_kind
+from ..agents.trust import safe_workspace_dir, task_workspace_dir
 from ..agents.turn_adapters import adapter_for
 from ..context import Context
 from ..home import project_slug
@@ -29,8 +30,16 @@ from ..project.turn_reducer import ACTIVE_TURN_PHASES, TurnConfig, worker_turn_c
 from ..project.turn_state import EndpointTurnStore
 from ..store import lock_file, unlock_file
 from ..terminals.events import RECONCILE
-from ..terminals.screen import classify_stuck_screen, known_prompt_action
+from ..terminals.hc import terminal_has_active_report, terminal_record_status
+from ..terminals.screen import (
+    BLOCKING_PROMPT_KINDS,
+    NON_DIALOG_ERROR_KINDS,
+    classify_stuck_screen,
+    is_non_dialog_api_error_screen,
+    known_prompt_action,
+)
 from .deliver import Delivery, deliver_later  # noqa: F401 - kept bound for test_deliver_guard patch propagation
+from .supervisor import probe_pty_and_proc_signals
 
 STALL_GRACE = 5        # seconds a worker stays stopped before that counts (a report may be on its way)
 ROUND_START = 180  # seconds a worker may take to start up before it is watched though its work was never handed over
@@ -74,9 +83,9 @@ def stop_state(
         return "gone"
     if info.get("error"):
         return ""
-    if info.get("reported") and not info.get("status"):
+    if info.get("reported") and not terminal_has_active_report(info):
         return "gone"
-    state = (info.get("status") or {}).get("state")
+    state = terminal_record_status(info)[0]
     if state in ("blocked", "error"):
         return state
     if state in ("idle", "done") and not hooked and (info.get("turn") or 0) > base:
@@ -108,11 +117,12 @@ class StallWatcher:
         self._worker_proc_state: dict[str, dict[str, Any]] = {}
 
 
-    def _unblock(self, term: str, keys: Any) -> bool | None:
+    def _unblock(self, term: str, keys: Any, screen: str) -> bool | None:
         """Press a known prompt's keys in worker terminal `term`, only while holding its typist lease. None: another
         sender is typing into it right now, so nothing was pressed (look again; that is not a stuck worker)."""
         ep = parse_legacy_endpoint(f"hc:{term}", runtime_hint="hc")
-        return False if ep is None else unblock_endpoint(self.ctx, ep, list(keys))
+        return False if ep is None else unblock_endpoint(self.ctx, ep, list(keys), expected_screen=screen)
+
     def _land_approve_timeout(self) -> float:
         if self._land_approve_timeout_override is not None:
             return float(self._land_approve_timeout_override)
@@ -318,10 +328,13 @@ class StallWatcher:
             and not task.get("retired") and not landed_done_worker and not self._land_delegated_away(task) \
             and not str(task.get("switching") or "") > since
 
+    def _worker_trust_dir(self, task: Mapping[str, Any]) -> str:
+        return safe_workspace_dir(task_workspace_dir(task, store=self.ctx.store))
+
     def _worker_cfg(self, store: EndpointTurnStore, task: Mapping[str, Any]) -> TurnConfig:
         cfg = store.turn_config()
-        wt = task.get("worktree")
-        allow_trust = bool(cfg.recovery_allow_trust) and bool(wt and self.ctx.git.is_owned_worktree(wt))
+        trust_dir = self._worker_trust_dir(task)
+        allow_trust = bool(cfg.recovery_allow_trust) and bool(trust_dir)
         if allow_trust == cfg.recovery_allow_trust:
             return cfg
         return dataclasses.replace(cfg, recovery_allow_trust=allow_trust)
@@ -364,115 +377,45 @@ class StallWatcher:
     ) -> tuple[bool, list[dict[str, Any]]]:
         term = ep.hc_target or ep.terminal
         turn = state.get("turn") if isinstance(state.get("turn"), Mapping) else {}
-        phase = str(turn.get("phase") or "idle")
-        health = str(turn.get("health") or "ok")
-        cur_turn_id = str(turn.get("id") or "")
-        started_ms = int(turn.get("started_ms") or 0)
-        phase_since_ms = int(turn.get("phase_since_ms") or started_ms)
-        step_ev = (turn.get("evidence") or {}).get("step") or {}
-        last_step_ms = max(started_ms, int(step_ev.get("last_ms") or 0))
-        step_quiet_ms = max(0, now_ms - last_step_ms)
-        phase_age_ms = max(0, now_ms - phase_since_ms)
         a_state = str(((info or {}).get("status") or {}).get("state") or "").strip().lower()
         t_state = str((info or {}).get("state") or "").strip().lower()
         worker_obj = task.get("worker") if isinstance(task.get("worker"), Mapping) else {}
         worker_kind = str(worker_obj.get("kind") or task.get("kind") or terminal_kind(dict(info or {})) or "")
-        adapter = adapter_for(worker_kind)
-
-        appended = False
         sc_state = self._worker_screen_state.setdefault(
             ep.uid, {"last_ms": 0, "turn_id": "", "digest": "", "changed": None, "hint": "", "dialog": ""}
         )
-        screen_interval_ms = 0
-        if phase in ACTIVE_TURN_PHASES:
-            if health == "suspect" or (phase == "submitted" and phase_age_ms >= cfg.submitted_suspect_ms):
-                screen_interval_ms = 1_000
-            elif phase == "generating" and step_quiet_ms >= cfg.generating_pty_probe_after_ms:
-                screen_interval_ms = cfg.generating_pty_probe_interval_ms
-            elif phase == "tool" and phase_age_ms >= cfg.tool_soft_ms:
-                screen_interval_ms = 5_000
-            elif phase == "waiting_upstream":
-                screen_interval_ms = 5_000
-
-        if screen_interval_ms > 0 and t_state == "live" and term and (now_ms - int(sc_state["last_ms"])) >= screen_interval_ms:
-            sc_state["last_ms"] = now_ms
-            screen_text = self.ctx.hc.read(term)
-            if isinstance(screen_text, str):
-                digest = hashlib.sha256(screen_text.encode("utf-8", errors="replace")).hexdigest()[:16]
-                hint = adapter.screen_hint(screen_text)
-                dialog_kind = ""
-                if phase == "submitted" or health == "suspect":
-                    classified = classify_stuck_screen(screen_text)
-                    dk = str(classified.get("kind") or "")
-                    if dk and dk != "unknown":
-                        dialog_kind = dk
-                first_for_turn = sc_state["turn_id"] != cur_turn_id
-                changed = first_for_turn or (digest != sc_state["digest"])
-                should_emit = (
-                    first_for_turn
-                    or changed
-                    or (changed != sc_state["changed"])
-                    or (hint != sc_state["hint"])
-                    or (dialog_kind != sc_state["dialog"])
-                )
-                sc_state["turn_id"] = cur_turn_id
-                sc_state["digest"] = digest
-                sc_state["changed"] = changed
-                sc_state["hint"] = hint
-                sc_state["dialog"] = dialog_kind
-                if should_emit:
-                    store.append_observation(
-                        {
-                            "src": "probe:pty",
-                            "kind": "pty_probe",
-                            "t": now_ms,
-                            "changed": changed,
-                            "digest": digest,
-                            "hint": hint,
-                            "dialog_kind": dialog_kind,
-                        },
-                        reduce_now=False,
-                        cfg=cfg,
-                    )
-                    appended = True
-
         pr_state = self._worker_proc_state.setdefault(ep.uid, {"last_ms": 0, "sig": None})
-        need_proc_probe = (
-            t_state == "live"
-            and info is not None
-            and (phase in ("tool", "generating") or (a_state == "working" and (phase == "idle" or bool(step_ev.get("ended")))))
+        appended = probe_pty_and_proc_signals(
+            self.ctx, term=term, info=info, adapter=adapter_for(worker_kind), turn=turn, cfg=cfg, now_ms=now_ms,
+            sc_state=sc_state, pr_state=pr_state,
+            emit=lambda obs: store.append_observation(obs, reduce_now=False, cfg=cfg),
+            allow_screen=(t_state == "live"), allow_proc=(t_state == "live"),
+            proc_phases=("tool", "generating"), a_state=a_state,
         )
-        if need_proc_probe and (now_ms - int(pr_state["last_ms"])) >= 5_000:
-            pr_state["last_ms"] = now_ms
-            fg_stat = self.ctx.procs.foreground_tool_stat(dict(info))
-            bg_cmds = self.ctx.procs.background_work(dict(info))
-            tool_pid = int(fg_stat.get("tool_pid") or 0)
-            cmd = str(fg_stat.get("cmd") or "")
-            cpu_ms = int(fg_stat.get("cpu_ms") or 0)
-            sig = (tool_pid, cmd, cpu_ms, tuple(bg_cmds))
-            if sig != pr_state["sig"]:
-                pr_state["sig"] = sig
-                store.append_observation(
-                    {
-                        "src": "probe:proc",
-                        "kind": "proc_probe",
-                        "t": now_ms,
-                        "tool_pid": tool_pid,
-                        "cmd": cmd,
-                        "cpu_ms": cpu_ms,
-                        "bg_commands": list(bg_cmds),
-                    },
-                    reduce_now=False,
-                    cfg=cfg,
-                )
-                appended = True
-
         if not appended:
             return False, []
         new_state, due_actions = store.sync_journal(tick_now=True, now_ms=now_ms, cfg=cfg)
         state.clear()
         state.update(new_state)
         return True, due_actions
+
+    def _worker_prompt_action(self, task: Mapping[str, Any], screen: str, cfg: TurnConfig):
+        tree = self._worker_trust_dir(task)
+        trust_repo = ""
+        if task.get("worktree"):
+            trust_repo = safe_workspace_dir(task.get("repo"))
+        elif task.get("review_of"):
+            parent = self.ctx.store.task(str(task["review_of"])) or {}
+            if isinstance(parent, Mapping) and parent.get("worktree"):
+                trust_repo = safe_workspace_dir(parent.get("repo") or task.get("repo"))
+        return known_prompt_action(
+            screen,
+            allow_trust=bool(cfg.recovery_allow_trust and tree),
+            trust_dir=tree or None,
+            trust_repo=trust_repo or None,
+            agent_kind=(task.get("worker") or {}).get("kind") or task.get("kind") or "",
+            require_trust_dir=True,
+        )
 
     def _try_unblock_safe_prompt(
         self,
@@ -486,14 +429,13 @@ class StallWatcher:
         screen = self.ctx.hc.read(term) if term else ""
         if not screen:
             return None
-        allow_trust = self.ctx.git.is_owned_worktree(fresh.get("worktree")) and bool(cfg.recovery_allow_trust)
-        pkind, keys = known_prompt_action(screen, allow_trust=allow_trust)
+        pkind, keys = self._worker_prompt_action(fresh, screen, cfg)
         if not (pkind and keys):
             return None
         auto_key = ("auto", fresh["id"], term, pkind)
         if stops.get(auto_key, 0) >= 2:
             return None
-        pressed = self._unblock(term, keys)
+        pressed = self._unblock(term, keys, screen)
         if pressed is None:
             return "busy"
         if not pressed:
@@ -563,6 +505,29 @@ class StallWatcher:
                         continue
                     screen = self.ctx.hc.read(term) if term else ""
                     diag = classify_stuck_screen(screen) if screen else None
+                    api_err = is_non_dialog_api_error_screen(screen) if screen else None
+                    if api_err is not None:
+                        store.append_observation(
+                            {
+                                "src": "supervisor",
+                                "kind": "recovery_result",
+                                "t": now_ms,
+                                "class": "W3",
+                                "stage": stage,
+                                "action": "notify_user",
+                                "outcome": "api_error",
+                                "error_kind": api_err["kind"],
+                                "detail": api_err["summary"],
+                            },
+                            reduce_now=True,
+                            cfg=cfg,
+                        )
+                        self.stalled(
+                            fresh,
+                            self.stall_text(term, "error", task_id=fresh["id"], diag=api_err),
+                            key=f"{term}:api_error:{api_err['kind']}",
+                        )
+                        continue
                     dk = str(act.get("dialog_kind") or (diag or {}).get("kind") or "blocked")
                     store.append_observation(
                         {
@@ -585,11 +550,10 @@ class StallWatcher:
                     )
                     continue
                 screen = self.ctx.hc.read(term) if term else ""
-                allow_trust = self.ctx.git.is_owned_worktree(fresh.get("worktree")) and bool(cfg.recovery_allow_trust)
-                pkind, keys = known_prompt_action(screen, allow_trust=allow_trust) if screen else (None, None)
+                pkind, keys = self._worker_prompt_action(fresh, screen, cfg)
                 auto_key = ("auto", fresh["id"], term, pkind)
                 if keys and stops.get(auto_key, 0) < 2:
-                    pressed = self._unblock(term, keys)
+                    pressed = self._unblock(term, keys, screen)
                     if pressed is None:
                         continue
                     store.append_observation(
@@ -612,6 +576,29 @@ class StallWatcher:
                         self._record_auto_unblocked(fresh, term, str(pkind))
                 else:
                     diag = classify_stuck_screen(screen) if screen else None
+                    api_err = is_non_dialog_api_error_screen(screen) if screen else None
+                    if api_err is not None:
+                        store.append_observation(
+                            {
+                                "src": "supervisor",
+                                "kind": "recovery_result",
+                                "t": now_ms,
+                                "class": "W3",
+                                "stage": stage,
+                                "action": action,
+                                "outcome": "api_error",
+                                "error_kind": api_err["kind"],
+                                "detail": api_err["summary"],
+                            },
+                            reduce_now=True,
+                            cfg=cfg,
+                        )
+                        self.stalled(
+                            fresh,
+                            self.stall_text(term, "error", task_id=fresh["id"], diag=api_err),
+                            key=f"{term}:api_error:{api_err['kind']}",
+                        )
+                        continue
                     dk = str(act.get("dialog_kind") or (diag or {}).get("kind") or "unknown")
                     store.append_observation(
                         {
@@ -663,10 +650,9 @@ class StallWatcher:
             if action == "classify_screen":
                 screen = self.ctx.hc.read(term) if term else ""
                 classified = classify_stuck_screen(screen) if screen else {"kind": "unknown", "summary": ""}
-                allow_trust = self.ctx.git.is_owned_worktree(fresh.get("worktree")) and bool(cfg.recovery_allow_trust)
-                pkind, keys = known_prompt_action(screen, allow_trust=allow_trust) if screen else (None, None)
+                pkind, keys = self._worker_prompt_action(fresh, screen, cfg)
                 dk = str(classified.get("kind") or "unknown")
-                if dk != "unknown" or pkind:
+                if pkind or dk in BLOCKING_PROMPT_KINDS:
                     res_obs["outcome"] = "dialog"
                     res_obs["dialog_kind"] = str(pkind or dk)
                     res_obs["detail"] = str(classified.get("summary") or "")
@@ -674,7 +660,7 @@ class StallWatcher:
                     if keys:
                         auto_key = ("auto", fresh["id"], term, pkind)
                         if stops.get(auto_key, 0) < 2:
-                            pressed = self._unblock(term, keys)
+                            pressed = self._unblock(term, keys, screen)
                             if pressed:
                                 stops[auto_key] = stops.get(auto_key, 0) + 1
                                 stops.pop(fresh["id"], None)
@@ -714,6 +700,17 @@ class StallWatcher:
                             cfg=cfg,
                         )
                     continue
+                if dk in NON_DIALOG_ERROR_KINDS and is_non_dialog_api_error_screen(screen) is not None:
+                    res_obs["outcome"] = "api_error"
+                    res_obs["error_kind"] = dk
+                    res_obs["detail"] = str(classified.get("summary") or "")
+                    store.append_observation(res_obs, reduce_now=True, cfg=cfg)
+                    self.stalled(
+                        fresh,
+                        self.stall_text(term, "error", task_id=fresh["id"], diag=classified),
+                        key=f"{term}:{inc_id}:{dk}",
+                    )
+                    continue
                 res_obs["outcome"] = "no_dialog"
                 res_obs["detail"] = str(classified.get("summary") or "")
 
@@ -734,9 +731,12 @@ class StallWatcher:
                     res_obs["detail"] = "no_tool_pid"
 
             elif action == "nudge_enter":
-                ok = bool(self._transport_of(ep).unblock_prompt(ep, ["enter"]))
+                transport = self._transport_of(ep)
+                healer = getattr(transport, "heal_tty", None)
+                healed = healer(ep) if callable(healer) else ""
+                ok = bool(transport.unblock_prompt(ep, ["enter"]))
                 res_obs["outcome"] = "sent" if ok else "failed"
-                res_obs["detail"] = "enter"
+                res_obs["detail"] = "tty_raw_restored+enter" if healed == "healed" else "enter"
 
             elif action == "interrupt_turn":
                 if cfg.recovery_auto == "full":
@@ -931,9 +931,9 @@ class StallWatcher:
                         gone = (
                             (info.get("error") or {}).get("kind") == "not_found"
                             or info.get("state") != "live"
-                            or (info.get("reported") and not info.get("status"))
+                            or (info.get("reported") and not terminal_has_active_report(info))
                         )
-                        agent_state = "" if gone else str((info.get("status") or {}).get("state") or "")
+                        agent_state = "" if gone else terminal_record_status(info)[0]
                         cur_turn = (info or {}).get("turn") or 0
                         turn_stalled = (base is not None) and (cur_turn <= base)
                         worker_idle = (agent_state in ("idle", "done")) and not bg
@@ -956,6 +956,14 @@ class StallWatcher:
                 )
                 if hc_sig != self._worker_hc_sigs.get(ep.uid):
                     obs_hc = dict(obs)
+                    if obs_hc.get("state") == "live" and obs_hc.get("status") == "blocked" and term:
+                        blk_screen = ""
+                        with contextlib.suppress(Exception):
+                            blk_screen = self.ctx.hc.read(term) or ""
+                        api_err = is_non_dialog_api_error_screen(blk_screen) if blk_screen else None
+                        if api_err is not None:
+                            obs_hc["status"] = "error"
+                            obs_hc["status_msg"] = api_err["summary"] or str(obs_hc.get("status_msg") or "")
                     if (
                         obs_hc.get("state") == "live"
                         and obs_hc.get("status") == "working"
@@ -1022,11 +1030,9 @@ class StallWatcher:
             if base is not None and (state != "idle" or ((info or {}).get("turn") or 0) > base):
                 screen = self.ctx.hc.read(term) if state != "gone" else ""
                 if state in ("blocked", "error") and screen:
-                    pkind, keys = known_prompt_action(
-                        screen, allow_trust=self.ctx.git.is_owned_worktree(fresh.get("worktree"))
-                    )
+                    pkind, keys = self._worker_prompt_action(fresh, screen, cfg)
                     auto_key = ("auto", fresh["id"], term, pkind)
-                    pressed = self._unblock(term, keys) if keys and stops.get(auto_key, 0) < 2 else False
+                    pressed = self._unblock(term, keys, screen) if keys and stops.get(auto_key, 0) < 2 else False
                     if pressed is None:  # another typist on this terminal right now: look again, not stuck yet
                         due = min(due, self._stall_grace)
                         return due
@@ -1056,10 +1062,20 @@ class StallWatcher:
             return tr(f"the worker in hc:{term} hit a quota/rate limit{tail}. "
                       f"Switch profile/model (`pm.py escalate {tid} --profile <p>`) or ask the user.",
                       f"hc:{term} 的 worker 遇到配额/限流错误{tail_zh}。用 `pm.py escalate {tid} --profile <档位>` 换模型，或问用户。")
+        if kind == "api_error":
+            return tr(f"the worker in hc:{term} hit an API error{tail}. "
+                      f"Retry/nudge (`pm.py update {tid} --status in_progress --note \"...\" --send`) or switch profile (`pm.py escalate {tid} --profile <p>`).",
+                      f"hc:{term} 的 worker 遇到 API 错误{tail_zh}。"
+                      f"可用 `pm.py update {tid} --status in_progress --note \"...\" --send` 重试，或 `pm.py escalate {tid} --profile <档位>` 换模型。")
         if kind == "auth":
             return tr(f"the worker in hc:{term} needs re-authentication{tail}. Ask the user to log in.",
                       f"hc:{term} 的 worker 需要重新登录/鉴权{tail_zh}。请用户登录。")
-        if kind in ("hook_review", "mcp", "permission", "trust", "update"):
+        if kind == "hook_review":
+            return tr(f"the worker in hc:{term} is blocked on Codex Hooks need review{tail}. "
+                      f"Open Review hooks in hc:{term} to inspect before continuing (never auto-approve unverified hooks).",
+                      f"hc:{term} 的 worker 卡在 Codex Hooks need review{tail_zh}。"
+                      f"请在 hc:{term} 中打开 Review hooks 人工核验后再继续（禁止自动批准来源不明的 hooks）。")
+        if kind in ("mcp", "permission", "trust", "update"):
             return tr(f"the worker in hc:{term} is waiting on a {kind} prompt{tail}. "
                       f"Delegate inspection/unblocking with `pm.py triage {tid}` (helper) or ask the user.",
                       f"hc:{term} 的 worker 卡在 {kind} 提示{tail_zh}。用 `pm.py triage {tid}` 交 helper 处理，或问用户。")

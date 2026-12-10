@@ -88,6 +88,7 @@ RAW_TERMINAL_HOME = ("messaging/transports/", "terminals/")
 # pool's `/fast`, a TUI pane's launch command), and how many calls each module may make. A new one is a design change.
 BOOTSTRAP_SITES = {
     ("manager/service", "bootstrap_shell_exec"): 2,
+    ("manager/service", "bootstrap_pane_exec"): 1,
     ("workers/codex_pool", "init_session_flag"): 1,
     ("manager/rotate", "bootstrap_pane_exec"): 1,
     ("workers/reattach", "bootstrap_pane_exec"): 1,

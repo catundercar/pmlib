@@ -107,6 +107,26 @@ class TestMailboxProperties(unittest.TestCase):
         self.assertTrue(created3)
         self.assertGreater(it3.seq, it1.seq)
 
+    def test_tail_recovery_keeps_exact_offsets_past_the_fast_read_window(self):
+        path = self.root / "segment.jsonl"
+        prefix = b'{"seq": 1}\n' * 1000
+        for final in (b'{"seq": 2}\n', b'{"text":"' + b'x' * 20000 + b'"}\n'):
+            for tail, kept in ((b'partial', final), (b'broken\n', final), (b'x' * 20000, final)):
+                with self.subTest(line=len(final), suffix=len(tail)):
+                    path.write_bytes(prefix + final + tail)
+                    end = MailboxStore._truncate_partial_tail_unlocked(path)
+                    self.assertEqual(end, len(prefix + kept))
+                    self.assertEqual(path.read_bytes(), prefix + kept)
+
+    def test_replayed_intent_carries_sending_epoch_even_when_queued_earlier(self) -> None:
+        mb = MailboxStore(self.root / "mb")
+        item, _ = mb.enqueue(_mk_env(idem_key="epoch"), target_endpoint_uid="hc:local:t7", endpoint_epoch=3)
+        mb.record_intent(item.envelope.env_id, pre_turn=1, pre_status_ms=10,
+                         endpoint_uid="hc:local:t7", endpoint_epoch=4)
+        mb.state_path.unlink()
+        replayed = MailboxStore(mb.root).get(item.envelope.env_id)
+        self.assertEqual(replayed.intent["endpoint_epoch"], 4)
+
     def test_c3_intent_g4_epoch_requeue_and_g5_turn_outcome(self) -> None:
         mb = MailboxStore(self.root / "mb")
         it, _ = mb.enqueue(_mk_env(text="hello", idem_key="k-u1", max_attempts=3), target_endpoint_uid="ep1", endpoint_epoch=1)

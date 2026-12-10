@@ -7,6 +7,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from pmlib.terminals.screen import (  # noqa: E402
     _TRUST_OPTION_RE,
     _extract_tail_options,
+    agy_confirmation_menu,
+    agy_workspace_dialog,
+    agy_workspace_drawing,
     classify_stuck_screen,
     is_hook_review_dialog,
     known_prompt_action,
@@ -246,6 +249,57 @@ class CodexV0172TrustPromptTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertIsNone(trust_keys(screen))
                 self.assertEqual(known_prompt_action(screen, allow_trust=True), (None, None))
+
+
+# hc read rows of Agy 1.5.25's menu, captured in an isolated tmux pane (paths replaced with placeholders).
+AGY_WRAPPED_PATH = """Accessing workspace:
+/Users/user-a/.herdr/worktrees/repo-a/fix-some-long-branch-name-for-wrap-
+testing-here
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+                                                                       Gemini 4 Neon · medium"""
+AGY_NARROW_PANE = """Accessing workspace:
+/Users/user-a/.herdr/worktrees/repo-b/task-1
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and
+execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+                               auto · Gemini 4 Neon · medium"""
+
+
+class AgyWrappedTrustMenuTests(unittest.TestCase):
+    long_tree = "/Users/user-a/.herdr/worktrees/repo-a/fix-some-long-branch-name-for-wrap-testing-here"
+    tree = "/Users/user-a/.herdr/worktrees/repo-b/task-1"
+
+    def test_wrapped_path_and_sentence_are_read_back_whole(self):
+        for screen, tree in ((AGY_WRAPPED_PATH, self.long_tree), (AGY_NARROW_PANE, self.tree)):
+            with self.subTest(tree=tree):
+                self.assertEqual(agy_workspace_dialog(screen), (tree, ["enter"]))
+                self.assertEqual(known_prompt_action(screen, allow_trust=True, trust_dir=tree, agent_kind="agy"),
+                                 ("trust", ["enter"]))
+                self.assertEqual(known_prompt_action(screen, allow_trust=True, trust_dir=tree + "-x", agent_kind="agy"),
+                                 (None, None))
+                self.assertEqual(known_prompt_action(screen, allow_trust=False, trust_dir=tree, agent_kind="agy"),
+                                 (None, None))
+
+    def test_anything_short_of_the_default_yes_menu_is_left_to_a_person(self):
+        no_cursor = AGY_NARROW_PANE.replace("> Yes", "  Yes").replace("  No, exit", "> No, exit")
+        spaced = AGY_NARROW_PANE.replace("/task-1", "/task\n1")  # a path that wrapped at a space loses it
+        extra = AGY_NARROW_PANE.replace("execute files here.", "execute files here.\nRun: rm -rf ~")
+        for screen in (no_cursor, spaced, extra, AGY_NARROW_PANE.split("> Yes")[0]):
+            with self.subTest(screen=screen):
+                self.assertEqual(known_prompt_action(screen, allow_trust=True, trust_dir=self.tree, agent_kind="agy"),
+                                 (None, None))
+                self.assertTrue(agy_confirmation_menu(screen, agent_kind="agy"))
+
+    def test_a_half_drawn_workspace_menu_is_told_apart_from_other_menus(self):
+        self.assertTrue(agy_workspace_drawing("Accessing workspace:\n/Users/user-a/.herdr/worktrees/re"))
+        self.assertFalse(agy_workspace_drawing("Allow this command?\n> Yes\n  No\n  ↑/↓ Navigate · enter Confirm"))
 
 
 if __name__ == "__main__":

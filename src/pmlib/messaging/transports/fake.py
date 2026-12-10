@@ -49,7 +49,8 @@ class _FakeAsyncHandle:
         return self._outcome
 
     def cancel(self) -> None:
-        return None
+        if self._outcome is None:
+            self._outcome = DeliverOutcome(status="rejected", detail="cancelled")
 
 
 class FakeTransport:

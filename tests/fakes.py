@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import types
+from unittest.mock import patch
 from typing import Any, Callable, Iterable, Mapping
 
 from pmlib import osutil, procs as procs_mod
@@ -18,6 +20,7 @@ from pmlib.context import BufferOutput, Context
 from pmlib.errors import IdentityError
 from pmlib.gitrepo import GitResult
 from pmlib.home import Home
+from pmlib.project.rotation import Rotation
 from pmlib.store import FileStore
 from pmlib.terminals.hc import TerminalInfo
 
@@ -1310,6 +1313,7 @@ class FakeProcs:
         self._background_work = background_work
         self._foreground_tool_stat = foreground_tool_stat
         self.spawned: list[dict[str, Any]] = []
+        self.detached: list[dict[str, Any]] = []
         self.ran: list[dict[str, Any]] = []
         self.signaled_tools: list[dict[str, Any]] = []
         self.terminated_pids: list[int] = []
@@ -1352,6 +1356,16 @@ class FakeProcs:
             if pid is not None and pid in self._background_work:
                 return list(self._background_work[pid])
         return []
+
+    def background_jobs(self, info: Any, *, exclude_pids: Iterable[int] = ()) -> list[dict[str, Any]]:
+        """Every fake background command is work; a test patches this to report services."""
+        return [{"pid": 0, "command": cmd, "kind": "work"} for cmd in self.background_work(info)]
+
+    def spawn_detached(self, argv: Any, *, cwd: Any, env: Any, log: Path) -> Any:
+        # Above any real PID (Linux caps at 2**22, macOS at 99999), so code that signals it reaches no process.
+        pid = 2**22 + 1 + len(self.detached)
+        self.detached.append({"argv": list(argv), "cwd": str(cwd), "env": dict(env), "log": str(log), "pid": pid})
+        return types.SimpleNamespace(pid=pid) if self.spawn_ok else None
 
     def foreground_tool_stat(self, info: Any) -> dict[str, Any]:
         if callable(self._foreground_tool_stat):
@@ -1768,6 +1782,48 @@ def make_ctx(
 
     ctx.land_handoff = _land_handoff
     return ctx
+
+
+def with_ready_migration(test):
+    wait_candidate = Rotation.wait_candidate
+
+    def expose_candidate(rotation, target):
+        ctx = rotation.ctx
+        kind = target["agent"]
+        pid = os.getpid()
+        term = target.get("terminal") or target["pane"]
+        if target["runtime"] == "hc":
+            row = ctx.hc._mutable_dict(term)
+            row.update(foreground={"pid": pid, "argv": [kind]}, status={"state": "idle"},
+                       status_ms=int(ctx.clock.time() * 1000))
+        else:
+            report = {"pid": pid, "agent_kind": kind, "epoch": target["epoch"], "state": "ready"}
+            (rotation.files.root / "foreground-ready.json").write_text(json.dumps(report))
+        rotation.files.seat_state.write_text(json.dumps({"terminal": term, "kind": kind, "agent_pid": pid,
+                                                        "started_ms": int(ctx.clock.time() * 1000),
+                                                        "foreground_host": target["runtime"] == "tui"}))
+        wait_candidate(rotation, target)
+
+    return patch.object(Rotation, "wait_candidate", expose_candidate)(test)
+
+
+def finish_fake_rotation(ctx, repo):
+    """Have the fixture seat consume the queued launch and expose its successor to normal reconciliation."""
+    files = ctx.home.project_for(repo)
+    spec = json.loads(files.next_session.read_text())
+    files.next_session.unlink()
+    kind = spec["kind"]
+    term = spec["previous"]["terminal"]
+    pid = os.getpid() if spec["outgoing_pid"] != os.getpid() else os.getppid()
+    row = ctx.hc._mutable_dict(term)
+    row.update(foreground={"argv": [kind], "pid": pid}, status={"state": "idle"},
+               status_ms=int(ctx.clock.time() * 1000))
+    files.seat_state.write_text(json.dumps({"terminal": term, "pid": spec.get("seat_pid"), "agent_pid": pid,
+                                            "started_ms": int(ctx.clock.time() * 1000),
+                                            "session_seq": (spec.get("session_seq") or 0) + 1, "kind": kind}))
+    if Rotation(ctx, spec["project"], repo).reconcile() != "changed":
+        raise AssertionError("fixture successor was not committed")
+    return spec
 
 
 def run_main(ctx: Any, *argv: str, stdin: str | None = None) -> tuple[Any, str, str]:

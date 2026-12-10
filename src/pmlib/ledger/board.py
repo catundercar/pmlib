@@ -17,13 +17,18 @@ class Board:
         self.ctx = ctx
 
     def write(self, tasks: list[dict[str, Any]] | None = None) -> Path:
-        rows = self.ctx.store.tasks() if tasks is None else tasks
+        rows = self.ctx.store.tasks_readonly() if tasks is None else tasks
         ledger = Ledger(self.ctx)
         lines = ["# PM Board", "", f"Updated {self.ctx.clock.now()}. Ledger: `{self.ctx.home.tasks}`.", ""]
-        for project in sorted({t["project"] for t in rows}):
-            mine = [t for t in rows if t["project"] == project]
-            active = [t for t in mine if t["status"] in ACTIVE]
-            closed = [t for t in mine if t["status"] in CLOSED][:8]
+        by_project: dict[str, list[dict[str, Any]]] = {}
+        for t in rows:
+            by_project.setdefault(t["project"], []).append(t)
+        active_set = set(ACTIVE)
+        closed_set = set(CLOSED)
+        for project in sorted(by_project):
+            mine = by_project[project]
+            active = [t for t in mine if t["status"] in active_set]
+            closed = [t for t in mine if t["status"] in closed_set][:8]
             lines += [f"## {project}", "", "| Task | Status | Owner | Where | Branch | Updated | Latest |",
                       "| --- | --- | --- | --- | --- | --- | --- |"]
             all_by_id = {x["id"]: x for x in active + closed}

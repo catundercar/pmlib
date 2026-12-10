@@ -26,7 +26,10 @@ from ..messaging.address import parse_legacy_endpoint
 from ..messaging.typist import unblock_endpoint
 from ..osutil import clip
 from ..project.project import ProjectRegistry
+from ..secrets.perms import ensure_private_dir, is_within_root, tighten_private_file
 from ..store import file_lock, lock_file, replace_task_file, unlock_file, write_atomic
+from ..agents.trust import safe_workspace_dir, workspace_trust_allowed
+from ..terminals.hc import terminal_has_active_report, terminal_record_status
 from ..terminals.screen import classify_stuck_screen, known_prompt_action
 from ..workers.send import (
     deliver_failure_reason,
@@ -295,7 +298,7 @@ def _is_term_live(info: Mapping[str, Any] | None) -> bool:
         return False
     if info.get("state") != "live":
         return False
-    if info.get("reported") and not info.get("status"):
+    if info.get("reported") and not terminal_has_active_report(info):
         return False
     return True
 
@@ -476,14 +479,15 @@ class Advisor:
 
             try:
                 spec, _warn = self._workers.apply_codex_pool(spec, repo, "worker", hold=True)
-                result_path.parent.mkdir(parents=True, exist_ok=True)
+                ensure_private_dir(result_path.parent, within=self.ctx.home.root, parents_under=self.ctx.home.project(slug).root)
                 brief_saved = result_path.parent / f".{name}-brief.md"
-                write_atomic(brief_saved, opening_prompt.encode("utf-8"), replace_fn=replace_task_file)
+                brief_mode = 0o600 if is_within_root(brief_saved, self.ctx.home.root) else None
+                write_atomic(brief_saved, opening_prompt.encode("utf-8"), replace_fn=replace_task_file, mode=brief_mode)
 
                 extra = self.ctx.agents.helper_extra_argv(spec.kind, exec_mode=False)
                 reads = self.ctx.agents.outside_reads(repo)
                 writes = self.ctx.agents.helper_writes(spec.kind, result_path)
-                argv = self._workers.worker_argv(spec, reads, repo, extra, wrap=True, memory=False, writes=writes)
+                argv = self._workers.worker_argv(spec, reads, repo, extra, wrap=True, memory=False, writes=writes, local_cwd=cwd)
 
                 term_name = helper_hc_name_for(self.ctx, owner_dir, name)
                 labels: tuple[str, ...] = (
@@ -493,6 +497,7 @@ class Advisor:
                     "helper.mode=advisor",
                 )
                 placement = helper_placement_for(self.ctx, parent=parent_term)
+                self.ctx.agents.ensure_workspace_trusted(spec.kind, cwd, repo=repo or None)
                 made = self.ctx.hc.start_terminal(
                     term_name, cwd, argv, placement,
                     labels=labels,
@@ -564,6 +569,23 @@ class Advisor:
 
         update_helper_owner_for(self.ctx, owner_kind, owner_id, slug, _mark_handed)
         if not handed:
+            if seen.get("hook_review"):
+                diag = classify_stuck_screen(self.ctx.hc.read(made))
+                scr = diag["summary"] or self.ctx.hc.screen_line(made, width=300)
+                finalize_helper_for(
+                    self.ctx, owner_kind, owner_id, slug, repo, term=made, name=name, status="blocked",
+                    summary=scr, kill_term=True, notify=False,
+                    note_text=self.ctx.config.tr(
+                        f"advisor helper {name} was blocked on Codex Hooks need review (terminal cleaned up): {scr}",
+                        f"只读顾问 helper {name} 卡在 Codex Hooks need review（已清理终端）：{scr}",
+                    ),
+                )
+                raise Refused(self.ctx.config.tr(
+                    f"advisor helper {name} could not start: Codex requires manual hook review ({scr}). "
+                    f"The blocked terminal hc:{made} was closed to avoid orphans; review hooks in Codex and retry `pm.py advise`.",
+                    f"只读顾问 helper {name} 未能启动：Codex 需要人工审核 hooks（{scr}）。"
+                    f"已自动清理阻塞终端 hc:{made} 以免残留双终端；请先在 Codex 核验 hooks 后再重试 `pm.py advise`。",
+                ))
             scr = self.ctx.hc.screen_line(made, width=300)
             finalize_helper_for(
                 self.ctx, owner_kind, owner_id, slug, repo, term=made, name=name, status="failed",
@@ -669,8 +691,10 @@ class Advisor:
                                 pre_screen, self.ctx.hc.read(term, lines=HELPER_SCREEN_LINES),
                             )
                             if advice:
+                                ensure_private_dir(result_path.parent, within=self.ctx.home.root, parents_under=self.ctx.home.project(slug).root)
+                                res_mode = 0o600 if is_within_root(result_path, self.ctx.home.root) else None
                                 write_atomic(result_path, (advice.rstrip("\n") + "\n").encode("utf-8"),
-                                             replace_fn=replace_task_file)
+                                             replace_fn=replace_task_file, mode=res_mode)
                         finalize_helper_for(
                             self.ctx, owner_kind, owner_id, slug, repo, term=term, name=ADVISOR_HELPER_NAME,
                             status="exited", summary=helper_excerpt(advice) if advice else "",
@@ -683,7 +707,7 @@ class Advisor:
                             f"只读顾问 helper（hc:{term}）在给出建议前已退出",
                         ))
 
-                    state = (info.get("status") or {}).get("state") or ""
+                    state = terminal_record_status(info)[0]
                     turn = int(info.get("turn") or 0)
 
                     # File already written while advisor is idle/done -> harvest immediately.
@@ -702,12 +726,18 @@ class Advisor:
                             due = min(due, stall_grace - (now_m - blocked_since[2]))
                         else:
                             raw_screen = self.ctx.hc.read(term)
+                            advisor_dir = safe_workspace_dir(cwd)
+                            allow_advisor_trust = bool(advisor_dir) and workspace_trust_allowed(self.ctx.config.read())
                             pkind, keys = known_prompt_action(
-                                raw_screen, allow_trust=self.ctx.git.is_owned_worktree(str(cwd)),
+                                raw_screen,
+                                allow_trust=allow_advisor_trust,
+                                trust_dir=advisor_dir or None,
+                                agent_kind=spec.kind,
+                                require_trust_dir=True,
                             )
                             ep = parse_legacy_endpoint(f"hc:{term}", runtime_hint="hc")
                             if keys and auto_unblock_counts.get(pkind, 0) < 2 and ep is not None:
-                                pressed = unblock_endpoint(self.ctx, ep, keys)
+                                pressed = unblock_endpoint(self.ctx, ep, keys, expected_screen=raw_screen)
                                 if pressed:
                                     auto_unblock_counts[pkind] = auto_unblock_counts.get(pkind, 0) + 1
                                     blocked_since = None
@@ -741,8 +771,10 @@ class Advisor:
                                     pre_screen, self.ctx.hc.read(term, lines=HELPER_SCREEN_LINES),
                                 )
                                 if advice:
+                                    ensure_private_dir(result_path.parent, within=self.ctx.home.root, parents_under=self.ctx.home.project(slug).root)
+                                    res_mode = 0o600 if is_within_root(result_path, self.ctx.home.root) else None
                                     write_atomic(result_path, (advice.rstrip("\n") + "\n").encode("utf-8"),
-                                                 replace_fn=replace_task_file)
+                                                 replace_fn=replace_task_file, mode=res_mode)
                             if advice:
                                 _mark_round_complete(advice)
                                 return advice
@@ -826,7 +858,7 @@ class Advisor:
 
             round_num = calls_before + 1
             result_path = self.ctx.home.project(slug).helper_dir(owner_dir) / f"{ADVISOR_HELPER_NAME}.md"
-            result_path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(result_path.parent, within=self.ctx.home.root, parents_under=self.ctx.home.project(slug).root)
             # Clear previous round's result file so stale advice can never be read as the current round.
             with contextlib.suppress(OSError):
                 if result_path.exists():
@@ -959,8 +991,11 @@ class Advisor:
 
             # Archive this round's advice alongside advisor.md for auditability.
             with contextlib.suppress(OSError):
+                tighten_private_file(result_path, within=self.ctx.home.root)
                 round_file = result_path.parent / f"{ADVISOR_HELPER_NAME}-round-{round_num}.md"
-                write_atomic(round_file, (advice.rstrip("\n") + "\n").encode("utf-8"), replace_fn=replace_task_file)
+                ensure_private_dir(round_file.parent, within=self.ctx.home.root, parents_under=self.ctx.home.project(slug).root)
+                round_mode = 0o600 if is_within_root(round_file, self.ctx.home.root) else None
+                write_atomic(round_file, (advice.rstrip("\n") + "\n").encode("utf-8"), replace_fn=replace_task_file, mode=round_mode)
 
             if owner_kind == "task":
                 excerpt = helper_excerpt(advice, width=180)

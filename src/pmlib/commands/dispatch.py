@@ -8,7 +8,9 @@ from typing import Any
 from ..agents.profiles import WorkerSpec
 from ..context import Context
 from ..errors import IdentityError, PmError, StoreError
+from ..workers.dispatch import BRIEF_MODES
 from ..workers.service import DispatchRequest, Workers, _parse_new_plan
+from ._spec import add_args
 from .emit import exit_with
 
 
@@ -25,6 +27,7 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
 
 def _request_from_args(a: Any) -> DispatchRequest:
     return DispatchRequest(
+        repo_entry=getattr(a, "repo_entry", None),
         title=getattr(a, "title", None),
         repo=getattr(a, "repo", ".") or ".",
         folder=getattr(a, "folder", None),
@@ -56,7 +59,9 @@ def _request_from_args(a: Any) -> DispatchRequest:
         outer_plan=getattr(a, "outer_plan", None),
         subplan=getattr(a, "subplan", None),
         no_review=bool(getattr(a, "no_review", False)),
+        mode=getattr(a, "mode", None),
         async_=bool(getattr(a, "async_", False)),
+        wait=bool(getattr(a, "wait", False)),
         on=getattr(a, "on", None),
         remote_repo=getattr(a, "remote_repo", None),
     )
@@ -152,52 +157,22 @@ def cmd_dispatch(a: Any, ctx: Any = None) -> Any:
 
 
 def register_dispatch_command(sub):
-    d = sub.add_parser("dispatch")
-    d.add_argument("title", nargs="?", help="the task's title (default with --task: that task's)")
-    d.add_argument("--repo", default=".")
-    d.add_argument("--folder", help="target folder alias or path when a project links multiple workspace folders")
-    d.add_argument("--branch", help="the worktree's new branch (not with --here)")
-    d.add_argument("--label", help="the worktree's label (default: from the task id or title)")
-    d.add_argument("--path", help="worktree path (default: herdr's choice; in the desktop app ~/.herdr/worktrees/…); "
-                                  "with --here: the folder to work in (default: the project's checkout)")
-    d.add_argument("--brief", help="brief file (optional with --task when the ledger task already records one)")
-    d.add_argument("--ask", help="thin dispatch: user's verbatim words or one-line intent; harness assembles the brief automatically")
-    d.add_argument("--attach", action="append", metavar="FILE",
-                   help="with --ask: attach a file path to the assembled thin brief (repeat for multiple files)")
-    d.add_argument("--note", help="with --ask: short PM note (a few lines at most) added to the thin brief")
-    d.add_argument("--name", help="the terminal's name, 1-32 of a-z 0-9 - _ (default: from --label)")
-    d.add_argument("--task", help="take up this open ledger task (registered with `new`) instead of a new one")
-    d.add_argument("--here", action="store_true", help="no worktree: the worker works in the project's checkout "
-                                                       "(desktop app)")
-    d.add_argument("--tab", help="the tab's short name, with config.json tabs.new_tab (default: the title)")
-    d.add_argument("--bug", help="the BUG number the tab shows (default: config.json tabs.bug_pattern in --tab, "
-                                 "else in the title)")
-    d.add_argument("--codex-profile", help="codex profile to run on (config.json codex.profiles; default: the "
-                                           "first one under its max; all full: codex.fallback)")
-    d.add_argument("--dry-run", action="store_true", help="print what would start as JSON; start, make and "
-                                                          "register nothing")
-    d.add_argument("--base")
-    d.add_argument("--prep")
-    d.add_argument("--parent", help="the id of the task this one was split from")
-    d.add_argument("--profile", help="light, standard, hard or deep, or one from config.json profiles "
-                                     "(default: config.json worker.profile, else none); --kind/--model/--effort win")
-    d.add_argument("--kind", help="worker program (default: the profile's, else config.json, else codex)")
-    d.add_argument("--model", help="default: the profile's, else config.json, else the program's own")
-    d.add_argument("--effort", help="default: the profile's, else config.json, else the program's own")
-    d.add_argument("--advisor", help="advisor model for programs that take one, such as claude (default: the "
-                                     "profile's); none: without")
-    d.add_argument("--confirmed", action="store_true",
-                   help="the user agreed to this profile (deep asks first: without this flag no worker starts)")
-    d.add_argument("--plan", action="append", metavar="STEPS",
-                   help="outer task plan steps tailored to the user's request (separated by ';', '；' or newline)")
-    d.add_argument("--step", action="append", metavar="TEXT", help="one outer plan step (repeat for more)")
-    d.add_argument("--outer-plan", action="append", metavar="STEPS", help="explicitly set outer task plan steps")
-    d.add_argument("--no-review", action="store_true", help="skip plan-driven automatic review when worker reports --commit")
-    d.add_argument("--on", metavar="MACHINE",
-                   help="experimental, off unless config.json sets experimental.remote_workers: run the worker on "
-                        "a machine added to hc (`hc machine ls`): worktree and terminal there (`<machine>/t7`), PM and "
-                        "ledger here; reports come back through its outbox")
-    d.add_argument("--remote-repo", metavar="PATH",
-                   help="with --on: the project's clone on that machine (default: config.json machines.<m>.repos.<slug>)")
-    d.add_argument("--async", dest="async_", action="store_true",
-                   help="return immediately after starting the worker terminal and deliver its brief in the background")
+    add_args(sub.add_parser("dispatch"), [
+        ("title", "task title", {"nargs": "?"}), ("--repo", {"default": "."}),
+        ("--repo-entry", {"action": "append", "metavar": "JSON"}),
+        ("--folder", "target folder alias or path"), ("--branch", "new branch"), ("--label", "worktree label"),
+        ("--path", "worktree or --here path"), ("--brief", "brief file"), ("--ask", "thin dispatch intent"),
+        ("--attach", "attachment file", {"action": "append", "metavar": "FILE"}), ("--note", "short PM note"),
+        ("--name", "terminal name"), ("--task", "open ledger task id"), ("--here", True, "work in-place"),
+        ("--tab", "tab short name"), ("--bug", "BUG number"), ("--codex-profile", "codex profile"),
+        ("--dry-run", True, "print plan as JSON"), "--base", "--prep", ("--parent", "parent task id"),
+        ("--profile", "worker profile"), ("--kind", "worker program"), ("--model", "model override"),
+        ("--effort", "effort override"), ("--advisor", "advisor model"), ("--confirmed", True, "confirmed deep profile"),
+        ("--plan", "outer plan steps", {"action": "append", "metavar": "STEPS"}),
+        ("--step", "one outer plan step", {"action": "append", "metavar": "TEXT"}),
+        ("--outer-plan", "explicit outer plan steps", {"action": "append", "metavar": "STEPS"}),
+        ("--no-review", True, "skip auto review"), ("--mode", "brief mode", {"choices": BRIEF_MODES}),
+        ("--on", "remote hc machine", {"metavar": "MACHINE"}), ("--remote-repo", "remote clone path", {"metavar": "PATH"}),
+        ("--async", "deliver brief in background (default for desktop PM)", {"dest": "async_", "action": "store_true"}),
+        (("--wait", "--sync"), "wait synchronously until the worker receives its brief", {"dest": "wait", "action": "store_true"}),
+    ])

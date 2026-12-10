@@ -179,7 +179,11 @@ class Bench:
 
     def claim(self):
         self.terminal(PM_TERM, name="pm")
+        folder = self.ledger / "projects" / PROJECT
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "seat.json").write_text(json.dumps({"terminal": PM_TERM, "agent_pid": 1, "foreground_host": True}))
         self.setup(["claim"], AS_PM)
+        (folder / "seat.json").unlink()
 
     # --- the step under test ---
 

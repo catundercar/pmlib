@@ -37,6 +37,7 @@ if str(HERE) not in sys.path:
 
 from fakes import FakeClock, FakeHc, make_ctx  # noqa: E402
 from pmlib.agents.sessions import claude_folder  # noqa: E402
+from pmlib.project.operations import Operations
 from pmlib.contracts import (  # noqa: E402
     CONTRACTS_DIR,
     REMOTE_STATES_CONTRACT_VERSION,
@@ -95,7 +96,7 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
 
-def build_state_fixture() -> dict:
+def build_state_fixture(*, operations=False) -> dict:
     """Build a deterministic, sanitized `pm.py state` payload covering recent edge cases."""
     now_dt = datetime.datetime(2026, 11, 28, 12, 0, 0)
     with _utc_timezone(), tempfile.TemporaryDirectory() as td:
@@ -271,8 +272,18 @@ def build_state_fixture() -> dict:
             "promoted_to": None,
         }), encoding="utf-8")
 
+        queue = Operations(ctx, "alpha")
+        for version, state in enumerate(("accepted", "claimed", "running", "verifying", "succeeded",
+                                         "failed", "cancelled", "uncertain", "needs_input"), 1):
+            intent = {"operation": "pm.set_agent", "target": {"machine": "remote-a", "project": "project-a"},
+                      "desired": {"agent_kind": "pi"}}
+            receipt = queue.accept(f"message-{version}", 0, intent, 0)
+            with queue.transaction(write=True) as db:
+                db.execute("UPDATE operations SET state=?, version=?, updated=?, receipt=1 WHERE id=?",
+                           (state, version, clk.time() + version, receipt["operation_id"]))
+
         with mock.patch.object(state_view, "local_tz_offset", return_value="+00:00"):
-            raw = state_view.dash_state(ctx)
+            raw = state_view.dash_state(ctx, operations=operations)
 
         reps = sorted(
             [(str(tmp.resolve()), "/workspace"), (str(tmp), "/workspace")],
@@ -525,6 +536,28 @@ def _maybe_update_golden(name: str, data: dict) -> None:
 
 
 class ContractsTest(unittest.TestCase):
+    def test_operation_extension_requires_explicit_negotiation(self):
+        plain = build_state_fixture()
+        extended = build_state_fixture(operations=True)
+        for pm in plain["pms"]:
+            self.assertNotIn("operations", pm)
+            self.assertNotIn("operation_claims", pm)
+        fields = set(("name project display_name slug space_id space_name repo folders pane runtime repo_ok status "
+                      "title agent archived task_archive archived_count archived_tasks advisor compact_tokens "
+                      "conversation worktrees context_tokens receipts helpers turn turn2 supervised undelivered "
+                      "counts lost").split())
+        self.assertTrue(all(pm.keys() <= fields for pm in plain["pms"]))
+        self.assertTrue(any(pm.keys() - fields for pm in extended["pms"]))
+        example = next(pm["operations"] for pm in extended["pms"] if pm["operations"])
+        _maybe_update_golden("operations", {"operations": example})
+        self.assertEqual(load_fixture("operations")["operations"], example)
+        self.assertTrue(any(pm["operations"] for pm in extended["pms"]))
+        self.assertEqual(validate_contract("state", extended), [])
+        for pm in extended["pms"]:
+            pm.pop("operations")
+            pm.pop("operation_claims")
+        self.assertEqual(extended, plain)
+
     def test_state_fixture_matches_live_output_and_schema(self):
         live = build_state_fixture()
         _maybe_update_golden("state", live)

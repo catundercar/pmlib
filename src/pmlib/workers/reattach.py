@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ..agents.base import normalize_session_kind
 from ..agents.codex_hooks import worker_hook_args
 from ..agents.profiles import WorkerSpec
 from ..context import Context
@@ -136,15 +137,17 @@ def reattach_plan_for(ctx: Context, task: Any, old_cwd: str = "") -> dict[str, A
 def _reattach_plan_impl(ctx: Context, task: Any, old_cwd: str = "") -> dict[str, Any]:
     raw = task.raw if isinstance(task, Task) else task
     kind, model, effort = dispatched_with(raw)
+    norm_kind = normalize_session_kind(kind)
     advisor = (raw["worker"].get("advisor") or "") if isinstance(raw.get("worker"), dict) else ""
     session = find_session_for(ctx, raw, old_cwd)
-    same = bool(session and session["kind"] == kind)
+    sess_kind = normalize_session_kind(session["kind"]) if session else ""
+    same = bool(session and sess_kind == norm_kind)
     role = "reviewer" if raw.get("review_of") else "worker"
     argv = (
         ctx.agents.resume_argv(
-            session["kind"], session["id"],
+            sess_kind, session["id"],
             model if same else "", effort if same else "",
-            advisor if same else "", ctx.agents.fable_fallback(kind, model, role) if same else "",
+            advisor if same else "", ctx.agents.fable_fallback(norm_kind, model, role) if same else "",
         )
         if session else None
     )
@@ -153,25 +156,26 @@ def _reattach_plan_impl(ctx: Context, task: Any, old_cwd: str = "") -> dict[str,
     reads = ctx.agents.outside_reads(raw.get("repo") or "", raw.get("brief") or "", of)
     provider = (raw["worker"].get("provider") or "") if isinstance(raw.get("worker"), dict) else ""
     if argv:
-        argv += ctx.agents.read_settings(session["kind"], reads)
-        if session["kind"] == "codex" and provider:
+        argv += ctx.agents.read_settings(sess_kind, reads)
+        if sess_kind == "codex" and provider:
             argv[1:1] = ["-p", provider]
         cwd = session["cwd"] if Path(session["cwd"] or "").is_dir() else ""
         cwd = cwd or next(p for p in session_places_for(ctx, raw, old_cwd) + [str(Path.home())] if Path(p).is_dir())
-        argv[1:1] = worker_hook_args(ctx, session["kind"], cwd, raw.get("repo"))
+        argv[1:1] = worker_hook_args(ctx, sess_kind, cwd, raw.get("repo"))
         return {
-            "how": "resume", "kind": session["kind"], "argv": argv, "cwd": cwd,
+            "how": "resume", "kind": sess_kind, "argv": argv, "cwd": cwd,
             "session": session["id"], "prompt": reattach_prompt_for(ctx, raw, cwd, True),
         }
     if not kind:
         kind = ctx.agents.resolve_worker(WorkerSpec(kind="", model=model, effort=effort)).kind
+        norm_kind = normalize_session_kind(kind)
     cwd = next((p for p in (raw.get("worktree"), raw.get("repo"), old_cwd) if p and Path(p).is_dir()), str(Path.home()))
     argv = ctx.agents.start_argv(
-        kind, model, effort, advisor=advisor, fallback=ctx.agents.fable_fallback(kind, model, role)
+        kind, model, effort, advisor=advisor, fallback=ctx.agents.fable_fallback(norm_kind, model, role)
     ) + ctx.agents.read_settings(kind, reads)
-    if kind == "codex" and provider:
+    if norm_kind == "codex" and provider:
         argv[1:1] = ["-p", provider]
-    argv[1:1] = worker_hook_args(ctx, kind, cwd, raw.get("repo"))
+    argv[1:1] = worker_hook_args(ctx, norm_kind, cwd, raw.get("repo"))
     return {
         "how": "fresh", "kind": kind, "argv": argv, "cwd": cwd,
         "session": "", "prompt": reattach_prompt_for(ctx, raw, cwd, False),
@@ -201,10 +205,11 @@ def _start_beside_pm_impl(ctx: Context, task: Any, plan: dict[str, Any], name: s
         ) if workspace else None
         if not made:
             return "", ""
+        ctx.agents.ensure_workspace_trusted(plan["kind"], plan["cwd"], repo=raw.get("repo") or None)
         ctx.tui.bootstrap_pane_exec(
             made.group(1),
             shell_join(
-                plan["argv"] + ([plan["prompt"]] if ctx.agents.takes_prompt(plan["kind"]) else []),
+                plan["argv"] + ([plan["prompt"]] if plan["prompt"] and ctx.agents.takes_prompt(plan["kind"]) else []),
                 powershell=True,
             ),
         )
@@ -214,8 +219,10 @@ def _start_beside_pm_impl(ctx: Context, task: Any, plan: dict[str, Any], name: s
         placement = review_placement_for(ctx, reviewed, fallback_pane=pane)
     else:
         placement = ["--parent", pane[3:], "--outlive-parent", "--no-notify"] if pane.startswith("hc:") else ["--no-parent"]
+    labels = {"labels": ["task=" + raw["id"], "operation=" + plan["approval_operation"]]} if plan.get("approval_operation") else {}
+    ctx.agents.ensure_workspace_trusted(plan["kind"], plan["cwd"], repo=raw.get("repo") or None)
     made = ctx.hc.start_terminal(
-        hc_name(name), plan["cwd"], ctx.agents.launch_wrap(plan["kind"], plan["argv"]), placement
+        hc_name(name), plan["cwd"], ctx.agents.launch_wrap(plan["kind"], plan["argv"]), placement, **labels
     )
     return (f"hc:{made}", "") if made else ("", "")
 
@@ -433,7 +440,7 @@ def adopt_task_for(ctx: Context, candidate: str, *, confirmed: bool = False) -> 
             send_when_ready_for(
                 ctx, made, plan["prompt"], tries=30, pause=2,
                 strict=plan["kind"] in ("claude", "codex"),
-                trust=plan["cwd"], kind=plan["kind"], seen=seen,
+                trust=plan["cwd"], kind=plan["kind"], seen=seen, task_id=tid,
             ),
             seen,
         )
@@ -464,10 +471,6 @@ def offline_now(task: Any) -> bool:
 
 
 _DEFAULT_OFFLINE_NOW = offline_now
-
-
-def reattach_prompt(task: Any, cwd: str, resumed: bool) -> str:
-    return reattach_prompt_for(Context.from_env(), task, cwd, resumed)
 
 
 def reattach_plan(task: Any, old_cwd: str = "") -> dict[str, Any]:

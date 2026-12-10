@@ -11,6 +11,7 @@ from typing import Any
 from ..context import Context
 from ..errors import IdentityError, PmError, StoreError, WaitOutcome
 from ..helpers.service import Helpers
+from ..quick.service import QuickSessions
 from ..workers.codex_pool import apply_codex_pool_for, hold_pool_lock, pool_started
 from ..workers.service import EscalateRequest, REPORTED, Workers
 from ..workers.wait import wait_for_report_events_for, wait_for_report_for, waiting_on_for
@@ -97,17 +98,6 @@ def wait_for_report(a: Any) -> None:
 _DEFAULT_WAIT_FOR_REPORT = wait_for_report
 
 
-def wait_for_report_events(a: Any, changes: Any, task: Any) -> None:
-    """Legacy Layer 4 wrapper over `wait_for_report_events_for`."""
-    ctx = Context.from_env()
-    try:
-        res = wait_for_report_events_for(ctx, a.id, changes, task, timeout=a.timeout)
-    except PmError as err:
-        _emit_pm_error(ctx, err)
-    for line in res.lines:
-        ctx.out.line(line)
-
-
 # --- CLI Command Handlers ---
 
 
@@ -129,6 +119,19 @@ def cmd__deliver_ready(a: Any, ctx: Any = None) -> None:
         if getattr(a, "unlink", False):
             path.unlink(missing_ok=True)
     ctx = Context.from_env() if ctx is None else ctx
+    if getattr(a, "quick_id", ""):
+        QuickSessions(ctx).deliver_ready_for_quick(
+            a.quick_id,
+            a.term,
+            text,
+            kind=a.kind or "",
+            trust=a.trust or "",
+            strict=bool(a.strict),
+            stop_on_exit=bool(a.stop_on_exit),
+            msg_id=getattr(a, "msg_id", "") or "",
+            delivery_id=getattr(a, "delivery_id", "") or "",
+        )
+        return
     svc = Workers(ctx)
     repo = a.repo or ""
     if a.helper_owner_kind and a.helper_owner_id and a.helper_slug:
@@ -414,6 +417,9 @@ def register_send_commands(sub):
     dr_int.add_argument("--helper-owner-id", default="")
     dr_int.add_argument("--helper-slug", default="")
     dr_int.add_argument("--helper-name", default="")
+    dr_int.add_argument("--quick-id", default="")
+    dr_int.add_argument("--msg-id", default="")
+    dr_int.add_argument("--delivery-id", default="")
 
 
 def register_worker_lifecycle_commands(sub):

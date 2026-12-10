@@ -70,6 +70,75 @@ class InstallerBundleTests(unittest.TestCase):
             for p in self.root.rglob("*")
         }
 
+    def test_matcher_upgrade_separates_only_owned_handlers_and_is_idempotent(self):
+        for kind in ("claude", "codex"):
+            with self.subTest(kind=kind):
+                agent = installer.Agent(kind, self.root / kind)
+                owned = {"type": "command", "command": agent.command("hook-pre-tool"), "timeout": 10}
+                custom = {"type": "command", "command": "echo sample", "timeout": 3}
+                unrelated = {"matcher": "Read", "hooks": [custom]}
+                mixed = {"matcher": "Write", "hooks": [owned, custom]}
+                agent.hooks_path.parent.mkdir(exist_ok=True, parents=True)
+                agent.hooks_path.write_text(json.dumps({"hooks": {"PreToolUse": [mixed, unrelated]}}))
+                agent.plan(False)
+                expected = [{"matcher": "Write", "hooks": [custom]}, unrelated, {"matcher": "*", "hooks": [owned]}]
+                self.assertEqual(agent.hooks["hooks"]["PreToolUse"], expected)
+                agent.hooks_path.write_text(json.dumps(agent.hooks))
+                agent.plan(False)
+                self.assertEqual(agent.hooks, agent.original)
+                agent.plan(True)
+                self.assertEqual(agent.hooks["hooks"]["PreToolUse"], [expected[0], unrelated])
+
+    def test_installed_foreground_hook_denies_in_native_protocol(self):
+        self.run_installer("--agents", "claude")
+        script = self.claude / "skills/pm/scripts/pmlib/commands/foreground_host.py"
+        for name in ("run_command", "write_file", "call_mcp_tool", "wait_agent"):
+            call = {"toolCall": {"name": name, "id": "call-a", "args": {"run_in_background": True}}}
+            result = subprocess.run([sys.executable, "-I", str(script), "hook"], cwd=self.root, env=self.env,
+                                    input=json.dumps(call), capture_output=True, text=True, check=True)
+            decision = json.loads(result.stdout)
+            self.assertEqual(set(decision), {"decision", "reason"})
+            self.assertEqual(decision["decision"], "deny")
+        self.assertFalse((self.root / ".gemini/config/hooks.json").exists())
+
+    def test_agy_setup_round_trip_preserves_other_hook_groups(self):
+        config = self.root / ".gemini/config"
+        config.mkdir(parents=True)
+        path = config / "hooks.json"
+        other = {"project-a": {"enabled": False, "PreToolUse": []}}
+        path.write_text(json.dumps(other))
+        self.run_installer("--agents", "agy", "--dry-run")
+        self.assertEqual(json.loads(path.read_text()), other)
+        self.run_installer("--agents", "agy")
+        installed = path.read_bytes()
+        self.run_installer("--agents", "agy")
+        self.assertEqual(path.read_bytes(), installed)
+        status = json.loads(self.run_installer("--status").stdout)
+        self.assertIn("agy", status["summary"]["ready"])
+        self.run_installer("--agents", "agy", "--uninstall")
+        self.assertEqual(json.loads(path.read_text()), other)
+
+    def test_agy_setup_leaves_disabled_user_group_unchanged(self):
+        config = self.root / ".gemini/config"
+        config.mkdir(parents=True)
+        path = config / "hooks.json"
+        group = {"enabled": False, "PostToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "project-a"}]}]}
+        original = {"dudu-pm": group, "dudu-pm-1": {"enabled": False}}
+        path.write_text(json.dumps(original))
+        self.run_installer("--agents", "agy")
+        installed = json.loads(path.read_text())
+        self.assertEqual(installed["dudu-pm"], group)
+        self.assertIn("agy", json.loads(self.run_installer("--status").stdout)["summary"]["ready"])
+        self.run_installer("--agents", "agy")
+        self.assertEqual(json.loads(path.read_text()), installed)
+        installed["dudu-pm-2"]["enabled"] = False
+        path.write_text(json.dumps(installed))
+        self.run_installer("--agents", "agy")
+        self.assertEqual(json.loads(path.read_text()), installed)
+        self.run_installer("--agents", "agy", "--uninstall")
+        self.assertEqual(json.loads(path.read_text()), original)
+
     def test_status_and_dry_run_never_write_files(self) -> None:
         before = self.snapshot()
         st = json.loads(self.run_installer("--status").stdout)

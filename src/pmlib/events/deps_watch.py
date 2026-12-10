@@ -38,7 +38,7 @@ class DependencyWatcher:
 
         Idempotent and race-safe: claims `deps_notified` under the task's exclusive file lock before recording
         the event."""
-        every = self._ledger.raw_tasks()
+        every = self._ledger.raw_tasks(readonly=True)
         only_set = set(only_tasks) if only_tasks is not None else None
         scope_slug = self.ctx.store.folder_project_slug(repo) if repo else ""
         candidates = [
@@ -105,7 +105,7 @@ class DependencyWatcher:
         """Reconcile any `proposed` task (in the same or another project) whose `depends_on` includes `task_id`."""
         if not task_id:
             return []
-        every = self._ledger.raw_tasks()
+        every = self._ledger.raw_tasks(readonly=True)
         affected = [
             t for t in every
             if isinstance(t, dict) and t.get("status") == "proposed"

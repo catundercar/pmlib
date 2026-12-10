@@ -96,32 +96,46 @@ class Ledger:
         self._all_tasks_fn = _all_tasks_fn
         self._projects = ProjectRegistry(ctx)
 
-    def raw_tasks(self) -> list[dict[str, Any]]:
+    def raw_tasks(self, *, readonly: bool = False) -> list[dict[str, Any]]:
         if self._all_tasks_fn is not None:
             return self._all_tasks_fn()
+        if readonly:
+            ro = getattr(self.ctx.store, "tasks_readonly", None)
+            if callable(ro):
+                return ro()
         return self.ctx.store.tasks()
 
     def all_tasks(self) -> list[Task]:
         return [Task(t) for t in self.raw_tasks()]
 
-    def project_tasks(self, repo: str | Path) -> list[Task]:
+    def project_tasks(self, repo: str | Path, *, readonly: bool = False) -> list[Task]:
         repo_s = str(repo)
         rec = self._projects.pm_record(repo_s)
         if isinstance(rec, dict):
             target_slug = registration_slug(rec)
             if target_slug:
                 regs = self.ctx.store._reg_folder_index()
+                resolve_cache: dict[str, str] = {}
                 return [
-                    Task(t) for t in self.raw_tasks()
-                    if self.ctx.store._task_slug(t, regs) == target_slug
+                    Task(t) for t in self.raw_tasks(readonly=readonly)
+                    if self.ctx.store._task_slug(t, regs, _resolve_cache=resolve_cache) == target_slug
                 ]
         name = Path(repo_s).name
         resolved_repo = str(Path(repo_s).resolve())
         target_slug = project_slug(repo_s)
+        resolve_cache = {}
+
+        def _res(p: str) -> str:
+            hit = resolve_cache.get(p)
+            if hit is None:
+                hit = str(Path(p).resolve())
+                resolve_cache[p] = hit
+            return hit
+
         return [
-            Task(t) for t in self.raw_tasks()
+            Task(t) for t in self.raw_tasks(readonly=readonly)
             if (t.get("project_slug") == target_slug)
-            or (t.get("project") == name and t.get("repo") and str(Path(t["repo"]).resolve()) == resolved_repo)
+            or (t.get("project") == name and t.get("repo") and _res(str(t["repo"])) == resolved_repo)
         ]
 
     def new_id(self, project: str, hint: str) -> str:
@@ -186,32 +200,48 @@ class Ledger:
         required: bool = True,
     ) -> str | None:
         proj_raw, number, want_review = parsed
-        tasks = self.raw_tasks()
         reg_idx = self.ctx.store._reg_index()
+        by_num_fn = getattr(self.ctx.store, "tasks_by_number", None) if self._all_tasks_fn is None else None
+        if callable(by_num_fn):
+            num_matches = by_num_fn(number)
+            tasks_cache: list[dict[str, Any]] | None = None
+        else:
+            tasks_cache = self.raw_tasks(readonly=True)
+            num_matches = [t for t in tasks_cache if task_number(t) == number]
+
         if proj_raw:
             proj_slug = self._projects.resolve_project_slug(proj_raw)
+            proj_low = proj_raw.lower()
             candidates = [
-                t for t in tasks
-                if task_number(t) == number and (
+                t for t in num_matches
+                if (
                     self.ctx.store._task_slug(t, reg_idx) == proj_slug
-                    or str(t.get("project") or "").lower() == proj_raw.lower()
+                    or str(t.get("project") or "").lower() == proj_low
                 )
             ]
             scope_label = proj_slug or proj_raw
         else:
-            scope = self._current_project_scope(tasks, reg_idx, repo=repo)
+            if repo is not None:
+                r = self.ctx.git.project_root(repo)
+                scope = project_slug(r) if r else None
+            else:
+                if tasks_cache is None:
+                    tasks_cache = self.raw_tasks(readonly=True)
+                scope = self._current_project_scope(tasks_cache, reg_idx, repo=None)
             if scope:
                 candidates = [
-                    t for t in tasks
-                    if task_number(t) == number and self.ctx.store._task_slug(t, reg_idx) == scope
+                    t for t in num_matches
+                    if self.ctx.store._task_slug(t, reg_idx) == scope
                 ]
                 scope_label = scope
             else:
-                candidates = [t for t in tasks if task_number(t) == number]
+                candidates = list(num_matches)
                 scope_label = ""
         if want_review:
+            if tasks_cache is None:
+                tasks_cache = self.raw_tasks(readonly=True)
             parent_ids = {c["id"] for c in candidates}
-            by_parent = [t for t in tasks if t.get("review_of") in parent_ids]
+            by_parent = [t for t in tasks_cache if t.get("review_of") in parent_ids]
             if not by_parent:
                 if not required:
                     return None
@@ -495,11 +525,6 @@ def resolve_task_id(ref: Any, *, repo: str | Path | None = None) -> Any:
     return Ledger(Context.from_env()).resolve_id(ref, repo=repo)
 
 
-def try_resolve_task_id(ref: Any, *, repo: str | Path | None = None) -> str | None:
-    """Resolve `ref` if it names an existing task slug or task number (`#N` raises on miss; bare digits return None)."""
-    return Ledger(Context.from_env()).try_resolve_id(ref, repo=repo)
-
-
 def load(task_id: str, *, repo: str | Path | None = None) -> dict[str, Any]:
     return Ledger(Context.from_env())._load_impl(task_id, repo=repo).raw
 
@@ -545,9 +570,6 @@ def mutate_task(
 
 def all_tasks() -> list[dict[str, Any]]:
     return Context.from_env().store.tasks()
-
-
-_DEFAULT_ALL_TASKS = all_tasks
 
 
 def note(task: dict[str, Any], text: str, **extra: Any) -> None:

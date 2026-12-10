@@ -1,0 +1,130 @@
+{
+  "operations": [
+    {
+      "operation_id": "op-d98374daffed9ff57c3e56721ca28388",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "verifying",
+      "result_version": 4,
+      "updated_at": 1795867204.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-d1e33bc0428b6d5cdbe3908570dc3f1a",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "running",
+      "result_version": 3,
+      "updated_at": 1795867203.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-614338b47e8d523c5c1cb75561e83b51",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "claimed",
+      "result_version": 2,
+      "updated_at": 1795867202.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-7bb9f5b9bc39413fba497b43d8a48a34",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "accepted",
+      "result_version": 1,
+      "updated_at": 1795867201.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-1b0aad22a8bee360da41aedee5b7efb3",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "needs_input",
+      "result_version": 9,
+      "updated_at": 1795867209.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-b117cc452d57c2e137d829e6fe2ce9d9",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "uncertain",
+      "result_version": 8,
+      "updated_at": 1795867208.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-f73eecd80c3f32f791920cc678944cb3",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "cancelled",
+      "result_version": 7,
+      "updated_at": 1795867207.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-e000ffdbed007c1c5f0a3b7a2cd4ac43",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "failed",
+      "result_version": 6,
+      "updated_at": 1795867206.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    },
+    {
+      "operation_id": "op-0f9a54126b223aedd780821d49a46aef",
+      "operation": "pm.set_agent",
+      "target": {
+        "machine": "remote-a",
+        "project": "project-a"
+      },
+      "state": "succeeded",
+      "result_version": 5,
+      "updated_at": 1795867205.0,
+      "receipt_published": true,
+      "cancel_requested": false,
+      "summary": "pi"
+    }
+  ]
+}

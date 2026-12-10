@@ -123,3 +123,7 @@ def register_land_review_commands(sub):
     rv.add_argument("--full", action="store_true",
                     help="force a full diff (base...branch) instead of incremental re-review since last_reviewed_commit")
     rv.add_argument("--dry-run", action="store_true", help="print what would start as JSON; start nothing")
+    rv.add_argument("--async", dest="async_", action="store_true",
+                    help="deliver review brief in background (default for desktop PM)")
+    rv.add_argument("--wait", "--sync", dest="wait", action="store_true",
+                    help="wait synchronously until the reviewer receives its brief")

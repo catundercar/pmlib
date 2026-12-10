@@ -6,23 +6,29 @@ import contextlib
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ..agents.profiles import WorkerSpec, fable_fallback, fallback_said, review_models, worker_record
 from ..caller import Caller
 from ..context import Context
 from ..errors import PmError, Refused
-from ..events.deliver import PASSED
+from ..events.deliver import review_verdict
 from ..events.stalls import StallWatcher
 from ..ledger.ledger import Change, Ledger
 from ..ledger.plan import auto_review_max_rounds, has_pending_review_step, step_anchor
 from ..ledger.question import QUESTION_FIELDS
 from ..ledger.task import Task
+from ..messaging.principal import Principal
 from ..memory.layer import MemoryLayer
 from ..osutil import Options, clip, file_text, slugify
+from ..project.diff_policy import inspect_branch_diff
+from ..project.flywheel import format_path_hints, match_path_hints
 from ..project.project import ProjectRegistry
+from ..secrets.scan import scan_text
 from ..store import StoreError, project_folders, valid_task_id
 from ..terminals.tabs import bug_of, hc_name, new_tabs, not_renamed, tab_short, tab_title, tabs_cfg, task_bug
+from ..workers.send import send_tui_operation
+from ..workers.brief import task_query
 from ..workers.dispatch import review_placement_for
 from ..workers.escalate import review_reports, task_workspace_for, tui_prompt_for, tui_tab_agent_for
 from ..workers.lifecycle import end_worker_for, live_worker_for
@@ -48,6 +54,8 @@ class ReviewRequest(Options):
     codex_profile: str | None = None
     full: bool = False
     dry_run: bool = False
+    async_: bool = False
+    wait: bool = False
 
     @classmethod
     def from_args(cls, a: Any) -> ReviewRequest:
@@ -62,6 +70,8 @@ class ReviewRequest(Options):
             codex_profile=getattr(a, "codex_profile", None),
             full=bool(getattr(a, "full", False)),
             dry_run=bool(getattr(a, "dry_run", False)),
+            async_=bool(getattr(a, "async_", False)),
+            wait=bool(getattr(a, "wait", False)),
         )
 
 
@@ -125,7 +135,15 @@ class Reviews:
         with contextlib.suppress(Exception):
             self._ledger.change(task_id, _mark, board=False)
 
-    def sync_on_done(self, parent_id: str, review_id: str, review_note: str, *, passed: bool) -> None:
+    def sync_on_done(
+        self,
+        parent_id: str,
+        review_id: str,
+        review_note: str,
+        *,
+        passed: bool,
+        soft_pass: bool = False,
+    ) -> None:
         """Update the parent task's outer @review step and auto_review metadata silently when its reviewer finishes."""
         if not parent_id or not valid_task_id(parent_id) or not self.ctx.home.task(parent_id).is_file():
             return
@@ -150,16 +168,24 @@ class Reviews:
             ar = raw.get("auto_review")
             had_auto = isinstance(ar, dict) and ar.get("status") in ("starting", "running")
             if had_auto:
-                ar["status"] = "passed" if passed else "blockers"
+                ar["status"] = "passed" if passed else ("soft_pass" if soft_pass else "blockers")
                 ar["finished_at"] = self.ctx.clock.now()
                 ar["verdict"] = clip(review_note, 400)
                 changed = True
             if changed:
                 summary = clip(" ".join(review_note.split()), 300)
-                msg = (self._tr(f"review passed ({review_id}): {summary}", f"审查通过（{review_id}）：{summary}")
-                       if passed else
-                       self._tr(f"review found blockers ({review_id}): {summary}",
-                                f"审查发现问题（{review_id}）：{summary}"))
+                if passed:
+                    msg = self._tr(f"review passed ({review_id}): {summary}", f"审查通过（{review_id}）：{summary}")
+                elif soft_pass:
+                    msg = self._tr(
+                        f"review passed with nits ({review_id}): {summary}",
+                        f"审查无硬阻塞（有小修建议）（{review_id}）：{summary}",
+                    )
+                else:
+                    msg = self._tr(
+                        f"review found blockers ({review_id}): {summary}",
+                        f"审查发现问题（{review_id}）：{summary}",
+                    )
                 ch.note_on(raw, msg, source="reviewer", wake=False)
             wt = raw.get("worktree") or (
                 self.ctx.git.checkout_of(raw["repo"], raw["branch"]) if raw.get("repo") and raw.get("branch") else ""
@@ -188,7 +214,7 @@ class Reviews:
         if not isinstance(old, dict) or old.get("review_of") != task_id or old.get("retired") or old.get("status") == "in_progress":
             return False
         reports = review_reports(old)
-        return bool(reports and not PASSED.match(reports[-1][1]))
+        return bool(reports and review_verdict(reports[-1][1]) == "blockers")
 
     def should_auto_review(self, task: dict[str, Any], commit: str | None, changes: Sequence[str]) -> tuple[bool, str, str]:
         """Decide whether a worker's report should trigger plan-driven auto-review: `(should_run, resolved_sha,
@@ -256,7 +282,83 @@ class Reviews:
             return review_brief(task, rid, worktree)
         return self._brief_impl(task, rid, worktree, since=since)
 
-    def _brief_impl(self, task: dict[str, Any], rid: str, worktree: str | Path, *, since: str | None = None) -> str:
+    def _touched_paths(self, task: dict[str, Any], worktree: str | Path) -> list[str]:
+        """Extract deduplicated repository-relative paths changed on `task`'s branch (read-only)."""
+        repo = str(task.get("repo") or "").strip()
+        branch = str(task.get("branch") or "").strip()
+        base = str(task.get("base") or "").strip()
+        if not (repo and branch and base):
+            return []
+        raw_paths: list[str] = []
+        diff = inspect_branch_diff(self.ctx.git, repo, branch, base, worktree=worktree)
+        if isinstance(diff, dict):
+            raw_paths = [str(p) for p in (diff.get("touched_paths") or ()) if str(p).strip()]
+        if not raw_paths:
+            target_dir = str(worktree) if worktree and Path(worktree).is_dir() else repo
+            resolved_base = self.ctx.git.merge_target(repo, base)
+            for span in (f"{resolved_base}...{branch}", f"{resolved_base}...HEAD"):
+                out = self.ctx.git.run(target_dir, "-c", "core.quotepath=off", "diff", "--name-only", "-z", span)
+                if out:
+                    raw_paths = [p for p in out.split("\0") if p.strip()]
+                    if raw_paths:
+                        break
+        return list(dict.fromkeys(raw_paths))
+
+    def _reviewer_path_hints_block(self, task: dict[str, Any], touched_paths: Sequence[str], *, pslug: str) -> str:
+        """Render matched reviewer path-hints (<=3 items, <=400 chars total including separators), filtering secrets."""
+        if not touched_paths:
+            return ""
+        repo = str(task.get("repo") or "").strip()
+        if pslug:
+            hints_path = self.ctx.home.project(pslug).flywheel_hints
+        elif repo:
+            hints_path = self.ctx.home.project_for(repo).flywheel_hints
+        else:
+            return ""
+        matched = match_path_hints(touched_paths, role="reviewer", hints_path=hints_path, max_items=3, max_chars=398)
+        if not matched:
+            return ""
+        safe_matched = [h for h in matched if not scan_text(str(h.get("text") or ""))]
+        if not safe_matched:
+            return ""
+        formatted = format_path_hints(safe_matched, role="reviewer", max_chars=398, tr=self._tr)
+        return f"\n{formatted}\n" if formatted else ""
+
+    def _render_brief(
+        self,
+        task: dict[str, Any],
+        rid: str,
+        worktree: str | Path,
+        *,
+        since: str | None = None,
+    ) -> tuple[str, list[str]]:
+        """Render the full review brief including path-aware memory lookup and matched path-hints."""
+        touched_paths = self._touched_paths(task, worktree)
+        base_query = task_query(task)
+        if touched_paths:
+            path_block = "\n".join(touched_paths)
+            query = f"{base_query}\n{path_block}" if base_query else path_block
+        else:
+            query = base_query
+        pslug = self.ctx.store.task_project_slug(task)
+        hints_block = self._reviewer_path_hints_block(task, touched_paths, pslug=pslug)
+        use_legacy = getattr(self.ctx, "_legacy", False) and review_brief is not _DEFAULT_REVIEW_BRIEF
+        if use_legacy:
+            body = review_brief(task, rid, worktree) + hints_block
+        else:
+            body = self._brief_impl(task, rid, worktree, since=since, path_hints_block=hints_block)
+        brief_text = body + MemoryLayer(self.ctx, task.get("repo"), slug=pslug or None).memory_part(query)
+        return brief_text, touched_paths
+
+    def _brief_impl(
+        self,
+        task: dict[str, Any],
+        rid: str,
+        worktree: str | Path,
+        *,
+        since: str | None = None,
+        path_hints_block: str = "",
+    ) -> str:
         branch, base = task["branch"], task["base"]
         checks = verify_commands_for(
             self.ctx,
@@ -292,7 +394,7 @@ class Reviews:
             "hand back to PM to decide and route to the worker.\n"
             "  - Test issues (unrealistic fakes/doubles, weakened assertions, isolation leaks, missing coverage, etc.): "
             "you may fix the test code directly on this branch, run the checks, commit, and list the test changes in your report "
-            "(if only tests were fixed and no production blockers remain, still start your report with `no blockers`).\n"
+            "(if only tests were fixed and no production blockers remain, still start your report with `no blockers` and list `[test-fix] <path> — <fix>`).\n"
             "- Checklist:\n"
             "  1. The diff against the brief: flag anything outside it.\n"
             "  2. Red lines: no `git add -A` debris, no secrets, no third-party assets, nothing that touches the user's "
@@ -300,9 +402,16 @@ class Reviews:
             "  3. Correctness: edge cases the worker could not have seen (destructive file operations, compatibility "
             "with old peers, signing, OS-version behaviour). Test a claim in a scratch directory when it is cheap.\n"
             "  4. Visual or UX results: look at the evidence image.\n"
+            "  5. Anti-false-positive rule: do not flag potential merge conflicts caused by the base branch moving ahead "
+            "as blockers (`pm.py land` detects them under its merge lock and hands exit 4 to the worker to resolve).\n"
+            + (path_hints_block.lstrip("\n") if path_hints_block else "")
             + (f"- The project's checks (run them in the worktree; `git status` must stay clean after any test-fix commit):\n{run}\n" if checks
                else "- The project has no verify file: skip the checks.\n")
-            + f"\nReport: `{cmd} \"<numbered findings, one per line; none: no blockers>\"`\n"
+            + "- Report format (first line selects one of three verdicts):\n"
+            "  - Clean pass: `no blockers` (if you committed test fixes, add `[test-fix] <path> — <fix>` on following lines).\n"
+            "  - Non-blocking nits (wakes PM, never auto-approved): `no hard blockers (nits)` followed by one item per line.\n"
+            "  - Production blockers: `1. [<category>] <path[:line]> — <issue>` per line (`scope|redline|correctness|arch|ui|test`).\n"
+            + f"\nReport: `{cmd} \"<verdict per format above>\"`\n"
             "The PM reads only this report. Keep it under 600 characters, in the user's language. Then stop.\n"
             + docs,
             f"审查任务 {ref}：{task['title']}\n"
@@ -312,16 +421,22 @@ class Reviews:
             + "- 问题处理规则：\n"
             "  - 生产代码问题：只报告、不改生产代码（必要时可附复现单测），交 PM 裁决后退回 worker 修。\n"
             "  - 测试类问题（测试替身失真、断言变弱、隔离泄漏、漏覆盖等）：可直接在本分支修改测试代码、跑通检查并提交，在汇报里列明改了哪些测试"
-            "（若仅修了测试且无生产阻塞问题，汇报仍须以「无阻塞」开头）。\n"
+            "（若仅修了测试且无生产阻塞问题，汇报仍须以「无阻塞」开头，并换行列 `[test-fix] <path> — <点>`）。\n"
             "- 检查清单：\n"
             "  1. 对照任务书看 diff：超出范围的都指出来。\n"
             "  2. 红线：没有 `git add -A` 带进来的杂物、密钥、第三方资源，没有碰用户正在运行的应用或系统设置。\n"
             "  3. 正确性：worker 看不到的边界情况（破坏性的文件操作、与旧版本的兼容、签名、系统版本差异）。"
             "便宜的就在临时目录里试一下。\n"
             "  4. 有界面结果的：看证据图。\n"
+            "  5. 反误报规则：不要仅因 base 分支前移可能存在合并冲突而报阻塞（`pm.py land` 合并锁会自动检测并在 exit 4 交 worker 解冲突）。\n"
+            + (path_hints_block.lstrip("\n") if path_hints_block else "")
             + (f"- 项目的验证命令（在工作树里跑；如有测试修复提交，跑完 `git status` 仍应干净）：\n{run}\n" if checks
                else "- 项目没有 verify 文件：跳过验证命令。\n")
-            + f"\n汇报：`{cmd} \"<编号的问题清单，每条一行；没有问题就写 无阻塞>\"`\n"
+            + "- 汇报格式（首行按三态规范择一）：\n"
+            "  - 纯绿通过：首行写 `无阻塞`（测试直修附 `[test-fix] <path> — <点>`）。\n"
+            "  - 非硬阻塞带小修建议（唤醒 PM 裁决，不自动合入）：首行写 `无硬阻塞（有小修建议）`，随后逐行列建议。\n"
+            "  - 存在生产阻塞：按 `1. [<category>] <path[:line]> — <问题>` 逐行输出（`scope|redline|correctness|arch|ui|test`）。\n"
+            + f"\n汇报：`{cmd} \"<按上述三态格式填写结论>\"`\n"
             "PM 只看这条汇报。写在 600 字以内，用中文。然后停下。\n" + docs)
 
     def reviewer_spec(self, given: WorkerSpec, task: dict[str, Any]) -> tuple[WorkerSpec, bool]:
@@ -346,7 +461,8 @@ class Reviews:
         spec.fallback = fable_fallback(spec.kind, spec.model, "reviewer", cfg=cfg)
         return spec, by_table
 
-    def start(self, req: ReviewRequest) -> ReviewStarted:
+    def start(self, req: ReviewRequest, *, operation_id: str = "", resume_terminal: str = "",
+              checkpoint: Callable[[], None] | None = None) -> ReviewStarted:
         """Start a read-only reviewer on a task's branch, as a thread of its own: task <id>-review.
 
         Raises `ReviewFailed` (a `PmError`, exit 1 on stderr) when nothing could be started or the brief was not
@@ -365,6 +481,11 @@ class Reviews:
             return ReviewFailed(text, out.said)
 
         tr = self._tr
+        if req.async_ and req.wait:
+            raise fail(tr(
+                "do not mix --async with --wait/--sync",
+                "不要把 --async 和 --wait/--sync 混用",
+            ))
         try:
             task = self._ledger.load(req.id).raw
         except StoreError:
@@ -410,6 +531,9 @@ class Reviews:
                 raise fail(f"task {rid} exists and is not a review of {tid}")
             worker = task.get("agent") or slugify(tid)
             tui = self._caller.in_tui()
+            if operation_id:
+                project = self.ctx.store.task_project_slug(task)
+                tui = (self.ctx.store.registration(project) or {}).get("runtime") == "tui"
             # A herdr TUI agent name, and an hc terminal name, has at most 32 characters (hc's: a-z 0-9 - _).
             name = req.name or (f"{worker[:25].rstrip('-')}-review" if tui else f"{hc_name(worker, 25)}-review")
             # With tabs.new_tab, its tab: "<terminal>-<BUG>-<tabs.review>-<the task's short>".
@@ -435,30 +559,34 @@ class Reviews:
                 task.get("brief") or "",
                 extra_folders=sibling_paths,
             )
+            since, _ = self.review_scope(task, worktree, full=req.full)
             if dry:
+                brief_preview, touched_paths = self._render_brief(task, rid, worktree, since=since)
                 out.plan = workers.build_dry_run_plan(
                     spec, task["repo"], "review", rid, worktree, tab,
                     parent=task.get("parent") or "", reads=reads, extra=extra,
                 )
+                out.plan["brief_preview"] = brief_preview
+                if touched_paths:
+                    out.plan["touched_paths"] = touched_paths
                 out.review_id = rid
                 return out
             if old:
                 end_worker_for(self.ctx, old, why="review")  # a review that is run again starts from a fresh reviewer
-            since, _ = self.review_scope(task, worktree, full=req.full)
             sent = self.ctx.home.sent(rid)
             sent.parent.mkdir(parents=True, exist_ok=True)
             pslug = self.ctx.store.task_project_slug(task)
-            sent.write_text(
-                self.brief(task, rid, worktree, since=since)
-                + MemoryLayer(self.ctx, task.get("repo"), slug=pslug or None).memory_part(),
-                encoding="utf-8",
-            )
+            brief_text, _ = self._render_brief(task, rid, worktree, since=since)
+            sent.write_text(brief_text, encoding="utf-8")
             workspace, agent, fast = "", name, ""
             argv = workers.worker_argv(spec, reads, task["repo"], extra, wrap=not tui, local_cwd=worktree)
             if tui:
                 # In the herdr TUI: a tab beside the task's worker, as escalate makes one. Never herdr-core, even where
                 # `hc` is installed: the desktop app would run it where this PM cannot see it.
+                if checkpoint:
+                    checkpoint()
                 workspace = task_workspace_for(self.ctx, task)
+                self.ctx.agents.ensure_workspace_trusted(spec.kind, worktree, repo=task.get("repo") or None)
                 pane, failed = tui_tab_agent_for(self.ctx, workspace, worktree, name, spec.kind, argv)
                 workers.pool_started(spec, task["repo"])
                 if failed:
@@ -467,7 +595,17 @@ class Reviews:
                                   f"没有起审查 worker：没能在工作区 {workspace or '（无）'} 开出标签页" if failed == "no tab"
                                   else f"没有起审查 worker：在 {pane} 启动 agent 失败"))
             else:
-                made = self.ctx.hc.start_terminal(name, worktree, argv, review_placement_for(self.ctx, task))
+                if resume_terminal:
+                    info = self.ctx.hc.get_raw(resume_terminal) or {}
+                    if (not operation_id or info.get("state") != "live" or info.get("cwd") != str(worktree)
+                            or (info.get("labels") or {}).get("operation") != operation_id):
+                        raise fail("previous_effect_unverified")
+                if checkpoint:
+                    checkpoint()
+                if not resume_terminal:
+                    self.ctx.agents.ensure_workspace_trusted(spec.kind, worktree, repo=task.get("repo") or None)
+                made = resume_terminal or self.ctx.hc.start_terminal(name, worktree, argv, review_placement_for(self.ctx, task),
+                                                  **({"labels": ["operation=" + operation_id]} if operation_id else {}))
                 workers.pool_started(spec, task["repo"])
                 if not made:
                     raise fail("hc run failed; no reviewer was started")
@@ -484,7 +622,7 @@ class Reviews:
         # (a report that starts as the brief says, "no blockers"), after a review that never reported, or once the
         # review thread is closed (an escalation closes it, so the new worker's rounds start from nothing).
         reports = review_reports(old) if old and not old.get("retired") and old.get("status") != "in_progress" else []
-        if reports and not PASSED.match(reports[-1][1]):
+        if reports and review_verdict(reports[-1][1]) == "blockers":
             def _inc_rounds(cur: Task | None, _ch: Change) -> dict[str, Any]:
                 assert cur is not None
                 cur.raw["rounds"] = (cur.raw.get("rounds") or 0) + 1
@@ -520,8 +658,16 @@ class Reviews:
 
         self._ledger.change(rid, _start_review, create=True)
         self.sync_on_start(tid)
+        use_async = False
         if tui:
-            got = tui_prompt_for(self.ctx, name, pane, sent.read_text())
+            if checkpoint:
+                checkpoint()
+            if operation_id:
+                reviewer = self._ledger.load(rid).raw
+                send_tui_operation(self.ctx, reviewer, rev_reg, sent.read_text(), operation_id, "cmd.brief")
+                got = "" if self.ctx.tui.agent_wait(name, "--until", "working", "--timeout", "20000") else "idle"
+            else:
+                got = tui_prompt_for(self.ctx, name, pane, sent.read_text())
             if got in ("refused", "gone"):
                 seen_text = (tr("(no agent in the pane)", "（窗格里已经没有 agent）") if got == "gone" else
                              tr("(the prompt was refused)", "（提示没送进去）"))
@@ -529,30 +675,54 @@ class Reviews:
                 raise fail(f"the review brief was not sent to {pane}: {seen_text}\nOnce it is ready, send it by hand: "
                            f"herdr agent prompt {name} {file_text(sent)}")
             if got == "idle":
+                if operation_id:
+                    raise fail("worker_consumption_unverified")
                 warn(f"warning: {name} did not start working; read its screen")
         else:
-            seen: dict[str, Any] = {}
-            sent_ok = send_when_ready_for(self.ctx, pane[3:], sent.read_text(), tries=30, pause=2,
-                                          strict=spec.kind in ("claude", "codex"), trust=worktree,
-                                          kind=spec.kind, seen=seen)
-            if seen.get("hook_review"):
-                workers._hold_hook_review(rid, pane[3:])
-                workers._deliver_later(task.get("repo"), slug=pslug)
-                raise fail(tr(f"Codex hooks in {pane} require manual review", f"{pane} 的 Codex hooks 需要人工审核"))
-            if not stalls.round_sent(rid, pane[3:], sent_ok, seen):
-                seen_text = self.ctx.hc.screen_line(pane[3:])
-                self._note(rid, tr(f"brief not sent; the reviewer's screen: {seen_text}",
-                                   f"任务书没送达；审查 worker 屏幕上是：{seen_text}"))
-                raise fail(f"the review brief was not sent to {pane}. Its screen: {seen_text}\nOnce it is ready, "
-                           f"send it by hand: hc send {pane[3:]} {file_text(sent)}")
+            use_async = (
+                not operation_id
+                and not req.wait
+                and (
+                    req.async_
+                    or (self.ctx.pane.startswith("hc:") and self._caller.is_pm_caller(task=task, repo=task.get("repo")))
+                )
+            )
+            if use_async:
+                workers.send_ready_later(
+                    pane[3:], sent, kind=spec.kind, trust=str(worktree),
+                    strict=spec.kind in ("claude", "codex"), task_id=rid, repo=task.get("repo") or "",
+                )
+            else:
+                seen: dict[str, Any] = {}
+                delivery = {}
+                if operation_id:
+                    sender = Principal.pm(pslug, epoch=(rev_reg or {}).get("epoch") or 1)
+                    delivery = {"checkpoint": checkpoint, "sender": sender}
+                sent_ok = send_when_ready_for(self.ctx, pane[3:], sent.read_text(), tries=30, pause=2,
+                                              strict=spec.kind in ("claude", "codex"), trust=worktree,
+                                              kind=spec.kind, seen=seen, task_id=rid, **delivery)
+                if seen.get("hook_review"):
+                    workers._hold_hook_review(rid, pane[3:])
+                    workers._deliver_later(task.get("repo"), slug=pslug)
+                    raise fail(tr(f"Codex hooks in {pane} require manual review", f"{pane} 的 Codex hooks 需要人工审核"))
+                if not stalls.round_sent(rid, pane[3:], sent_ok, seen):
+                    seen_text = self.ctx.hc.screen_line(pane[3:])
+                    self._note(rid, tr(f"brief not sent; the reviewer's screen: {seen_text}",
+                                       f"任务书没送达；审查 worker 屏幕上是：{seen_text}"))
+                    raise fail(f"the review brief was not sent to {pane}. Its screen: {seen_text}\nOnce it is ready, "
+                               f"send it by hand: hc send {pane[3:]} {file_text(sent)}")
         pslug = self.ctx.store.task_project_slug(task)
         workers._deliver_later(task.get("repo"), slug=pslug)  # it watches the reviewer from now on
+        async_suffix = " (async)" if use_async else ""
         if self._projects.app_pm(pslug or task.get("repo")):
-            say(tr(f"{rid}: reviewer in {pane}. Its findings are delivered to you when it reports.",
-                   f"{rid}：审查 worker 在 {pane}。它汇报后结论会送到你这里。"))
+            say(tr(f"{rid}: reviewer in {pane}{async_suffix}. Its findings are delivered to you when it reports.",
+                   f"{rid}：审查 worker 在 {pane}{async_suffix}。它汇报后结论会送到你这里。"))
         else:
-            say(tr(f"{rid}: reviewer in {pane}. Get its findings with `pm.py wait {rid}`.",
-                   f"{rid}：审查 worker 在 {pane}。用 `pm.py wait {rid}` 拿结论。"))
+            say(tr(f"{rid}: reviewer in {pane}{async_suffix}. Get its findings with `pm.py wait {rid}`.",
+                   f"{rid}：审查 worker 在 {pane}{async_suffix}。用 `pm.py wait {rid}` 拿结论。"))
+        if operation_id:
+            self.ctx.store.change_task(rid, lambda cur: {**cur, "brief_operation_id": operation_id}
+                                       if cur and cur.get("pane") == pane else None)
         out.review_id = rid
         return out
 
@@ -635,14 +805,6 @@ class Reviews:
 # --- Legacy module-level functions (Stages 1-5 compatibility) ---
 
 
-def sync_plan_on_review_start(task_id: str) -> None:
-    Reviews(Context.from_env()).sync_on_start(task_id)
-
-
-def sync_plan_on_review_done(parent_id: str, review_id: str, review_note: str, *, passed: bool) -> None:
-    Reviews(Context.from_env()).sync_on_done(parent_id, review_id, review_note, passed=passed)
-
-
 def prev_review_failed(task_id: str) -> bool:
     return Reviews(Context.from_env()).prev_review_failed(task_id)
 
@@ -658,17 +820,3 @@ def review_brief(task: dict[str, Any], rid: str, worktree: str | Path, *, since:
 
 
 _DEFAULT_REVIEW_BRIEF = review_brief
-
-
-def reviewer_defaults(a: Any, task: dict[str, Any]) -> Any:
-    """`Reviews.reviewer_spec` written back onto a namespace (`by_table`, `kind`, `model`, `effort`, `profile`,
-    `advisor`, `fallback`), as before."""
-    spec, by_table = Reviews(Context.from_env()).reviewer_spec(WorkerSpec.from_args(a), task)
-    a.by_table = by_table
-    if by_table:
-        a.kind, a.model, a.effort = spec.kind, spec.model, spec.effort
-    else:
-        spec.apply_to(a)
-    a.profile, a.advisor = "", ""
-    a.fallback = spec.fallback
-    return a

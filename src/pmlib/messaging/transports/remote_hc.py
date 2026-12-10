@@ -163,6 +163,7 @@ class RemoteHcTransport:
         timeout_s: float = 70.0,
         occupation_hint: str = "",
         retry_note: str = "",
+        piggyback: str = "",
         pre_info: Mapping[str, Any] | None = None,
     ) -> DeliverOutcome:
         info, stop = self._gate(endpoint)
@@ -170,7 +171,7 @@ class RemoteHcTransport:
             return stop
         out = self._local.deliver(
             endpoint, item, if_idle=if_idle, timeout_s=timeout_s,
-            occupation_hint=occupation_hint, retry_note=retry_note, pre_info=info,
+            occupation_hint=occupation_hint, retry_note=retry_note, piggyback=piggyback, pre_info=info,
         )
         if out.status == "partitioned":
             self._mark_down(endpoint, out.detail)
@@ -188,6 +189,7 @@ class RemoteHcTransport:
         timeout_s: float = 70.0,
         occupation_hint: str = "",
         retry_note: str = "",
+        piggyback: str = "",
         pre_info: Mapping[str, Any] | None = None,
     ) -> AsyncDeliverHandle:
         info, stop = self._gate(endpoint)
@@ -195,7 +197,7 @@ class RemoteHcTransport:
             return _ImmediateDeliverHandle(stop, self._now_ms())
         return self._local.start_deliver_async(
             endpoint, item, if_idle=if_idle, timeout_s=timeout_s,
-            occupation_hint=occupation_hint, retry_note=retry_note, pre_info=info,
+            occupation_hint=occupation_hint, retry_note=retry_note, piggyback=piggyback, pre_info=info,
         )
 
     def reconcile(self, endpoint: Endpoint, *, pre_turn: int | None, pre_status_ms: int | None) -> DeliverOutcome:

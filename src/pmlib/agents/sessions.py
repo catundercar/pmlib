@@ -2,17 +2,25 @@
 and whose session it is (a manager's, a helper's, a reviewer's), how surely it is a task's agent, the context it has
 used, and the command that resumes a session. Layer 1: nothing here reads or writes a task; matching sessions to
 tasks is workers/sessions.py."""
+from __future__ import annotations
+
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from typing import Any, Mapping, Sequence
 
 import pmlib.home
 from . import base as base_mod
 
+# Unified delivery grace period while a live terminal reports `idle`/`done`: single source of truth
+# shared across Quick and Project/Worker session views to avoid Python/Rust/TS countdown drift.
+PENDING_PROMPT_IDLE_GRACE_MS = 45_000
+
 try:
-    from .transcripts import QUESTION_TOOLS, claude_folder, pi_folder
+    from .transcripts import QUESTION_TOOLS, claude_folder, extract_pending_question, pi_folder
     pm_sessions = sys.modules["pmlib.agents.transcripts"]
 except ImportError:
     # Missing transcripts.py: `state` and hooks degrade quietly (optional
@@ -29,6 +37,42 @@ except ImportError:
         raw = str(path).lstrip("/\\")
         encoded = re.sub(r"[/\\:]", "-", raw)
         return f"--{encoded}--"
+
+    def extract_pending_question(items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+        """Pure-stdlib fallback for trailing unanswered interactive question detection."""
+        for item in reversed(items):
+            if not isinstance(item, Mapping):
+                continue
+            item_type = str(item.get("type") or "").strip()
+            role = str(item.get("role") or "").strip()
+            if item_type == "thinking":
+                continue
+            if item_type == "user" or role == "user":
+                return None
+            if item_type == "text":
+                if str(item.get("text") or "").strip():
+                    return None
+                continue
+            if item_type == "tool":
+                name = str(item.get("name") or "").strip()
+                if name not in QUESTION_TOOLS:
+                    continue
+                if str(item.get("output") or "").strip():
+                    return None
+                questions = item.get("questions")
+                if not isinstance(questions, list) or not questions:
+                    continue
+                out: dict[str, Any] = {
+                    "tool": name,
+                    "source": "transcript",
+                    "questions": questions,
+                    "input": {"questions": questions},
+                }
+                call_id = str(item.get("id") or "").strip()
+                if call_id:
+                    out["id"] = call_id
+                return out
+        return None
 
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
@@ -194,6 +238,66 @@ def session_score(text, task_id):
     if reviewer_session(text):
         return 2 if report.search(opening(text)) else 0
     return 2 if report.search(text) else 1
+
+
+def codex_prompt_fingerprint(prompt):
+    normalized = prompt.strip().replace("\r\n", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else ""
+
+
+def codex_opening(path, *, meta_only=False):
+    """Return root session metadata and the first actual user prompt, before any model reply."""
+    meta = {}
+    if pm_sessions is None:
+        return meta, ""
+    try:
+        with Path(path).open("rb") as stream:
+            remaining = 8 << 20
+            while remaining > 0:
+                line = stream.readline(remaining)
+                if not line:
+                    break
+                remaining -= len(line)
+                try:
+                    row = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                kind = row.get("type")
+                payload = row.get("payload")
+                if not isinstance(payload, dict):
+                    payload = {}
+                if kind == "session_meta":
+                    source = payload.get("source")
+                    if (payload.get("forked_from_id") or source == "subagent"
+                            or (isinstance(source, dict) and "subagent" in source)):
+                        return {}, ""
+                    meta = {"id": payload.get("id") or payload.get("session_id"), "cwd": payload.get("cwd"),
+                            "timestamp": payload.get("timestamp") or row.get("timestamp")}
+                    if meta_only:
+                        break
+                    continue
+                elif kind == "response_item":
+                    if payload.get("role") == "assistant" or payload.get("type") in (
+                        "reasoning", "function_call", "custom_tool_call", "local_shell_call"
+                    ):
+                        break
+                    if payload.get("role") != "user":
+                        continue
+                    content = payload.get("content")
+                elif kind == "event_msg" and payload.get("type") == "user_message":
+                    content = payload.get("message") or payload.get("content")
+                elif kind == "message" and row.get("role", "user") == "user":
+                    content = row.get("text")
+                else:
+                    continue
+                prompt = pm_sessions._codex_message_text(content, filter_user_boilerplate=True)
+                if prompt:
+                    return meta, prompt
+    except OSError:
+        pass
+    return meta, ""
 
 
 def first_cwd(path):

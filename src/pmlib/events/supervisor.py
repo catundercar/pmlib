@@ -14,13 +14,24 @@ import os
 from pathlib import Path
 import re
 import signal
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
+from ..agents.base import HOOKED_KINDS
+from ..agents.trust import safe_workspace_dir
 from ..agents.turn_adapters import adapter_for
 from ..context import Context
 from ..home import project_slug
 from ..messaging.address import Endpoint, LogicalAddress, parse_legacy_endpoint, safe_endpoint_uid
-from ..messaging.envelope import P2_RESUME, P4_BATCH, Envelope, new_env_id
+from ..messaging.envelope import (
+    P2_RESUME,
+    P4_BATCH,
+    Envelope,
+    extract_env_ids,
+    is_slash_command,
+    new_env_id,
+    strip_internal_protocol,
+    uses_user_anchor,
+)
 from ..messaging.mailbox import MailboxItem, MailboxStore
 from ..messaging.principal import Principal
 from ..messaging.router import (
@@ -30,13 +41,15 @@ from ..messaging.router import (
     Router,
     RoutingSnapshot,
 )
-from ..messaging.transport import AsyncDeliverHandle, DeliverOutcome
+from ..messaging.transport import PM_SEND_TIMEOUT_S, AsyncDeliverHandle, DeliverOutcome
 from ..messaging.transports.local_hc import LocalHcTransport
 from ..messaging.transports.remote_hc import RemoteHcTransport
-from ..messaging.typist import close_if_no_reply, transport_for, typed_meta
+from ..messaging.typist import close_if_no_reply, now_ms_of, transport_for, typed_meta
 from ..osutil import clip, unfailing
 from ..procs import supervisor_env
+from ..project import dormancy as dormancy_mod
 from ..project.conversation import Conversation
+from ..project.operations import seat_snapshot
 from ..project.project import ProjectRegistry
 from ..project.turn_reducer import (
     ACTIVE_TURN_PHASES,
@@ -53,20 +66,57 @@ from ..project.turn_reducer import (
     turn_config_from_dict,
 )
 from ..project.turn_state import TurnTracker
-from ..terminals.screen import classify_stuck_screen, known_prompt_action
+from ..project.rotation import Rotation
+from ..project.rotation_marker import waiting as rotation_waiting
+from ..store import project_folders, registration_slug
+from ..terminals.screen import (
+    BLOCKING_PROMPT_KINDS,
+    NON_DIALOG_ERROR_KINDS,
+    classify_stuck_screen,
+    composer_box_state,
+    composer_input_text,
+    is_non_dialog_api_error_screen,
+    known_prompt_action,
+    screen_has_unsubmitted_input,
+)
 from .deliver import Delivery
 
-HEARTBEAT_STALE_MS = 10_000
 HEARTBEAT_INTERVAL_S = 3.0
 _BG_SHELL_MSG_RE = re.compile(r"(?:(\d+)\s+)?shells?\s+still\s+running\b", re.I)
+# {(beat_path_str, pid): (st_ino, st_size, last_touch_s)}
+_HEARTBEAT_CACHE: dict[tuple[str, int], tuple[int, int, float]] = {}
+_HEARTBEAT_CACHE_MAX = 128
 
 
-def touch_heartbeat(beat_path: Path, now_s: float, *, pid: int | None = None) -> None:
-    """Update `pm-turn.beat` mtime (and pid metadata if missing/changed) without rewriting large files."""
-    beat_path.parent.mkdir(parents=True, exist_ok=True)
+def touch_heartbeat(
+    beat_path: Path,
+    now_s: float,
+    *,
+    pid: int | None = None,
+    min_interval_s: float = 0.0,
+) -> None:
+    """Update `pm-turn.beat` mtime (and pid metadata if missing/changed) without rewriting large files.
+
+    When `min_interval_s > 0`, skips redundant `os.utime()`/reads if this PID already touched the same
+    inode within `min_interval_s` seconds, avoiding unnecessary FSEvents churn on frequent ticks.
+    """
     cur_pid = int(pid if pid is not None else os.getpid())
-    need_write = not beat_path.is_file()
-    if not need_write:
+    key = (str(beat_path), cur_pid)
+    try:
+        st = beat_path.stat()
+    except OSError:
+        st = None
+
+    cached = _HEARTBEAT_CACHE.get(key)
+    same_file = st is not None and cached is not None and cached[0] == st.st_ino and cached[1] == st.st_size
+    if same_file and min_interval_s > 0.0:
+        elapsed = now_s - cached[2]
+        if 0.0 <= elapsed < min_interval_s:
+            return
+
+    beat_path.parent.mkdir(parents=True, exist_ok=True)
+    need_write = st is None
+    if not need_write and not same_file:
         try:
             raw = json.loads(beat_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or raw.get("pid") != cur_pid:
@@ -81,6 +131,13 @@ def touch_heartbeat(beat_path: Path, now_s: float, *, pid: int | None = None) ->
             )
     with contextlib.suppress(OSError):
         os.utime(beat_path, (now_s, now_s))
+    try:
+        st_after = beat_path.stat()
+        if key not in _HEARTBEAT_CACHE and len(_HEARTBEAT_CACHE) >= _HEARTBEAT_CACHE_MAX:
+            _HEARTBEAT_CACHE.pop(next(iter(_HEARTBEAT_CACHE)))
+        _HEARTBEAT_CACHE[key] = (st_after.st_ino, st_after.st_size, now_s)
+    except OSError:
+        _HEARTBEAT_CACHE.pop(key, None)
 
 
 def heartbeat_age_ms(beat_path: Path, now_ms: int) -> int | None:
@@ -178,6 +235,8 @@ def _incident_reason_text(ctx: Context, inc: Mapping[str, Any]) -> str:
         "submitted_timeout": tr("submitted prompt did not start turn", "消息发出后未开始执行"),
         "exited": tr("coordinator process exited", "协调者进程已退出"),
         "offline": tr("coordinator session went offline", "协调者会话离线"),
+        "api_error": tr("API request failed", "API 请求出错"),
+        "quota": tr("API quota or rate limit reached", "触发模型配额或限流"),
     }
     if reason in mapping:
         return mapping[reason]
@@ -239,12 +298,15 @@ def _format_continue_prompt(
     if tracker.files.pm_mailbox.is_dir():
         unanswered = tracker.pm_mailbox.unanswered_user_items()
         if unanswered:
-            summary = clip(str((unanswered[-1].envelope.body or {}).get("text") or "").strip(), 120)
+            raw_u = str((unanswered[-1].envelope.body or {}).get("text") or "").strip()
+            summary = clip(strip_internal_protocol(raw_u) or raw_u, 120)
     if not summary and tracker.repo:
         for ev in reversed(Conversation(ctx, tracker.repo).events()):
             if ev.get("type") == "user" and str(ev.get("text") or "").strip():
-                summary = clip(str(ev["text"]).strip(), 120)
-                break
+                cleaned_u = strip_internal_protocol(str(ev["text"]))
+                if cleaned_u:
+                    summary = clip(cleaned_u, 120)
+                    break
     summary_en = summary or "(recent user message)"
     summary_zh = summary or "（最近一条用户消息）"
 
@@ -299,6 +361,186 @@ def _stale_batch_reason(ctx: Context, repo: str, item: MailboxItem) -> str:
     return ""
 
 
+_COMPOSER_CLEAR_COOLDOWN_MS = 3_000
+
+
+def _last_turn_refill_candidate(state: Mapping[str, Any] | None) -> tuple[bool, int]:
+    """True + `turn_seq` when the last turn ended with zero steps (`interrupted`/`errored`/`silent`),
+    the exact condition under which Claude Code / Codex auto-refills the failed prompt back into the composer."""
+    if not isinstance(state, Mapping):
+        return False, 0
+    lt = state.get("last_turn")
+    if not isinstance(lt, Mapping):
+        return False, 0
+    seq = int(lt.get("seq") or 0)
+    if seq <= 0:
+        return False, 0
+    outcome = str(lt.get("outcome") or "").strip().lower()
+    steps = int(lt.get("steps") or 0)
+    cause = str(lt.get("cause") or "").strip().lower()
+    if steps == 0 and outcome in ("interrupted", "errored", "silent") and cause in ("user", "deliver", "recovery", ""):
+        return True, seq
+    return False, seq
+
+
+def _composer_clear_keys(ep: Endpoint | None, info: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Safe key sequence to clear a stale auto-refilled composer draft across Claude / Codex / Agy / Pi.
+
+    Claude Code and Codex TUIs clear a multi-line composer atomically on a single `ctrl+c` (without exiting,
+    which requires a second `ctrl+c` on an empty buffer). For `agy`, `pi`, or any terminal that does not report
+    status, never send `ctrl+c` (which could terminate the process); use readline `ctrl+e`, `ctrl+u` instead.
+    """
+    kind = ((ep.agent_kind if ep is not None else "") or "").strip().lower()
+    _, a_state, _, _, _, reported = _status_parts(info)
+    if kind in ("claude", "codex") and reported and a_state in ("idle", "done", "error"):
+        return ("ctrl+c",)
+    return ("ctrl+e", "ctrl+u")
+
+
+def _unsubmitted_input_state(
+    ctx: Context,
+    mailbox: MailboxStore,
+    ep: Endpoint | None,
+    info: Mapping[str, Any] | None,
+    *,
+    term: str = "",
+    state: Mapping[str, Any] | None = None,
+) -> tuple[str, list[MailboxItem], tuple[bool, int]]:
+    """Classify the terminal composer state into:
+      - `"unconsumed_prompt"`: our own `typed` (never consumed) `chat.user` sits unsubmitted in the composer.
+      - `"stale_refill"`: an already-consumed/archived `#env_...` (or zero-output refilled prompt) sits in the composer.
+      - `"draft"` / `"input_text"`: a genuine human-typed draft sits in the composer.
+      - `""`: the composer appears clean.
+
+    Returns `(composer_state, unconsumed_users, (last_turn_refill, last_turn_seq))`.
+    """
+    unconsumed_users = [
+        it for it in mailbox.active_items(("typed",))
+        if it.envelope.kind == "chat.user"
+        and (ep is None or not it.target_endpoint_uid or it.target_endpoint_uid == ep.uid)
+    ]
+    unconsumed_ids = {it.envelope.env_id for it in unconsumed_users}
+    has_draft = isinstance(info, Mapping) and bool(info.get("has_draft") or info.get("draft"))
+    refill_flag, refill_seq = _last_turn_refill_candidate(state)
+    screen = ""
+    if term:
+        with contextlib.suppress(Exception):
+            screen = ctx.hc.read(term) or ""
+    env_ids = [it.envelope.env_id for it in unconsumed_users]
+    snippets: list[str] = []
+    for it in unconsumed_users:
+        body = it.envelope.body if isinstance(it.envelope.body, Mapping) else {}
+        raw_txt = str(body.get("text") or "").strip()
+        if raw_txt:
+            first_line = raw_txt.splitlines()[0].strip()
+            if first_line:
+                snippets.append(first_line[:80])
+    screen_state = screen_has_unsubmitted_input(screen, env_ids=env_ids, prompt_snippets=snippets)
+    if screen_state == "env_anchor":
+        composer_txt = composer_input_text(screen) or screen
+        seen_ids = set(extract_env_ids(composer_txt))
+        if seen_ids & unconsumed_ids:
+            return "unconsumed_prompt", unconsumed_users, (refill_flag, refill_seq)
+        # All `#env_...` anchors in the composer belong to already-consumed/prior turns: TUI auto-refill draft!
+        return "stale_refill", unconsumed_users, (refill_flag, refill_seq)
+    if screen_state == "pending_prompt":
+        return "unconsumed_prompt", unconsumed_users, (refill_flag, refill_seq)
+    if has_draft:
+        return "draft", unconsumed_users, (refill_flag, refill_seq)
+    if screen_state == "input_text":
+        if refill_flag:
+            return "stale_refill", unconsumed_users, (refill_flag, refill_seq)
+        return "input_text", unconsumed_users, (refill_flag, refill_seq)
+    found_prompt, box_text = composer_box_state(screen)
+    if found_prompt and not box_text:
+        return "empty", unconsumed_users, (refill_flag, refill_seq)
+    return "", unconsumed_users, (refill_flag, refill_seq)
+
+
+def probe_pty_and_proc_signals(
+    ctx: Context,
+    *,
+    term: str,
+    info: Mapping[str, Any] | None,
+    adapter: Any,
+    turn: Mapping[str, Any],
+    cfg: TurnConfig,
+    now_ms: int,
+    sc_state: dict[str, Any],
+    pr_state: dict[str, Any],
+    emit: Callable[[dict[str, Any]], Any],
+    allow_screen: bool = True,
+    allow_proc: bool = True,
+    proc_phases: tuple[str, ...] = ("tool",),
+    a_state: str = "",
+) -> bool:
+    """Throttled PTY screen and process activity probe shared by `ProjectSupervisor` and `StallWatcher`."""
+    phase = str(turn.get("phase") or "idle")
+    health = str(turn.get("health") or "ok")
+    cur_turn_id = str(turn.get("id") or "")
+    started_ms = int(turn.get("started_ms") or 0)
+    phase_since_ms = int(turn.get("phase_since_ms") or started_ms)
+    step_ev = (turn.get("evidence") or {}).get("step") or {}
+    step_quiet_ms = max(0, now_ms - max(started_ms, int(step_ev.get("last_ms") or 0)))
+    phase_age_ms = max(0, now_ms - phase_since_ms)
+
+    appended = False
+    screen_interval_ms = 0
+    if phase in ACTIVE_TURN_PHASES:
+        if health == "suspect" or (phase == "submitted" and phase_age_ms >= cfg.submitted_suspect_ms):
+            screen_interval_ms = 1_000
+        elif phase == "generating" and step_quiet_ms >= cfg.generating_pty_probe_after_ms:
+            screen_interval_ms = cfg.generating_pty_probe_interval_ms
+        elif (phase == "tool" and phase_age_ms >= cfg.tool_soft_ms) or phase == "waiting_upstream":
+            screen_interval_ms = 5_000
+
+    if allow_screen and screen_interval_ms > 0 and term and (now_ms - int(sc_state["last_ms"])) >= screen_interval_ms:
+        sc_state["last_ms"] = now_ms
+        screen_text = ctx.hc.read(term)
+        if isinstance(screen_text, str):
+            digest = hashlib.sha256(screen_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+            hint = adapter.screen_hint(screen_text)
+            dialog_kind = ""
+            if phase == "submitted" or health == "suspect":
+                dk = str(classify_stuck_screen(screen_text).get("kind") or "")
+                if dk in BLOCKING_PROMPT_KINDS:
+                    dialog_kind = dk
+            first_for_turn = sc_state["turn_id"] != cur_turn_id
+            changed = first_for_turn or (digest != sc_state["digest"])
+            should_emit = (
+                first_for_turn or changed or (changed != sc_state["changed"])
+                or (hint != sc_state["hint"]) or (dialog_kind != sc_state["dialog"])
+            )
+            sc_state.update(turn_id=cur_turn_id, digest=digest, changed=changed, hint=hint, dialog=dialog_kind)
+            if should_emit:
+                emit({"src": "probe:pty", "kind": "pty_probe", "t": now_ms,
+                      "changed": changed, "digest": digest, "hint": hint, "dialog_kind": dialog_kind})
+                appended = True
+
+    need_proc = allow_proc and info is not None and (
+        phase in proc_phases or (a_state == "working" and (phase == "idle" or bool(step_ev.get("ended"))))
+    )
+    if need_proc and (now_ms - int(pr_state["last_ms"])) >= 5_000:
+        pr_state["last_ms"] = now_ms
+        info_dict = dict(info)
+        probe_fn = getattr(ctx.procs, "probe_process_activity", None)
+        if callable(probe_fn):
+            fg_stat, bg_cmds = probe_fn(info_dict)
+        else:
+            fg_stat = ctx.procs.foreground_tool_stat(info_dict)
+            bg_cmds = ctx.procs.background_work(info_dict)
+        tool_pid = int(fg_stat.get("tool_pid") or 0)
+        cmd = str(fg_stat.get("cmd") or "")
+        cpu_ms = int(fg_stat.get("cpu_ms") or 0)
+        sig = (tool_pid, cmd, cpu_ms, tuple(bg_cmds))
+        if sig != pr_state["sig"]:
+            pr_state["sig"] = sig
+            emit({"src": "probe:proc", "kind": "proc_probe", "t": now_ms,
+                  "tool_pid": tool_pid, "cmd": cmd, "cpu_ms": cpu_ms, "bg_commands": list(bg_cmds)})
+            appended = True
+    return appended
+
+
 class ProjectSupervisor:
     """Co-located per-project observation sampler, heartbeater, journal reducer, and recovery executor (§3.2-3.6)."""
 
@@ -320,15 +562,11 @@ class ProjectSupervisor:
         self._last_hc_sig: tuple[Any, ...] | None = None
         self._transcript_path: str = ""
         self._transcript_offset: int = 0
-        self._last_screen_probe_ms: int = 0
-        self._last_screen_turn_id: str = ""
-        self._last_screen_digest: str | None = None
-        self._last_screen_changed: bool | None = None
-        self._last_screen_hint: str = ""
-        self._last_screen_dialog: str = ""
-        self._last_proc_probe_ms: int = 0
-        self._last_proc_sig: tuple[Any, ...] | None = None
+        self._screen_probe: dict[str, Any] = {"last_ms": 0, "turn_id": "", "digest": None, "changed": None, "hint": "", "dialog": ""}
+        self._proc_probe: dict[str, Any] = {"last_ms": 0, "sig": None}
         self._last_incident_sig: tuple[Any, ...] | None = None
+        self._open_incident: dict[str, Any] | None = None
+        self._reconciled_dangling_incidents: bool = False
         self._logged_stall_turn_seq: int = 0
 
     def _transport_for(self, endpoint: Endpoint) -> Any:
@@ -336,21 +574,50 @@ class ProjectSupervisor:
             return self._transport
         return transport_for(self.ctx, endpoint)
 
-    def _sync_incident_row(self, state: Mapping[str, Any]) -> None:
-        inc = state.get("incident")
-        if not isinstance(inc, Mapping) or not inc.get("key"):
-            return
-        sig = (
-            str(inc.get("key") or ""),
-            str(inc.get("class") or ""),
-            str(inc.get("status") or ""),
-            int(inc.get("stage") or 0),
-            str(inc.get("step_name") or ""),
-            bool(inc.get("folded")),
-        )
-        if sig == self._last_incident_sig:
-            return
-        self._last_incident_sig = sig
+    def _pm_trust_dir(self, rec: Mapping[str, Any]) -> str:
+        folders = project_folders(rec)
+        candidates: list[Any] = [
+            rec.get("repo"),
+            folders[0]["path"] if folders else None,
+            self.repo,
+        ]
+        if "folders" in rec and not folders:
+            slug = registration_slug(rec) or self.slug
+            if slug:
+                candidates.append(self.ctx.home.project(slug).root)
+        for cand in candidates:
+            safe = safe_workspace_dir(cand)
+            if safe:
+                return safe
+        return ""
+
+    def _pm_agent_kind(
+        self,
+        rec: Mapping[str, Any],
+        info: Mapping[str, Any] | None,
+        ep: Endpoint | None,
+    ) -> str:
+        def _norm(raw: Any) -> str:
+            val = str(raw or "").strip().lower()
+            if val == "antigravity":
+                return "agy"
+            if val == "claude-code":
+                return "claude"
+            return val
+
+        if isinstance(info, Mapping) and getattr(self.ctx, "agents", None) is not None:
+            live_kind = _norm(self.ctx.agents.terminal_kind(info))
+            if live_kind:
+                return live_kind
+        slug = registration_slug(rec) or self.slug
+        if slug:
+            seat = seat_snapshot(self.ctx, slug, rec)
+            seat_kind = _norm(seat.get("kind"))
+            if seat_kind:
+                return seat_kind
+        return _norm((ep.agent_kind if ep is not None else "") or rec.get("agent"))
+
+    def _record_incident_row(self, state: Mapping[str, Any], inc: Mapping[str, Any]) -> None:
         if not self.repo:
             return
         ep = record_endpoint({"session": state.get("session")}) if isinstance(state.get("session"), Mapping) else None
@@ -373,6 +640,69 @@ class ProjectSupervisor:
             suggested_profile=str(inc.get("suggested_profile") or ""),
             text=_format_incident_text(self.ctx, inc),
         )
+
+    def _reconcile_dangling_incidents(self, state: Mapping[str, Any]) -> None:
+        """Close any pre-existing open/recovering `pm-incident` rows in `conversation.jsonl` once the
+        coordinator is healthy idle with no active incident (e.g. left behind after a crash or older code)."""
+        if self._reconciled_dangling_incidents or not self.repo:
+            return
+        turn = state.get("turn") if isinstance(state.get("turn"), Mapping) else {}
+        inc = state.get("incident")
+        has_active_inc = isinstance(inc, Mapping) and str(inc.get("status") or "") in ("open", "recovering")
+        if str(turn.get("phase") or "idle") != "idle" or str(turn.get("health") or "ok") != "ok" or has_active_inc:
+            return
+        self._reconciled_dangling_incidents = True
+        latest_by_key: dict[str, Mapping[str, Any]] = {}
+        for ev in Conversation(self.ctx, self.repo).events():
+            if not isinstance(ev, Mapping):
+                continue
+            if ev.get("type") != "event" or (ev.get("source") != "pm-incident" and not ev.get("incident_id")):
+                continue
+            k = str(ev.get("key") or ev.get("incident_id") or "").strip()
+            if k:
+                latest_by_key[k] = ev
+        for k, ev in latest_by_key.items():
+            if str(ev.get("status") or "open") not in ("open", "recovering"):
+                continue
+            closed = {
+                "key": k,
+                "id": str(ev.get("incident_id") or ""),
+                "class": str(ev.get("incident_class") or ev.get("class") or "W2"),
+                "status": "resolved",
+                "stage": int(ev.get("stage") or 0),
+                "step_name": str(ev.get("step") or ""),
+                "folded": True,
+                "reason": str(ev.get("reason") or ""),
+                "error": str(ev.get("error") or ""),
+                "suggested_profile": str(ev.get("suggested_profile") or ""),
+            }
+            self._record_incident_row(state, closed)
+
+    def _sync_incident_row(self, state: Mapping[str, Any]) -> None:
+        inc = state.get("incident")
+        cur_key = str(inc.get("key") or "") if isinstance(inc, Mapping) else ""
+        if self._open_incident is not None and cur_key != str(self._open_incident.get("key") or ""):
+            closed = {**self._open_incident, "status": "resolved", "folded": True}
+            self._record_incident_row(state, closed)
+            self._open_incident = None
+            self._last_incident_sig = None
+        self._reconcile_dangling_incidents(state)
+        if not isinstance(inc, Mapping) or not cur_key:
+            return
+        status = str(inc.get("status") or "open")
+        sig = (
+            cur_key,
+            str(inc.get("class") or ""),
+            status,
+            int(inc.get("stage") or 0),
+            str(inc.get("step_name") or ""),
+            bool(inc.get("folded")),
+        )
+        if sig == self._last_incident_sig:
+            return
+        self._last_incident_sig = sig
+        self._record_incident_row(state, inc)
+        self._open_incident = dict(inc) if status in ("open", "recovering") else None
 
     def _emit_incident_alert(self, inc_or_act: Mapping[str, Any], now_ms: int, detail: str = "") -> None:
         alert = {
@@ -556,7 +886,25 @@ class ProjectSupervisor:
             stage = int(act.get("stage") or 0)
 
             if cls == "W3":
+                screen = self.ctx.hc.read(term) if term else ""
                 if action == "notify_user" or act.get("auto") == "off":
+                    api_err = is_non_dialog_api_error_screen(screen) if screen else None
+                    if api_err is not None:
+                        self.tracker.append_observation(
+                            {
+                                "src": "supervisor",
+                                "kind": "recovery_result",
+                                "t": now_ms,
+                                "class": "W3",
+                                "stage": stage,
+                                "action": "notify_user",
+                                "outcome": "api_error",
+                                "error_kind": api_err["kind"],
+                                "detail": api_err["summary"],
+                            },
+                            reduce_now=True,
+                        )
+                        continue
                     self.tracker.append_observation(
                         {
                             "src": "supervisor",
@@ -572,12 +920,25 @@ class ProjectSupervisor:
                     )
                     self._emit_incident_alert(act, now_ms, detail=str(act.get("dialog_kind") or "blocked"))
                     continue
-                screen = self.ctx.hc.read(term) if term else ""
-                pkind, keys = known_prompt_action(screen, allow_trust=bool(act.get("allow_trust", True))) if screen else (None, None)
+                trust_dir = self._pm_trust_dir(rec)
+                agent_kind = self._pm_agent_kind(rec, info, ep)
+                pkind, keys = (
+                    known_prompt_action(
+                        screen,
+                        allow_trust=bool(act.get("allow_trust", True) and trust_dir),
+                        trust_dir=trust_dir or None,
+                        agent_kind=agent_kind,
+                        require_trust_dir=True,
+                    )
+                    if screen
+                    else (None, None)
+                )
                 if keys and ep is not None and transport is not None:
                     if not mailbox.acquire_typist_lease(ep.uid, owner_pid, ttl_ms=10_000, now_ms=now_ms, owner=self._lease_owner):
                         continue
                     try:
+                        if self.ctx.hc.read(term) != screen:
+                            continue
                         ok = bool(transport.unblock_prompt(ep, keys))
                     finally:
                         mailbox.release_typist_lease(ep.uid, owner_pid, owner=self._lease_owner)
@@ -595,6 +956,23 @@ class ProjectSupervisor:
                         reduce_now=True,
                     )
                 else:
+                    api_err = is_non_dialog_api_error_screen(screen) if screen else None
+                    if api_err is not None:
+                        self.tracker.append_observation(
+                            {
+                                "src": "supervisor",
+                                "kind": "recovery_result",
+                                "t": now_ms,
+                                "class": "W3",
+                                "stage": stage,
+                                "action": action,
+                                "outcome": "api_error",
+                                "error_kind": api_err["kind"],
+                                "detail": api_err["summary"],
+                            },
+                            reduce_now=True,
+                        )
+                        continue
                     dk = str(act.get("dialog_kind") or (classify_stuck_screen(screen).get("kind") if screen else "unknown"))
                     self.tracker.append_observation(
                         {
@@ -640,14 +1018,30 @@ class ProjectSupervisor:
             if action == "classify_screen":
                 screen = self.ctx.hc.read(term) if term else ""
                 classified = classify_stuck_screen(screen) if screen else {"kind": "unknown", "summary": ""}
-                pkind, _ = known_prompt_action(screen, allow_trust=bool(cfg.recovery_allow_trust)) if screen else (None, None)
+                trust_dir = self._pm_trust_dir(rec)
+                agent_kind = self._pm_agent_kind(rec, info, ep)
+                pkind, _ = (
+                    known_prompt_action(
+                        screen,
+                        allow_trust=bool(cfg.recovery_allow_trust and trust_dir),
+                        trust_dir=trust_dir or None,
+                        agent_kind=agent_kind,
+                        require_trust_dir=True,
+                    )
+                    if screen
+                    else (None, None)
+                )
                 dk = str(classified.get("kind") or "unknown")
                 has_draft = isinstance(info, Mapping) and bool(info.get("has_draft") or info.get("draft"))
-                if dk != "unknown" or pkind:
+                if pkind or dk in BLOCKING_PROMPT_KINDS:
                     res_obs["outcome"] = "dialog"
                     res_obs["dialog_kind"] = str(pkind or dk)
                     res_obs["detail"] = str(classified.get("summary") or "")
-                elif cls == "W6" and has_draft:
+                elif dk in NON_DIALOG_ERROR_KINDS and is_non_dialog_api_error_screen(screen) is not None:
+                    res_obs["outcome"] = "api_error"
+                    res_obs["error_kind"] = dk
+                    res_obs["detail"] = str(classified.get("summary") or "")
+                elif cls in ("W5", "W6") and has_draft:
                     res_obs["outcome"] = "draft"
                     res_obs["detail"] = "unsent_draft"
                 else:
@@ -688,11 +1082,15 @@ class ProjectSupervisor:
                     if not mailbox.acquire_typist_lease(ep.uid, owner_pid, ttl_ms=10_000, now_ms=now_ms, owner=self._lease_owner):
                         continue
                     try:
+                        # A prompt that never started may sit in a terminal left cooked under the agent, where
+                        # Enter only adds a newline: restore raw mode first (no-op when the terminal is fine).
+                        healer = getattr(transport, "heal_tty", None)
+                        healed = healer(ep) if callable(healer) else ""
                         ok = bool(transport.unblock_prompt(ep, ["enter"]))
                     finally:
                         mailbox.release_typist_lease(ep.uid, owner_pid, owner=self._lease_owner)
                     res_obs["outcome"] = "sent" if ok else "failed"
-                    res_obs["detail"] = "enter"
+                    res_obs["detail"] = "tty_raw_restored+enter" if healed == "healed" else "enter"
                 else:
                     res_obs["outcome"] = "endpoint_gone"
 
@@ -711,40 +1109,78 @@ class ProjectSupervisor:
                         res_obs["outcome"] = "failed"
                         res_obs["detail"] = "no_pending_batch"
                 else:
-                    prompt_text = _format_continue_prompt(self.ctx, self.tracker, act, cfg)
-                    env = Envelope(
-                        env_id=new_env_id(now_ms),
-                        idempotency_key=f"resume:{inc_id}:{stage}",
-                        schema_version=1,
-                        created_ms=now_ms,
-                        kind="cmd.resume_turn",
-                        sender=Principal.supervisor(self.slug),
-                        recipient=LogicalAddress.pm(self.slug),
-                        project=self.slug,
-                        cause={
-                            "kind": "recovery",
-                            "original_cause": cause_kind,
-                            "msg_ids": list(act.get("msg_ids") or []),
-                            "incident_id": inc_id,
-                        },
-                        priority=P2_RESUME,
-                        body={
-                            "text": prompt_text,
-                            "original_cause": cause_kind,
-                            "msg_ids": list(act.get("msg_ids") or []),
-                        },
-                        require_reply=True,
+                    act_mids = {str(m) for m in (act.get("msg_ids") or []) if m}
+                    already_queued_user = bool(act_mids) and any(
+                        it.envelope.kind == "chat.user"
+                        and str((it.envelope.body or {}).get("msg_id") or "") in act_mids
+                        and (ep is None or not it.target_endpoint_uid or it.target_endpoint_uid == ep.uid)
+                        for it in mailbox.active_items(("accepted",))
                     )
-                    mailbox.enqueue(
-                        env,
-                        initial_state="accepted",
-                        now_ms=now_ms,
-                        target_endpoint_uid=ep.uid if ep is not None else "",
-                        endpoint_epoch=int(ep.epoch or 1) if ep is not None else 1,
+                    input_state, _, _ = _unsubmitted_input_state(
+                        self.ctx, mailbox, ep, info, term=term, state=state,
                     )
-                    self.tracker.sync_mailbox_projection(now_ms)
-                    res_obs["outcome"] = "queued"
-                    res_obs["detail"] = env.env_id
+                    if already_queued_user:
+                        res_obs["outcome"] = "queued"
+                        res_obs["detail"] = "user_already_queued"
+                    elif input_state == "unconsumed_prompt" and ep is not None and transport is not None:
+                        # Our own unconsumed user prompt is still sitting in the composer: submit it cleanly
+                        # with Enter instead of gluing `[from pm.py supervisor ...]` onto its tail.
+                        if not mailbox.acquire_typist_lease(ep.uid, owner_pid, ttl_ms=10_000, now_ms=now_ms, owner=self._lease_owner):
+                            continue
+                        try:
+                            healer = getattr(transport, "heal_tty", None)
+                            healed = healer(ep) if callable(healer) else ""
+                            ok = bool(transport.unblock_prompt(ep, ["enter"]))
+                        finally:
+                            mailbox.release_typist_lease(ep.uid, owner_pid, owner=self._lease_owner)
+                        res_obs["outcome"] = "sent" if ok else "failed"
+                        res_obs["detail"] = (
+                            "tty_raw_restored+unsubmitted_input_enter"
+                            if healed == "healed"
+                            else "unsubmitted_input_enter"
+                        )
+                    elif input_state in ("draft", "input_text", "unconsumed_prompt"):
+                        # Human draft or unrecognized unsubmitted text sits in the terminal composer: never concatenate
+                        # `[from pm.py supervisor ...]` onto it; defer in `waiting_draft`.
+                        res_obs["outcome"] = "draft"
+                        res_obs["detail"] = "unsent_draft" if input_state == "draft" else "unsubmitted_input_text"
+                    else:
+                        # Clean composer OR stale TUI auto-refill (EndpointDriver clears the stale refill atomically
+                        # under typist.lock immediately before typing `cmd.resume_turn`).
+                        prompt_text = _format_continue_prompt(self.ctx, self.tracker, act, cfg)
+                        env = Envelope(
+                            env_id=new_env_id(now_ms),
+                            idempotency_key=f"resume:{inc_id}:{stage}",
+                            schema_version=1,
+                            created_ms=now_ms,
+                            kind="cmd.resume_turn",
+                            sender=Principal.supervisor(self.slug),
+                            recipient=LogicalAddress.pm(self.slug),
+                            project=self.slug,
+                            cause={
+                                "kind": "recovery",
+                                "original_cause": cause_kind,
+                                "msg_ids": list(act.get("msg_ids") or []),
+                                "incident_id": inc_id,
+                            },
+                            priority=P2_RESUME,
+                            body={
+                                "text": prompt_text,
+                                "original_cause": cause_kind,
+                                "msg_ids": list(act.get("msg_ids") or []),
+                            },
+                            require_reply=True,
+                        )
+                        mailbox.enqueue(
+                            env,
+                            initial_state="accepted",
+                            now_ms=now_ms,
+                            target_endpoint_uid=ep.uid if ep is not None else "",
+                            endpoint_epoch=int(ep.epoch or 1) if ep is not None else 1,
+                        )
+                        self.tracker.sync_mailbox_projection(now_ms)
+                        res_obs["outcome"] = "queued"
+                        res_obs["detail"] = env.env_id
 
             elif action in ("restart_seat", "switch_profile"):
                 profile = str(act.get("profile") or "").strip()
@@ -801,7 +1237,11 @@ class ProjectSupervisor:
         observations, touch `pm-turn.beat`, and return `(reduced_state, next_due_seconds)`."""
         now_s = float(self.ctx.clock.time())
         now_ms = int(now_s * 1000)
-        touch_heartbeat(self.tracker.files.pm_turn_beat, now_s)
+        touch_heartbeat(
+            self.tracker.files.pm_turn_beat,
+            now_s,
+            min_interval_s=HEARTBEAT_INTERVAL_S * 0.8,
+        )
 
         ep = _endpoint_with_live(rec, info)
         term = ep.hc_target if ep is not None else str(rec.get("terminal") or "")
@@ -809,7 +1249,7 @@ class ProjectSupervisor:
         fg_pid = ep.fg_pid if ep is not None else None
         agent_kind = (ep.agent_kind if ep is not None else "") or str(rec.get("agent") or "").strip().lower()
 
-        seat_starting = self.tracker.files.next_session.is_file()
+        seat_starting = rotation_waiting(self.tracker.files, self.ctx.clock.time())
         has_unanswered = bool(
             t_state in ("exited", "finished", "removed", "offline")
             and self.tracker.files.pm_mailbox.is_dir()
@@ -829,13 +1269,23 @@ class ProjectSupervisor:
             has_unanswered,
         )
         if hc_sig != self._last_hc_sig:
+            obs_status = a_state
+            obs_status_msg = s_msg
+            if t_state == "live" and a_state == "blocked" and term:
+                blocked_screen = ""
+                with contextlib.suppress(Exception):
+                    blocked_screen = self.ctx.hc.read(term) or ""
+                api_err = is_non_dialog_api_error_screen(blocked_screen) if blocked_screen else None
+                if api_err is not None:
+                    obs_status = "error"
+                    obs_status_msg = api_err["summary"] or s_msg
             obs_hc: dict[str, Any] = {
                 "src": "supervisor",
                 "kind": "hc_state",
                 "t": now_ms,
                 "state": t_state,
-                "status": a_state,
-                "status_msg": s_msg,
+                "status": obs_status,
+                "status_msg": obs_status_msg,
                 "status_ms": s_ms,
                 "turn": hc_turn,
                 "reported": reported,
@@ -887,96 +1337,13 @@ class ProjectSupervisor:
         turn = state.get("turn") or {}
         phase = str(turn.get("phase") or "idle")
         health = str(turn.get("health") or "ok")
-        cur_turn_id = str(turn.get("id") or "")
-        started_ms = int(turn.get("started_ms") or 0)
-        phase_since_ms = int(turn.get("phase_since_ms") or started_ms)
-        step_ev = (turn.get("evidence") or {}).get("step") or {}
-        last_step_ms = max(started_ms, int(step_ev.get("last_ms") or 0))
-        step_quiet_ms = max(0, now_ms - last_step_ms)
-        phase_age_ms = max(0, now_ms - phase_since_ms)
 
-        appended_probe = False
-        # §3.2 Throttled screen probe: NEVER probe during the first 10s of normal generation.
-        screen_interval_ms = 0
-        if phase in ACTIVE_TURN_PHASES:
-            if health == "suspect" or (phase == "submitted" and phase_age_ms >= cfg.submitted_suspect_ms):
-                screen_interval_ms = 1_000
-            elif phase == "generating" and step_quiet_ms >= cfg.generating_pty_probe_after_ms:
-                screen_interval_ms = cfg.generating_pty_probe_interval_ms
-            elif phase == "tool" and phase_age_ms >= cfg.tool_soft_ms:
-                screen_interval_ms = 5_000
-            elif phase == "waiting_upstream":
-                screen_interval_ms = 5_000
-
-        if screen_interval_ms > 0 and term and (now_ms - self._last_screen_probe_ms) >= screen_interval_ms:
-            self._last_screen_probe_ms = now_ms
-            screen_text = self.ctx.hc.read(term)
-            if isinstance(screen_text, str):
-                digest = hashlib.sha256(screen_text.encode("utf-8", errors="replace")).hexdigest()[:16]
-                hint = adapter.screen_hint(screen_text)
-                dialog_kind = ""
-                if phase == "submitted" or health == "suspect":
-                    classified = classify_stuck_screen(screen_text)
-                    dk = str(classified.get("kind") or "")
-                    if dk and dk != "unknown":
-                        dialog_kind = dk
-                first_for_turn = self._last_screen_turn_id != cur_turn_id
-                changed = first_for_turn or (digest != self._last_screen_digest)
-                should_emit = (
-                    first_for_turn
-                    or changed
-                    or (changed != self._last_screen_changed)
-                    or (hint != self._last_screen_hint)
-                    or (dialog_kind != self._last_screen_dialog)
-                )
-                self._last_screen_turn_id = cur_turn_id
-                self._last_screen_digest = digest
-                self._last_screen_changed = changed
-                self._last_screen_hint = hint
-                self._last_screen_dialog = dialog_kind
-                if should_emit:
-                    self.tracker.append_observation(
-                        {
-                            "src": "probe:pty",
-                            "kind": "pty_probe",
-                            "t": now_ms,
-                            "changed": changed,
-                            "digest": digest,
-                            "hint": hint,
-                            "dialog_kind": dialog_kind,
-                        },
-                        reduce_now=False,
-                    )
-                    appended_probe = True
-
-        # §3.2 Throttled process probe: active `tool` phase or `hc` working after turn closed (T4).
-        need_proc_probe = (
-            phase == "tool"
-            or (a_state == "working" and (phase == "idle" or bool(step_ev.get("ended"))))
+        appended_probe = probe_pty_and_proc_signals(
+            self.ctx, term=term, info=info, adapter=adapter, turn=turn, cfg=cfg, now_ms=now_ms,
+            sc_state=self._screen_probe, pr_state=self._proc_probe,
+            emit=lambda obs: self.tracker.append_observation(obs, reduce_now=False),
+            proc_phases=("tool",), a_state=a_state,
         )
-        if need_proc_probe and (now_ms - self._last_proc_probe_ms) >= 5_000:
-            self._last_proc_probe_ms = now_ms
-            fg_stat = self.ctx.procs.foreground_tool_stat(info)
-            bg_cmds = self.ctx.procs.background_work(info)
-            tool_pid = int(fg_stat.get("tool_pid") or 0)
-            cmd = str(fg_stat.get("cmd") or "")
-            cpu_ms = int(fg_stat.get("cpu_ms") or 0)
-            sig = (tool_pid, cmd, cpu_ms, tuple(bg_cmds))
-            if sig != self._last_proc_sig:
-                self._last_proc_sig = sig
-                self.tracker.append_observation(
-                    {
-                        "src": "probe:proc",
-                        "kind": "proc_probe",
-                        "t": now_ms,
-                        "tool_pid": tool_pid,
-                        "cmd": cmd,
-                        "cpu_ms": cpu_ms,
-                        "bg_commands": list(bg_cmds),
-                    },
-                    reduce_now=False,
-                )
-                appended_probe = True
 
         if appended_probe:
             state, due_actions = self.tracker.sync_journal(tick_now=True, cfg=cfg)
@@ -1038,14 +1405,63 @@ class EndpointDriver:
         self.tracker = TurnTracker(ctx, self.repo or self.slug)
         self._transport = transport
         self._router = router if router is not None else Router()
-        self._active: dict[str, tuple[str, AsyncDeliverHandle, Endpoint, int, int, Any]] = {}
+        self._active: dict[str, tuple[MailboxItem, AsyncDeliverHandle, Endpoint, int, int, Any, dict[str, Any]]] = {}
         # Lease owner token of this driver: unique per driver, so an in-process `deliver_under_typist_lock`
         # (same pid) is still excluded while this driver's send is in flight.
         self._lease_owner = f"{os.getpid()}:driver:{os.urandom(4).hex()}"
+        # Per-endpoint composer-clear tracking so we clear a zero-output TUI auto-refill at most once per turn
+        # and never send consecutive `ctrl+c` keys within `_COMPOSER_CLEAR_COOLDOWN_MS`.
+        self._cleared_refill_seq: dict[str, int] = {}
+        self._last_clear_ms: dict[str, int] = {}
+
+    def _clear_stale_composer_draft(
+        self,
+        ep: Endpoint,
+        transport: Any,
+        info: Mapping[str, Any] | None,
+        *,
+        now_ms: int,
+        refill_seq: int = 0,
+    ) -> bool:
+        """Clear a stale auto-refilled composer draft once per turn, respecting the `ctrl+c` cooldown."""
+        if transport is None:
+            return False
+        keys = _composer_clear_keys(ep, info)
+        if not keys:
+            return False
+        last_ms = int(self._last_clear_ms.get(ep.uid) or 0)
+        if "ctrl+c" in keys and last_ms > 0 and (now_ms - last_ms) < _COMPOSER_CLEAR_COOLDOWN_MS:
+            return False
+        healer = getattr(transport, "heal_tty", None)
+        if callable(healer):
+            healer(ep)
+        ok = bool(transport.unblock_prompt(ep, list(keys)))
+        if ok:
+            self._last_clear_ms[ep.uid] = now_ms
+            if refill_seq > 0:
+                self._cleared_refill_seq[ep.uid] = refill_seq
+        return ok
 
     def has_inflight(self) -> bool:
         """True while an async send started by this driver has not settled (its lease must keep being renewed)."""
         return bool(self._active)
+
+    def cancel_stale_sends(self, current: Endpoint | None) -> bool:
+        """Retire our outstanding hc send before a different session can use its mailbox/lease."""
+        for uid, (pending, handle, old, _, _, _, _) in list(self._active.items()):
+            if current is not None and (uid, old.epoch) == (current.uid, current.epoch):
+                continue
+            handle.cancel()
+            if handle.poll() is None:
+                return False
+            mailbox = self.tracker.pm_mailbox
+            # A result obtained after losing ownership cannot confirm delivery in the replacement session.
+            # Only clear our own unresolved intent: hooks or another typist may already have advanced it.
+            if pending.intent:
+                mailbox.clear_intent(pending.envelope.env_id, expected_intent=pending.intent)
+            self._active.pop(uid)
+            mailbox.release_typist_lease(uid, os.getpid(), owner=self._lease_owner)
+        return True
 
     def _transport_for(self, endpoint: Endpoint) -> Any:
         if self._transport is not None:
@@ -1062,6 +1478,7 @@ class EndpointDriver:
         attempt: int,
         now_ms: int,
         on_typed: Any = None,
+        extra_meta: Mapping[str, Any] | None = None,
     ) -> DeliverOutcome:
         env_id = item.envelope.env_id
         if outcome.status == "typed":
@@ -1088,17 +1505,25 @@ class EndpointDriver:
                 if callable(on_typed) and cur is not None:
                     on_typed(cur, outcome)
                 return outcome
+            final_meta = typed_meta(cur, outcome)
+            if extra_meta:
+                final_meta.update(extra_meta)
             typed_item = mailbox.transition(
                 env_id,
                 "typed",
+                from_states=("accepted",),
                 now_ms=now_ms,
                 attempts=attempt,
                 endpoint_epoch=int(endpoint.epoch or 1),
                 target_endpoint_uid=endpoint.uid,
                 hold_reason="",
                 clear_intent=True,
-                meta=typed_meta(cur, outcome),
+                meta=final_meta,
             )
+            if typed_item.state != "typed":
+                if callable(on_typed):
+                    on_typed(typed_item, outcome)
+                return outcome
             typed_item = close_if_no_reply(mailbox, typed_item, outcome, now_ms)
             obs: dict[str, Any] = {
                 "src": "supervisor",
@@ -1154,13 +1579,16 @@ class EndpointDriver:
                 continue
             pre_turn = int(intent.get("pre_turn") or 0)
             pre_sms = int(intent.get("pre_status_ms") or 0)
-            advanced = (pre_turn > 0 and cur_turn > pre_turn) or (
-                pre_sms > 0 and cur_sms > pre_sms and a_state == "working"
+            # Older mailbox snapshots stored the epoch on the item, before it was included in each intent.
+            intent_epoch = int(intent.get("endpoint_epoch") or item.endpoint_epoch or 0)
+            advanced = intent_uid == endpoint.uid and intent_epoch == endpoint.epoch and (
+                (pre_turn > 0 and cur_turn > pre_turn) or (pre_sms > 0 and cur_sms > pre_sms and a_state == "working")
             )
             if advanced:
                 mailbox.transition(
                     item.envelope.env_id,
                     "typed",
+                    from_states=("accepted",),
                     now_ms=now_ms,
                     attempts=int(intent.get("attempt") or item.next_attempt()),
                     endpoint_epoch=int(endpoint.epoch or 1),
@@ -1171,6 +1599,63 @@ class EndpointDriver:
                 )
             else:
                 mailbox.clear_intent(item.envelope.env_id, now_ms=now_ms)
+
+    def _reap_stale_typed_batches(
+        self,
+        mailbox: MailboxStore,
+        endpoint: Endpoint,
+        state: Mapping[str, Any],
+        *,
+        now_ms: int,
+    ) -> None:
+        """Retire orphaned `typed` `event.batch` items once the coordinator is idle and later turns/batches moved past them."""
+        if not self.repo:
+            return
+        typed_batches = [
+            it for it in mailbox.active_items(("typed",))
+            if it.envelope.kind == "event.batch"
+            and (not it.target_endpoint_uid or it.target_endpoint_uid == endpoint.uid)
+        ]
+        if not typed_batches:
+            return
+        turn_cur = state.get("turn") if isinstance(state.get("turn"), Mapping) else {}
+        phase_cur = str(turn_cur.get("phase") or state.get("phase") or "idle")
+        if phase_cur != "idle" or incident_holds_batch(state):
+            return
+        lt = state.get("last_turn") if isinstance(state.get("last_turn"), Mapping) else {}
+        lt_ended = int(lt.get("ended_ms") or 0)
+        dlv = Delivery(self.ctx, self.repo, settle=0)
+        received_ranges: list[tuple[int, int]] | None = None
+        for item in typed_batches:
+            body = item.envelope.body if isinstance(item.envelope.body, Mapping) else {}
+            b_start, b_end = body.get("start"), body.get("end")
+            if not (
+                isinstance(b_start, int) and not isinstance(b_start, bool)
+                and isinstance(b_end, int) and not isinstance(b_end, bool)
+                and 0 <= b_start < b_end
+            ):
+                continue
+            typed_ms = int(item.typed_ms or item.updated_ms or 0)
+            stale = _stale_batch_reason(self.ctx, self.repo, item)
+            if stale == "events_superseded" and not (
+                lt_ended > typed_ms or (typed_ms > 0 and now_ms - typed_ms >= 30_000)
+            ):
+                stale = ""
+            if not stale and lt_ended > typed_ms:
+                if received_ranges is None:
+                    received_ranges = dlv.received_ranges()
+                if any(r_start >= b_end for r_start, _ in received_ranges):
+                    stale = "superseded_by_later_batch"
+            if not stale:
+                continue
+            mailbox.transition(
+                item.envelope.env_id,
+                "superseded",
+                now_ms=now_ms,
+                hold_reason=stale,
+                clear_intent=True,
+            )
+            dlv.advance_delivered(b_end)
 
     def _check_undelivered_alerts(
         self,
@@ -1236,8 +1721,15 @@ class EndpointDriver:
         ep_snap_override: EndpointSnapshot | None = None,
         on_typed: Any = None,
         on_undelivered_alert: Any = None,
+        passive_piggyback: tuple[int, int, str] | None = None,
     ) -> tuple[DeliverOutcome | None, float | None]:
         """Run one non-blocking single-typist pass on the project's PM endpoint."""
+        rotation_hold = ep_snap_override.rotation_hold if ep_snap_override else ""
+        if ep_snap_override is None:
+            rotation = Rotation(self.ctx, registration_slug(rec) or self.slug, rec.get("repo") or self.repo)
+            rotation_hold = rotation.reconcile()
+            if rotation_hold == "changed":
+                return None, 0
         now_ms = int(float(self.ctx.clock.time()) * 1000)
         self.tracker.ensure_mailbox_migrated()
         mailbox = self.tracker.pm_mailbox
@@ -1268,7 +1760,8 @@ class EndpointDriver:
         try:
             if active_entry is not None:
                 # Our own send is in flight: poll it (even if the lease could not be renewed, settling types nothing).
-                act_env_id, handle, act_ep, started_ms, attempt, act_on_typed = active_entry
+                pending_item, handle, act_ep, started_ms, attempt, act_on_typed, act_extra_meta = active_entry
+                act_env_id = pending_item.envelope.env_id
                 outcome = handle.poll()
                 if outcome is None:
                     if (now_ms - started_ms) >= WAIT_DRAFT_FLAG_MS:
@@ -1280,9 +1773,11 @@ class EndpointDriver:
                 if item is not None:
                     # Report to this pass's caller: the callback stored when the send started belongs to a pass
                     # that already returned (its collector is gone), so the deliverer would never see the typed batch.
+                    now_ms = now_ms_of(self.ctx)
                     settled = self._settle_deliver_outcome(
                         mailbox, item, act_ep, outcome, attempt=attempt, now_ms=now_ms,
                         on_typed=on_typed if callable(on_typed) else act_on_typed,
+                        extra_meta=act_extra_meta,
                     )
                     self.tracker.sync_mailbox_projection(now_ms)
                     if settled.status == "typed":
@@ -1291,8 +1786,12 @@ class EndpointDriver:
                 if not have_lease:
                     return None, 0.5
 
-            self._reconcile_stale_intents(mailbox, ep, info, now_ms=now_ms)
+            if not rotation_hold:
+                self._reconcile_stale_intents(mailbox, ep, info, now_ms=now_ms)
             self._check_undelivered_alerts(mailbox, now_ms, on_undelivered_alert=on_undelivered_alert)
+            st_cur = self.tracker.read()
+            if not rotation_hold:
+                self._reap_stale_typed_batches(mailbox, ep, st_cur, now_ms=now_ms)
 
             pending = mailbox.pending_for_endpoint(ep.uid)
             if not pending:
@@ -1300,7 +1799,6 @@ class EndpointDriver:
                 return None, None
 
             t_state, a_state, s_msg, cur_sms, cur_turn, reported = _status_parts(info)
-            st_cur = self.tracker.read()
             phase_cur = str((st_cur.get("turn") or {}).get("phase") or st_cur.get("phase") or "")
             if phase_cur == "working" and isinstance(st_cur.get("activity"), Mapping) and st_cur["activity"].get("kind") == "recovering":
                 phase_cur = "recovering"
@@ -1324,13 +1822,16 @@ class EndpointDriver:
                     link_state="connected" if t_state == "live" else "disconnected",
                     turn_phase=phase_cur,
                     last_turn_stopped=last_stopped,
-                    seat_starting=self.tracker.files.next_session.is_file(),
+                    seat_starting=rotation_hold == "starting",
+                    rotation_hold=rotation_hold,
                     recovery_hold=incident_holds_batch(st_cur),
                     blocking_dialog=(a_state == "blocked"),
+                    has_draft=bool(isinstance(info, Mapping) and (info.get("has_draft") or info.get("draft"))),
                 )
 
             tasks_map = {}
-            for raw_t in self.ctx.store.tasks():
+            read_tasks = getattr(self.ctx.store, "tasks_readonly", self.ctx.store.tasks)
+            for raw_t in read_tasks():
                 if isinstance(raw_t, dict) and raw_t.get("id"):
                     tasks_map[str(raw_t["id"])] = raw_t
 
@@ -1371,6 +1872,58 @@ class EndpointDriver:
                 if dec.action != "deliver":
                     continue
 
+                if item.envelope.kind in ("cmd.resume_turn", "chat.user", "event.batch"):
+                    term_for_probe = ep.hc_target if ep.runtime == "hc" else ""
+                    input_state, unconsumed_users, (refill_flag, refill_seq) = _unsubmitted_input_state(
+                        self.ctx, mailbox, ep, info, term=term_for_probe, state=st_cur,
+                    )
+                    if item.envelope.kind == "cmd.resume_turn":
+                        if input_state in ("draft", "input_text", "unconsumed_prompt"):
+                            mailbox.update_hold_reason(item.envelope.env_id, "waiting_draft", now_ms=now_ms)
+                            continue
+                        if input_state == "stale_refill" or (
+                            input_state == ""
+                            and refill_flag
+                            and refill_seq != int(self._cleared_refill_seq.get(ep.uid) or 0)
+                        ):
+                            self._clear_stale_composer_draft(
+                                ep, transport, info, now_ms=now_ms, refill_seq=refill_seq,
+                            )
+                    elif item.envelope.kind == "chat.user":
+                        if input_state == "stale_refill" or (
+                            refill_flag
+                            and input_state == ""
+                            and refill_seq != int(self._cleared_refill_seq.get(ep.uid) or 0)
+                        ):
+                            self._clear_stale_composer_draft(
+                                ep, transport, info, now_ms=now_ms, refill_seq=refill_seq,
+                            )
+                        elif input_state == "unconsumed_prompt" and unconsumed_users:
+                            prev_item = unconsumed_users[-1]
+                            nudged_at = int(prev_item.meta.get("nudged_before_next") or 0)
+                            if not nudged_at:
+                                healer = getattr(transport, "heal_tty", None)
+                                if callable(healer):
+                                    healer(ep)
+                                transport.unblock_prompt(ep, ["enter"])
+                                mailbox.transition(
+                                    prev_item.envelope.env_id,
+                                    prev_item.state,
+                                    now_ms=now_ms,
+                                    meta={**prev_item.meta, "nudged_before_next": now_ms},
+                                )
+                                mailbox.update_hold_reason(item.envelope.env_id, "waiting_prev_submit", now_ms=now_ms)
+                                self.tracker.sync_mailbox_projection(now_ms)
+                                return None, 0.5
+                            if (now_ms - nudged_at) < 5_000:
+                                mailbox.update_hold_reason(item.envelope.env_id, "waiting_prev_submit", now_ms=now_ms)
+                                self.tracker.sync_mailbox_projection(now_ms)
+                                return None, 0.5
+                    elif item.envelope.kind == "event.batch" and input_state == "stale_refill":
+                        self._clear_stale_composer_draft(
+                            ep, transport, info, now_ms=now_ms, refill_seq=refill_seq,
+                        )
+
                 attempt = item.next_attempt()
                 retry_note = f"retry #{attempt}" if attempt > 1 else ""
                 occ_hint = ""
@@ -1379,31 +1932,50 @@ class EndpointDriver:
                     if hint_line:
                         occ_hint = hint_line
 
-                mailbox.record_intent(
+                pending_item = mailbox.record_intent(
                     item.envelope.env_id,
+                    user_anchor=uses_user_anchor(item.envelope),
                     pre_turn=cur_turn,
                     pre_status_ms=cur_sms,
                     pre_working=(a_state == "working"),
                     attempt=attempt,
                     endpoint_uid=ep.uid,
+                    endpoint_epoch=ep.epoch,
                     now_ms=now_ms,
                 )
 
                 kw: dict[str, Any] = {
                     "if_idle": bool(dec.if_idle_only and a_state not in ("done", "error")),
-                    "timeout_s": 70.0,
+                    "timeout_s": PM_SEND_TIMEOUT_S,
                 }
+                pb_meta: dict[str, Any] = {}
+                attach_pb = (
+                    passive_piggyback is not None
+                    and item.envelope.kind in ("chat.user", "event.timer", "event.approval")
+                    and ep.agent_kind not in HOOKED_KINDS
+                    and (
+                        item.envelope.kind != "chat.user"
+                        or not is_slash_command(str((item.envelope.body or {}).get("text") or ""))
+                    )
+                    and isinstance(transport, (LocalHcTransport, RemoteHcTransport))
+                )
                 if isinstance(transport, (LocalHcTransport, RemoteHcTransport)):
                     kw["occupation_hint"] = occ_hint
                     kw["retry_note"] = retry_note
                     kw["pre_info"] = info
+                    if attach_pb and passive_piggyback is not None:
+                        kw["piggyback"] = passive_piggyback[2]
+                        pb_meta = {
+                            "piggyback_start": int(passive_piggyback[0]),
+                            "piggyback_end": int(passive_piggyback[1]),
+                        }
 
                 start_fn = getattr(transport, "start_deliver_async", None)
                 if callable(start_fn):
                     handle = start_fn(ep, item, **kw)
                     outcome = handle.poll()
                     if outcome is None:
-                        self._active[ep.uid] = (item.envelope.env_id, handle, ep, now_ms, attempt, on_typed)
+                        self._active[ep.uid] = (pending_item, handle, ep, now_ms, attempt, on_typed, pb_meta)
                         if item.hold_reason == "":
                             mailbox.update_hold_reason(item.envelope.env_id, "typing", now_ms=now_ms)
                         self.tracker.sync_mailbox_projection(now_ms)
@@ -1411,8 +1983,10 @@ class EndpointDriver:
                 else:
                     outcome = transport.deliver(ep, item, **kw)
 
+                now_ms = now_ms_of(self.ctx)
                 settled = self._settle_deliver_outcome(
-                    mailbox, item, ep, outcome, attempt=attempt, now_ms=now_ms, on_typed=on_typed
+                    mailbox, item, ep, outcome, attempt=attempt, now_ms=now_ms, on_typed=on_typed,
+                    extra_meta=pb_meta,
                 )
                 self.tracker.sync_mailbox_projection(now_ms)
                 if settled.status == "typed":
@@ -1437,6 +2011,27 @@ def _registration_endpoint(rec: Mapping[str, Any]) -> Endpoint | None:
     return rec_ep
 
 
+def _pm_dormant(ctx: Context, repo: str | Path, ep: Endpoint) -> bool:
+    """Whether the PM of `repo` that `ep` is sleeps or is being woken (P4), asking for its wake when it sleeps. Once
+    it is known to sleep the answer stays yes whatever happens next: a wake that cannot be asked for now (its lock
+    busy) is asked again by the deliverer, which sees the held envelope; nothing is typed into the empty terminal."""
+    try:
+        rec = ProjectRegistry(ctx).pm_record(repo)
+        reg_ep = _registration_endpoint(rec) if rec else None
+        if reg_ep is None or reg_ep.uid != ep.uid:
+            return False
+        dorm = dormancy_mod.for_registration(ctx, registration_slug(rec) or str(repo), rec)
+        if not dorm.path.exists() or not dorm.dormant():
+            return False
+    except Exception:  # noqa: BLE001 - no readable registration or dormancy state: not a sleeping PM that we know of
+        return False
+    try:
+        dorm.request_wake("message for the PM", by="typist", timeout=dormancy_mod.WAKE_LOCK_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - dormancy.lock busy: hold the envelope; the deliverer asks for the wake
+        pass
+    return True
+
+
 def _endpoint_home(ctx: Context, ep: Endpoint, repo: str | Path = "") -> tuple[str, bool, int]:
     """`(repo, drained, epoch)` for `ep`: the project whose PM `ep` is (the given `repo`, else found by endpoint
     uid); whether that project's deliverer (`EndpointDriver`) drains its PM mailbox into `ep` (only a desktop-app
@@ -1451,11 +2046,11 @@ def _endpoint_home(ctx: Context, ep: Endpoint, repo: str | Path = "") -> tuple[s
             rec_found = projects.pm_record(found)
         else:
             for rec in projects.pm_records():
-                if rec.get("archived") or not rec.get("repo"):
+                if rec.get("archived"):
                     continue
                 rec_ep = _registration_endpoint(rec)
                 if rec_ep is not None and rec_ep.uid == ep.uid:
-                    found, rec_found = str(rec["repo"]), rec
+                    found, rec_found = str(rec.get("repo") or registration_slug(rec)), rec
                     break
     except Exception:  # noqa: BLE001 - a half-written registration: no epoch, not drained (bounded wait path)
         rec_found = None
@@ -1470,7 +2065,7 @@ def _endpoint_home(ctx: Context, ep: Endpoint, repo: str | Path = "") -> tuple[s
         app = projects.app_pm(found) or {}
     except Exception:  # noqa: BLE001
         app = {}
-    return found, str(app.get("terminal") or "") == ep.terminal, epoch
+    return found, str(app.get("terminal") or "") == ep.hc_target, epoch
 
 
 def _turn_started_since(info: Mapping[str, Any] | None, pre_turn: int, pre_status_ms: int) -> bool:
@@ -1537,6 +2132,8 @@ def deliver_under_typist_lock(
         endpoint_epoch=int(ep.epoch or 1),
     )
     if item.state == "typed" and retry_unstarted and item.meta.get("typed_started") is False:
+        if item.endpoint_epoch != ep.epoch or item.target_endpoint_uid != ep.uid:
+            return _known_outcome(item)
         live = ctx.hc.get_raw(ep.hc_target, errors=True) if ep.runtime == "hc" and ep.hc_target else None
         if not isinstance(live, Mapping) or live.get("error"):
             return _known_outcome(item)
@@ -1583,6 +2180,13 @@ def deliver_under_typist_lock(
         cur = mailbox.get(item.envelope.env_id)
         if cur is None or cur.state != "accepted":
             return _known_outcome(cur) if cur is not None else DeliverOutcome(status="rejected", detail="gone")
+        if found_repo and tracker is not None and drained and _pm_dormant(ctx, found_repo, ep):
+            # Always-on PM P4: the PM sleeps (its seat holds no agent). Typing now would reach no one; keep the
+            # envelope queued, ask for the one wake, and let the deliverer type it once the PM has resumed.
+            mailbox.update_hold_reason(cur.envelope.env_id, "pm_dormant", now_ms=now_ms)
+            tracker.sync_mailbox_projection(now_ms)
+            unfailing(Delivery(ctx, found_repo).ensure_running)
+            return None
 
         pre_turn = 0
         pre_sms = 0
@@ -1593,6 +2197,15 @@ def deliver_under_typist_lock(
             if isinstance(raw_info, Mapping) and not raw_info.get("error"):
                 pre_info = raw_info
                 _, pre_a_state, _, pre_sms, pre_turn, _ = _status_parts(raw_info)
+            if found_repo:
+                projects = ProjectRegistry(ctx)
+                reg = projects.pm_record(found_repo)
+                if reg is not None:
+                    registered = record_endpoint(reg)
+                    if (reg.get("archived") or registered is None or registered.uid != ep.uid
+                            or registered.epoch != ep.epoch
+                            or not projects.owns_pm_label(reg, (pre_info or {}).get("labels"))):
+                        return DeliverOutcome(status="rejected", detail="PM terminal ownership unconfirmed")
 
         attempt_num = max(int(attempts or 1), cur.next_attempt())
         cur = mailbox.record_intent(
@@ -1602,6 +2215,7 @@ def deliver_under_typist_lock(
             pre_working=(pre_a_state == "working"),
             attempt=attempt_num,
             endpoint_uid=ep.uid,
+            endpoint_epoch=ep.epoch,
             now_ms=now_ms,
         )
 
@@ -1694,7 +2308,7 @@ def _degraded_state_from_terminal(
     turn["health_reason"] = "supervisor_stale"
 
     if t_state in ("offline", "exited", "finished", "removed"):
-        turn["phase"] = "starting" if files.next_session.is_file() else "offline"
+        turn["phase"] = "starting" if rotation_waiting(files, now_ms / 1000) else "offline"
         return sync_compat_fields(degraded)
 
     m_bg = _BG_SHELL_MSG_RE.search(s_msg)
@@ -1708,10 +2322,15 @@ def _degraded_state_from_terminal(
         bg_count = 0
     degraded["bg_shells"] = {"count": bg_count, "commands": bg_cmds}
 
-    if a_state in ("blocked", "error"):
+    if a_state == "blocked":
         turn["phase"] = "blocked"
         turn["started_ms"] = s_ms or now_ms
         turn["phase_since_ms"] = s_ms or now_ms
+        return sync_compat_fields(degraded)
+
+    if a_state == "error":
+        turn["phase"] = "idle"
+        turn["health_reason"] = s_msg or "api_error"
         return sync_compat_fields(degraded)
 
     if a_state == "working" and bg_count > 0 and (m_bg or str(base_state.get("phase") or "idle") == "idle"):
@@ -1854,10 +2473,27 @@ def read_pm_turn_view(
                     ctx.procs.terminate_pid(beat_pid, expected_substrings=expected_tokens)
         unfailing(Delivery(ctx, repo).ensure_running)
 
+    effective_info = info
+    if is_hc and term_addr and isinstance(info, Mapping):
+        t_st, a_st, _, _, _, _ = _status_parts(info, live_pm)
+        if t_st == "live" and a_st == "blocked":
+            deg_screen = ""
+            with contextlib.suppress(Exception):
+                deg_screen = ctx.hc.read(term_addr) or ""
+            api_err = is_non_dialog_api_error_screen(deg_screen) if deg_screen else None
+            if api_err is not None:
+                raw_s = info.get("status")
+                new_status = (
+                    {**raw_s, "state": "error", "msg": api_err["summary"]}
+                    if isinstance(raw_s, Mapping)
+                    else {"state": "error", "msg": api_err["summary"]}
+                )
+                effective_info = {**info, "status": new_status}
+
     degraded = _degraded_state_from_terminal(
         state,
         reg,
-        info,
+        effective_info,
         live_pm,
         now_ms,
         tracker.files,

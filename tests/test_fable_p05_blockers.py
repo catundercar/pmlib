@@ -32,7 +32,7 @@ if "pmlib.context" not in sys.modules:
         else:
             os.environ["PM_HOME"] = _saved
 
-from fakes import make_ctx  # noqa: E402
+from fakes import with_ready_migration, finish_fake_rotation, make_ctx  # noqa: E402
 from pmlib import hooks, osutil  # noqa: E402
 from pmlib.agents.turn_adapters import adapter_for  # noqa: E402
 from pmlib.caller import Caller  # noqa: E402
@@ -500,6 +500,15 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
     """B4: `pi` and unhooked coordinators settle pre-turn `typed` messages on `replied`,
     while an unanswered `typed` message whose turn crashed/rotated before replying goes back to `accepted`."""
 
+    def rotate_live_seat(self, **kwargs):
+        from pmlib.manager.service import ManagerSessions
+        files = self.ctx.home.project_for(self.repo_dir)
+        kind = self.ctx.store.registration(self.slug)["agent"]
+        files.seat_state.write_text(json.dumps({"terminal": "t1", "agent_pid": 3001, "kind": kind}))
+        result = ManagerSessions(self.ctx).rotate(self.repo_dir, **kwargs)
+        finish_fake_rotation(self.ctx, self.repo_dir)
+        return result
+
     def _hook(self, payload: dict) -> None:
         self.ctx.caller = Caller(self.ctx)
         with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), mock.patch("sys.stdout", io.StringIO()):
@@ -542,7 +551,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
 
         # Rotate session (bumps epoch 1 -> 2 and runs G4): answered turns MUST NEVER be retyped!
         sent_before = len(self.hc.sent)
-        ManagerSessions(self.ctx).rotate(self.repo_dir, reason="routine swap")
+        self.rotate_live_seat(reason="routine swap")
         (self.ctx.home.project_for(self.repo_dir).next_session).unlink(missing_ok=True)
         reg_after = self.ctx.store.registration(self.slug) or {}
         self.assertEqual(reg_after["epoch"], 2)
@@ -552,6 +561,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
         self.assertEqual(self.hc.sent[sent_before:], [])
         self.assertEqual([tracker.pm_mailbox.get(e).state for e in env_ids], ["answered"] * 3)
 
+    @with_ready_migration
     def test_b4_pi_opened_unanswered_crash_on_rotate_returns_to_accepted_and_retypes(self) -> None:
         from pmlib.manager.service import ManagerSessions
 
@@ -645,7 +655,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
 
         # 2) In-seat rotate (same terminal `hc:t1`, epoch 1 -> 2) before any reply (`Stop` never ran):
         self.clock.advance(4.0)
-        rot_res = ManagerSessions(self.ctx).rotate(self.repo_dir, reason="pi died mid-turn", force=True)
+        rot_res = self.rotate_live_seat(reason="pi died mid-turn", force=True)
         self.assertEqual(rot_res.mode, "seat")
         after_rot = tracker.pm_mailbox.get(env_id)
         assert after_rot is not None
@@ -748,7 +758,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
         driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
         self.clock.advance(1.0)
         row.update({"status": {"state": "working"}, "status_ms": int(self.clock.time() * 1000)})
-        self._hook({"hook_event_name": "UserPromptSubmit", "cwd": str(self.repo_dir), "prompt": "any blockers left?", "session_id": "cl-1"})
+        self._hook({"hook_event_name": "UserPromptSubmit", "cwd": str(self.repo_dir), "prompt": self.hc.sent[-1][1], "session_id": "cl-1"})
         sup.observe_and_reduce(reg, self.hc.get_raw("t1"))
         self.clock.advance(4.0)
         row.update({"status": {"state": "idle"}, "turn": 3, "status_ms": int(self.clock.time() * 1000)})
@@ -759,7 +769,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
 
         # Rotate session -> neither `silent`-closed message may be retyped!
         sent_before = len(self.hc.sent)
-        ManagerSessions(self.ctx).rotate(self.repo_dir, reason="routine swap")
+        self.rotate_live_seat(reason="routine swap")
         (self.ctx.home.project_for(self.repo_dir).next_session).unlink(missing_ok=True)
         reg2 = self.ctx.store.registration(self.slug) or {}
         self.assertEqual(reg2["epoch"], 2)
@@ -813,7 +823,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
 
         # Rotate session -> Esc-cancelled messages MUST NOT be retyped!
         sent_before = len(self.hc.sent)
-        ManagerSessions(self.ctx).rotate(self.repo_dir, reason="swap after esc")
+        self.rotate_live_seat(reason="swap after esc")
         (self.ctx.home.project_for(self.repo_dir).next_session).unlink(missing_ok=True)
         reg2 = self.ctx.store.registration(self.slug) or {}
         for _ in range(4):
@@ -833,7 +843,7 @@ class B4UnconsumedTypedMessageLifecycleTests(TestMessagingReplay):
         sup.observe_and_reduce(reg2, self.hc.get_raw("t1"))
         self.assertEqual(tracker.read()["last_turn"]["outcome"], "errored")
         self.assertEqual(tracker.pm_mailbox.get(res_err["env_id"]).state, "typed")
-        ManagerSessions(self.ctx).rotate(self.repo_dir, reason="recover from error", force=True)
+        self.rotate_live_seat(reason="recover from error", force=True)
         (self.ctx.home.project_for(self.repo_dir).next_session).unlink(missing_ok=True)
         self.assertEqual(tracker.pm_mailbox.get(res_err["env_id"]).state, "accepted")
 

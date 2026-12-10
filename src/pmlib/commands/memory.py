@@ -22,6 +22,8 @@ from ..memory.layer import (
 from ..messaging.outbox import WorkerState
 from ..osutil import clip
 from ..project.conversation import Conversation
+from ..store import project_folders, valid_slug
+from ._spec import add_args
 from ..reports import LocalFacts, ReportClient, memory_report
 from . import workers
 from .emit import exit_with
@@ -57,31 +59,80 @@ def cmd_remember(a, ctx=None):
         sys.exit(3)
 
 
+def _state_hits(rows, word, kind, topic, *, personal=False) -> list[str]:
+    """Index lines of a worker state's memories that mention `word` (and are of `kind` / in `topic`, when given;
+    only the person's with `personal`)."""
+    word = squash(word)
+    hits = []
+    for m in rows:
+        if personal and m.get("shared") != "personal":
+            continue
+        name = str(m.get("name") or "")
+        desc = str(m.get("description") or "")
+        body = str(m.get("body") or "")
+        mtype = str(m.get("type") or "")
+        mtopic = str(m.get("topic") or "")
+        if word in squash(name + desc + body) and kind in (None, mtype) and topic in (None, mtopic):
+            hits.append(f"- [{name}]({name}.md) — {desc} ({mtype})")
+    return hits
+
+
+def _recall_layers(ctx, repo, *, personal=False) -> list[MemoryLayer]:
+    """The layers `recall` reads, the project's first: the project is the one that links `repo`, found by its
+    unique slug, never another project that only shares the folder's name (then: the person's layer alone). An
+    unlinked folder keeps the folder-named layer `remember` writes for it. `personal`: the person's layer alone."""
+    mine = MemoryLayer(ctx, None)
+    if personal:
+        return [mine]
+    slug = ctx.store.folder_project_slug(repo)
+    reg = ctx.store.registration(slug) if valid_slug(slug) else None
+    if isinstance(reg, dict):
+        where = Path(repo).resolve()
+        roots = [Path(f["path"]).expanduser().resolve() for f in project_folders(reg) if f.get("path")]
+        roots.append(ctx.home.project(slug).root.resolve())
+        if not any(where == r or r in where.parents for r in roots):
+            return [mine]
+    elif not valid_slug(slug):
+        return [mine]
+    return [MemoryLayer(ctx, repo, slug=slug), mine]
+
+
+def _layer_hits(layers, word, kind, topic) -> list[str]:
+    """Index lines of the layers' memories that mention `word` (of `kind` / in `topic`)."""
+    word = squash(word)
+    return [
+        mem_layer.index_line(m)
+        for mem_layer in layers
+        for m in mem_layer.memories()
+        if word in squash(m["name"] + m["description"] + m["body"] + m.get("quote", ""))
+        and kind in (None, m["type"]) and topic in (None, m["topic"])
+    ]
+
+
 def _recall_from_worker_state(a, ctx, state):
     """§6.5 offline recall on a remote/self-hosted node from `<worker_state>/context.json`."""
     tr = ctx.config.tr
     rows = [m for m in (state.context.get("memories") or []) if isinstance(m, dict)]
     kind, topic = getattr(a, "type", None), getattr(a, "topic", None)
+    personal = bool(getattr(a, "personal", False))
     if a.search or kind or topic:
-        word = squash(a.search or "")
-        hits = []
-        for m in rows:
-            name = str(m.get("name") or "")
-            desc = str(m.get("description") or "")
-            body = str(m.get("body") or "")
-            mtype = str(m.get("type") or "")
-            mtopic = str(m.get("topic") or "")
-            if word in squash(name + desc + body) and kind in (None, mtype) and topic in (None, mtopic):
-                hits.append(f"- [{name}]({name}.md) — {desc} ({mtype})")
+        hits = _state_hits(rows, a.search or "", kind, topic, personal=personal)
         ctx.out.line("\n".join(hits) if hits else tr("(no memory mentions that)", "（没有提到它的记忆）"))
         return
     if not a.name:
         sys.exit("name a memory, or search: recall --search <word>")
     target = Path(a.name).stem
-    hit = next((m for m in rows if str(m.get("name") or "") in (a.name, target)), None)
+    hit = next((m for m in rows if str(m.get("name") or "") in (a.name, target)
+                and (not personal or m.get("shared") == "personal")), None)
     if not hit:
+        hits = _state_hits(rows, a.name, None, None, personal=personal)  # `recall <keyword>`, as briefs point workers to
+        if hits:
+            ctx.out.line("\n".join(hits))
+            return
         sys.exit(f"no memory called {a.name} (`pm.py memory` lists them)")
     layer = None if hit.get("shared") == "personal" else str(state.context.get("project") or "project")
+    # context.json leaves empty fields out (a memory with no body): read them as empty, not as a crash.
+    hit = {"description": "", "body": "", "type": "project", **hit}
     ctx.out.line(MemoryLayer(ctx, layer).recall_text(hit))
 
 
@@ -96,25 +147,20 @@ def cmd_recall(a, ctx=None):
     if not repo:
         sys.exit(f"{a.repo} is not a directory")
     kind, topic = getattr(a, "type", None), getattr(a, "topic", None)
+    layers = _recall_layers(ctx, repo, personal=bool(a.personal))
     if a.search or kind or topic:
-        word = squash(a.search or "")
-        hits = [
-            mem_layer.index_line(m)
-            for layer in (repo, None)
-            for mem_layer in (MemoryLayer(ctx, layer),)
-            for m in mem_layer.memories()
-            if word in squash(m["name"] + m["description"] + m["body"] + m.get("quote", ""))
-            and kind in (None, m["type"]) and topic in (None, m["topic"])
-        ]
+        hits = _layer_hits(layers, a.search or "", kind, topic)
         ctx.out.line("\n".join(hits) if hits else tr("(no memory mentions that)", "（没有提到它的记忆）"))
         return
     if not a.name:
         sys.exit("name a memory, or search: recall --search <word>")
-    layer, m = find_memory_in(ctx, repo, a.name, personal=a.personal)
+    found = next(((lay, m) for lay in layers for m in (lay.read(lay.dir / f"{Path(a.name).stem}.md"),) if m),
+                 (None, None))
+    reader, m = found
     if not m:
-        if not a.personal:
+        if not layers[0].is_personal:
             slug = Path(a.name).stem
-            proj_layer = MemoryLayer(ctx, repo)
+            proj_layer = layers[0]
             kept = proj_layer.history(slug)
             if kept:
                 old = proj_layer.read(kept[0]["file"])
@@ -128,8 +174,12 @@ def cmd_recall(a, ctx=None):
                         ))
                         ctx.out.line(proj_layer.recall_text(target))
                         return
+        hits = _layer_hits(layers, a.name, None, None)  # `recall <keyword>`, as briefs point workers to
+        if hits:
+            ctx.out.line("\n".join(hits))
+            return
         sys.exit(f"no memory called {a.name} (`pm.py memory` lists them)")
-    ctx.out.line(MemoryLayer(ctx, layer).recall_text(m))
+    ctx.out.line(reader.recall_text(m))
 
 
 def cmd_forget(a, ctx=None):
@@ -274,71 +324,37 @@ def cmd_decisions(a, ctx=None):
 
 
 def register_memory_commands(sub):
-    dc = sub.add_parser("decide", help="record a decision the user made, for every later PM session")
-    dc.add_argument("text")
-    dc.add_argument("--quote", help="the user's own words")
-    dc.add_argument("--once", action="store_true",
-                    help="a one-off instruction (\"push\", \"install after this\"): logged, not written to memory")
-    dc.add_argument("--type", choices=MEMORY_TYPES, help="the memory's type (default project; feedback for a "
-                                                         "correction of how to work)")
-    dc.add_argument("--topic", choices=TOPICS, help="the memory's group (default by type: project architecture, "
-                                                    "feedback workflow)")
-    dc.add_argument("--personal", action="store_true", help="about the user, not this project: remembered for "
-                                                            "every project")
-    dc.add_argument("--name", help="the memory's short English name (default: from the text)")
-    dc.add_argument("--repo", default=".")
-    rm = sub.add_parser("remember", help="write a memory: what later sessions and workers should know without "
-                                         "asking (a worker: --type pitfall --verified, or --type reference)")
-    rm.add_argument("text", help="the memory in one sentence; for a rule, the rule itself")
-    rm.add_argument("--name", help="a short English slug; an existing name updates that memory")
-    rm.add_argument("--type", choices=MEMORY_TYPES, help="project (a decision of the user's; the default), feedback, "
-                                                         "reference, pitfall (a worker's default) or user")
-    rm.add_argument("--topic", choices=TOPICS, help="its group, one of the six fixed ones (default by type: "
-                                                    "pitfall pitfalls, reference reference, feedback workflow, "
-                                                    "project architecture)")
-    rm.add_argument("--quote", help="the user's own words (needed for user and feedback)")
-    rm.add_argument("--verified", help="how you know: the command, the task, what you saw (a project fact)")
-    rm.add_argument("--personal", action="store_true", help="the personal layer: every project gets it")
-    rm.add_argument("--body-file", help="a file with the memory's full text (default: the sentence)")
-    rm.add_argument("--expires", help="YYYY-MM-DD after which it leaves the index")
-    rm.add_argument("--new", action="store_true", help="keep it beside a memory that says nearly the same")
-    rm.add_argument("--repo", default=".")
-    rc = sub.add_parser("recall", help="print one memory in full, with where it comes from and how old it is")
-    rc.add_argument("name", nargs="?")
-    rc.add_argument("--search", help="list the memories that mention this")
-    rc.add_argument("--type", choices=MEMORY_TYPES, help="list the memories of this type")
-    rc.add_argument("--topic", choices=TOPICS, help="list the memories of this group")
-    rc.add_argument("--personal", action="store_true")
-    rc.add_argument("--repo", default=".")
-    fg = sub.add_parser("forget", help="remove a memory (what it said is kept in .history)")
-    fg.add_argument("name")
-    fg.add_argument("--why", help="why it no longer holds")
-    fg.add_argument("--personal", action="store_true")
-    fg.add_argument("--repo", default=".")
-    ad = sub.add_parser("adopt", help="adopt an idle orphan task worker under the PM seat, or take a worker's "
-                                      "memory candidate into project memory")
-    ad.add_argument("candidate", help="<task id> (orphan worker) or <worker>/<name> (`memory --candidates`)")
-    ad.add_argument("--confirmed", action="store_true",
-                    help="with <task id>: restart under the PM seat even when the worker has no resumable session")
-    ad.add_argument("--text", help="the sentence to keep instead of the candidate's")
-    ad.add_argument("--name")
-    ad.add_argument("--type", choices=MEMORY_TYPES)
-    ad.add_argument("--topic", choices=TOPICS)
-    ad.add_argument("--quote", help="the user's own words, when it is a rule of the user's")
-    ad.add_argument("--verified", help="how it is known, when it is a fact")
-    ad.add_argument("--drop", action="store_true", help="throw the candidate away")
-    ad.add_argument("--repo", default=".")
-    me = sub.add_parser("memory", help="print the memory a session is given: both indexes")
-    me.add_argument("--candidates", action="store_true", help="list what workers' own memory saved")
-    me.add_argument("--repo", default=".")
+    _type = ("--type", {"choices": MEMORY_TYPES})
+    _topic = ("--topic", {"choices": TOPICS})
+    _repo = ("--repo", {"default": "."})
+    _pers = ("--personal", True)
+    for name, about, specs in [
+        ("decide", "record a decision the user made, for every later PM session", [
+            "text", ("--quote", "the user's own words"), ("--once", True, "logged, not written to memory"),
+            _type, _topic, _pers, ("--name", "short English name"), _repo,
+        ]),
+        ("remember", "write a memory for later sessions and workers", [
+            ("text", "memory sentence or rule"), ("--name", "short English slug"), _type, _topic,
+            ("--quote", "user's own words"), ("--verified", "how you know"), _pers,
+            ("--body-file", "file with full text"), ("--expires", "YYYY-MM-DD"), ("--new", True, "keep beside similar"), _repo,
+        ]),
+        ("recall", "print one memory in full, or list matching memories", [
+            ("name", {"nargs": "?"}), ("--search", "search term"), _type, _topic, _pers, _repo,
+        ]),
+        ("forget", "remove a memory (kept in .history)", ["name", ("--why", "reason"), _pers, _repo]),
+        ("adopt", "adopt an idle orphan task worker, or promote a memory candidate", [
+            ("candidate", "<task id> or <worker>/<name>"), ("--confirmed", True, "restart even without resumable session"),
+            ("--text", "replacement sentence"), "--name", _type, _topic, ("--quote", "user's words"),
+            ("--verified", "how known"), ("--drop", True, "discard candidate"), _repo,
+        ]),
+        ("memory", "print both memory indexes", [("--candidates", True, "list worker candidates"), _repo]),
+    ]:
+        add_args(sub.add_parser(name, help=about), specs)
 
 
 def register_decisions_command(sub):
-    dd = sub.add_parser("decisions", help="print the decisions the user has made, with the user's words")
-    dd.add_argument("--repo", default=".")
-    dd.add_argument("--last", type=int, default=0, help="only the latest N (default: all)")
+    add_args(sub.add_parser("decisions", help="print the decisions the user has made"), [("--repo", {"default": "."}), ("--last", "latest N", {"type": int, "default": 0})])
 
 
 def register_context_command(sub):
-    cxp = sub.add_parser("context", help="context tokens held by this session")
-    cxp.add_argument("--transcript")
+    add_args(sub.add_parser("context", help="context tokens held by this session"), ["--transcript"])

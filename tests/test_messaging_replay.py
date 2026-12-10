@@ -30,7 +30,7 @@ class TestMessagingReplay(unittest.TestCase):
         self.repo_dir = pathlib.Path(self._tmp.name) / "repo"
         self.repo_dir.mkdir(parents=True)
         self.clock = FakeClock()
-        self.hc = FakeHc(terminals={"t1": {"address": "t1", "state": "live", "agent": "claude", "status": {"state": "idle"}, "turn": 1}})
+        self.hc = FakeHc(terminals={"t1": {"address": "t1", "state": "live", "labels": {"pm": "repo"}, "agent": "claude", "status": {"state": "idle"}, "turn": 1}})
         self.ctx = make_ctx(self._tmp.name, pane="hc:t1", clock=self.clock, hc=self.hc)
         self.slug = pathlib.Path(self.repo_dir).name
         self.ctx.store.change_registration(self.slug, lambda _: {
@@ -155,7 +155,7 @@ class TestMessagingReplay(unittest.TestCase):
         # Once lease free: P1 user prompt goes first, then P4 batch second
         driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
         self.assertEqual(len(self.hc.sent), 1)
-        self.assertEqual(self.hc.sent[0][1], "urgent user prompt")
+        self.assertEqual(self.hc.sent[0][1], f"#{res_u['env_id']}\nurgent user prompt")
         self.assertEqual(tracker.pm_mailbox.get(res_u["env_id"]).state, "typed")
 
         driver.drive_pm_endpoint(reg, self.hc.get_raw("t1"))
@@ -424,7 +424,7 @@ class TestMessagingReplay(unittest.TestCase):
         res = tracker.send_user_message(msg_id="u-race-1", text="ship it")
         self.assertEqual(driver.drive_pm_endpoint(reg, info), (None, 0.5))
         self.assertIsNotNone(tracker.pm_mailbox.get(res["env_id"]).intent)
-        full, ids, rest = tracker.consume_ui_prompt("ship it", turn_id="seq:1")
+        full, ids, rest = tracker.consume_ui_prompt(f"#{res['env_id']}\nship it", turn_id="seq:1")
         self.assertEqual((full, ids, rest), (True, ["u-race-1"], ""))
         self.assertEqual(tracker.pm_mailbox.get(res["env_id"]).state, "consumed")
         self.clock.advance(11.0)
@@ -445,7 +445,7 @@ class TestMessagingReplay(unittest.TestCase):
         unc = tracker.pm_mailbox.get(res2["env_id"])
         self.assertEqual((unc.state, unc.hold_reason), ("accepted", "timeout_uncertain"))
         self.assertIsNotNone(unc.intent)
-        full2, ids2, _ = tracker.consume_ui_prompt("second message", turn_id="seq:2")
+        full2, ids2, _ = tracker.consume_ui_prompt(f"#{res2['env_id']}\nsecond message", turn_id="seq:2")
         self.assertTrue(full2)
         self.assertEqual(ids2, ["u-unc-1"])
         self.assertEqual(tracker.pm_mailbox.get(res2["env_id"]).state, "consumed")
@@ -483,7 +483,7 @@ class TestMessagingReplay(unittest.TestCase):
                         self.bump_after -= 1
                 return FakeHc.get_raw(self, term, errors=errors)
 
-        hc = _ScriptedHc(terminals={"t1": {"address": "t1", "state": "live", "agent": "claude",
+        hc = _ScriptedHc(terminals={"t1": {"address": "t1", "state": "live", "labels": {"pm": self.slug}, "agent": "claude",
                                            "status": {"state": "idle"}, "turn": 1}})
         test.ctx = make_ctx(test._tmp.name, pane="hc:t1", clock=test.clock, hc=hc)
         return hc

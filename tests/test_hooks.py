@@ -18,6 +18,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -31,9 +32,10 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
-from fakes import FakeHc, FakeTui, make_ctx  # noqa: E402
+from fakes import FakeClock, FakeHc, FakeTui, make_ctx  # noqa: E402
 from fakes import run_main  # noqa: E402
 from pmlib import cli, hooks  # noqa: E402
+from pmlib.osutil import file_text  # noqa: E402
 from pmlib.caller import Caller  # noqa: E402
 from pmlib.context import StdOutput, SystemClock  # noqa: E402
 from pmlib.discord import replied_on_discord  # noqa: E402
@@ -80,6 +82,7 @@ class TakenIn(unittest.TestCase):
         self.tail = mock.patch.multiple(hooks, TAKEN_IN_TAIL=hooks.TAKEN_IN_TAIL, TAKEN_IN_MORE=hooks.TAKEN_IN_MORE)
         self.tail.start()
         self.addCleanup(self.tail.stop)
+        self.clock = SystemClock()
         self.ctx = self.make()
         self.ctx.home.registrations.mkdir(parents=True, exist_ok=True)
         self.reg = self.ctx.home.registration(project_slug(self.repo))
@@ -90,7 +93,7 @@ class TakenIn(unittest.TestCase):
     def make(self, pane=None):
         """A Context for one hook process: terminal self.pane (no herdr-core terminal id unless self.hc_terminal),
         the real clock (the rows are timed from now), the test's ledger home."""
-        ctx = make_ctx(self.base, pane=pane or self.pane, hc=self.hc, git=self.git, clock=SystemClock(),
+        ctx = make_ctx(self.base, pane=pane or self.pane, hc=self.hc, git=self.git, clock=self.clock,
                        out=StdOutput())
         ctx.hc_terminal = self.hc_terminal
         ctx.caller = Caller(ctx)
@@ -151,6 +154,8 @@ class TakenIn(unittest.TestCase):
     # Stop hook and belongs to the turn ending then: that turn's closure settles it (G5), not the next turn's.
     def mid_turn_pm(self):
         """An app PM in hc:t7 that reports status, for the mid-turn read tests below."""
+        # Mailbox delivery and the queued_command rows refer to the same simulated turn.
+        self.clock = FakeClock(self.BASE.astimezone().replace(tzinfo=None))
         self.hc = FakeHc(terminals={"t7": {"address": "t7", "state": "live", "agent": "claude",
                                            "status": {"state": "idle"}, "turn": 1}})
         self.ctx = self.make()
@@ -179,21 +184,34 @@ class TakenIn(unittest.TestCase):
     def test_a_message_read_mid_turn_is_answered_when_that_turn_closes(self):
         self.mid_turn_pm()
         e1 = self.mid_send("u-1", "first question")
-        path = self.write([self.prompt(0, "first question")])
-        self.hook("UserPromptSubmit", prompt="first question", transcript_path=path)
+        opening = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, opening)])
+        self.hook("UserPromptSubmit", prompt=opening, transcript_path=path)
         e2 = self.mid_send("u-2", "and one more thing")  # typed while the turn works: read at a tool boundary
-        self.write([self.reply(1), self.queued(2, "and one more thing"), self.reply(3, "answers to both")], append=True)
+        self.write([self.reply(1), self.queued(2, self.hc.sent[-1][1]), self.reply(3, "answers to both")], append=True)
         self.hook("Stop", last_assistant_message="answers to both", transcript_path=path)
         self.assertEqual((self.mid_state(e1), self.mid_state(e2)), ("answered", "answered"))
         self.assertEqual([it.envelope.body.get("text") for it in self.mid_tracker().pm_mailbox.unanswered_user_items()], [])
         self.assertIn(("user", "and one more thing"), self.said())
 
+    def test_mid_turn_terminal_repeat_beside_ui_echo(self):
+        self.mid_turn_pm()
+        self.mid_send("message-a", "好")
+        payload = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, "开始")])
+        self.hook("UserPromptSubmit", prompt="开始", transcript_path=path)
+        self.write([self.queued(0, "好"), self.queued(0, payload), self.reply(1)], append=True)
+        self.hook("Stop", last_assistant_message="完成", transcript_path=path)
+        same = [r for r in self.conversation() if r.get("type") == "user" and r["text"] == "好"]
+        self.assertEqual([r.get("msg_id") for r in same], ["message-a", None])
+
     def test_the_supervisor_closing_the_turn_before_the_stop_hook_still_settles_it(self):
         self.mid_turn_pm()
         from pmlib.events.supervisor import ProjectSupervisor
         self.mid_send("u-1", "first question")
-        path = self.write([self.prompt(0, "first question")])
-        self.hook("UserPromptSubmit", prompt="first question", transcript_path=path)
+        opening = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, opening)])
+        self.hook("UserPromptSubmit", prompt=opening, transcript_path=path)
         e2 = self.mid_send("u-2", "and one more thing")
         reg = self.ctx.store.registration(project_slug(self.repo)) or {}
         sup = ProjectSupervisor(self.make(), self.repo)
@@ -203,7 +221,7 @@ class TakenIn(unittest.TestCase):
         row.update({"status": {"state": "idle"}, "turn": 2, "status_ms": 5_000})
         sup.observe_and_reduce(reg, self.hc.get_raw("t7"))  # hc idle closes the turn first
         self.assertEqual(self.mid_state(e2), "typed")  # not read yet: no hook has seen it
-        self.write([self.reply(1), self.queued(2, "and one more thing"), self.reply(3, "answers to both")], append=True)
+        self.write([self.reply(1), self.queued(2, self.hc.sent[-1][1]), self.reply(3, "answers to both")], append=True)
         self.hook("Stop", last_assistant_message="answers to both", transcript_path=path)
         self.assertEqual(self.mid_state(e2), "answered")
 
@@ -215,8 +233,9 @@ class TakenIn(unittest.TestCase):
         from pmlib.messaging.principal import Principal
         slug = project_slug(self.repo)
         self.mid_send("u-1", "first question")
-        path = self.write([self.prompt(0, "first question")])
-        self.hook("UserPromptSubmit", prompt="first question", transcript_path=path)
+        opening = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, opening)])
+        self.hook("UserPromptSubmit", prompt=opening, transcript_path=path)
         self.record("event", by="worker-1", text="task #7 finished", source="worker", wake=True)
         dlv = Delivery(self.make(), self.repo, settle=0)
         start, end, items = dlv.pending_batch()
@@ -240,10 +259,11 @@ class TakenIn(unittest.TestCase):
         self.mid_turn_pm()
         from pmlib.events.supervisor import ProjectSupervisor
         self.mid_send("u-1", "first question")
-        path = self.write([self.prompt(0, "first question")])
-        self.hook("UserPromptSubmit", prompt="first question", transcript_path=path)
+        opening = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, opening)])
+        self.hook("UserPromptSubmit", prompt=opening, transcript_path=path)
         e2 = self.mid_send("u-2", "and one more thing")
-        self.write([self.reply(1), self.queued(2, "and one more thing")], append=True)
+        self.write([self.reply(1), self.queued(2, self.hc.sent[-1][1])], append=True)
         if closed_by_supervisor:
             reg = self.ctx.store.registration(project_slug(self.repo)) or {}
             sup = ProjectSupervisor(self.make(), self.repo)
@@ -276,14 +296,15 @@ class TakenIn(unittest.TestCase):
         # with the closed turn at that prompt must leave it for the turn it starts.
         self.mid_turn_pm()
         e1 = self.mid_send("u-1", "first question")
-        path = self.write([self.prompt(0, "first question")])
-        self.hook("UserPromptSubmit", prompt="first question", transcript_path=path)
+        opening = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, opening)])
+        self.hook("UserPromptSubmit", prompt=opening, transcript_path=path)
         e2 = self.mid_send("u-2", "and one more thing")
         self.write([self.reply(1, "answer one")], append=True)
         self.hook("Stop", last_assistant_message="answer one", transcript_path=path)
         self.assertEqual((self.mid_state(e1), self.mid_state(e2)), ("answered", "typed"))
-        self.write([self.prompt(2, "and one more thing")], append=True)
-        self.hook("UserPromptSubmit", prompt="and one more thing", transcript_path=path)
+        self.write([self.prompt(2, self.hc.sent[-1][1])], append=True)
+        self.hook("UserPromptSubmit", prompt=self.hc.sent[-1][1], transcript_path=path)
         self.assertEqual(self.mid_state(e2), "consumed")  # read, and its turn is still working
         self.assertEqual([it.envelope.env_id for it in self.mid_tracker().pm_mailbox.unanswered_user_items()], [e2])
         self.write([self.reply(3, "answer two")], append=True)
@@ -295,10 +316,11 @@ class TakenIn(unittest.TestCase):
         # session's Stop hook catches up: the old turn's own outcome is gone by then, so what it read is closed.
         self.mid_turn_pm()
         self.mid_send("u-1", "first question")
-        path = self.write([self.prompt(0, "first question")])
-        self.hook("UserPromptSubmit", prompt="first question", transcript_path=path, session_id="s-old")
+        opening = self.hc.sent[-1][1]
+        path = self.write([self.prompt(0, opening)])
+        self.hook("UserPromptSubmit", prompt=opening, transcript_path=path, session_id="s-old")
         e2 = self.mid_send("u-2", "and one more thing")
-        self.write([self.reply(1), self.queued(2, "and one more thing"), self.reply(3, "answers to both")], append=True)
+        self.write([self.reply(1), self.queued(2, self.hc.sent[-1][1]), self.reply(3, "answers to both")], append=True)
         resumed = self.write([self.prompt(4, "typed in the terminal")], name="resumed.jsonl")
         self.hook("UserPromptSubmit", prompt="typed in the terminal", transcript_path=resumed, session_id="s-new")
         self.write([self.reply(5, "done")], name="resumed.jsonl", append=True)
@@ -816,7 +838,7 @@ class RunningTui(FakeTui):
     live agents); commands in `refuse` fail. `calls` holds each call's arguments (sessions are not used here)."""
 
     def __init__(self, running):
-        super().__init__()
+        super().__init__(sessions=[{"name": "default", "running": True}])
         self.running = running
         self.refuse = set()
         self.herdr_calls = []
@@ -1012,13 +1034,15 @@ class TerminalUI(unittest.TestCase):
         rotate = argparse.Namespace(repo=repo, notes="n", model=None, transcript="/nonexistent/t.jsonl")
         out = self.run_cmd("rotate", rotate)
         self.assertNotIn("exit:", out)
-        self.assertEqual(self.running, {"w1:p0": f"ex2-{name}", "w1:p9": f"ex-{name}", "w2:p3": name})
+        self.assertEqual(self.running["w1:p0"], f"ex2-{name}")
+        self.assertEqual(self.running["w2:p3"], name)
         rec = ProjectRegistry(self.ctx).pm_record(repo)
         self.assertEqual((rec["pane"], rec["previous"]["pane"]), ("w2:p3", "w1:p0"))
         self.assertNotIn("startup dialog", out)
         # The words the outgoing PM gets agree: tell the user to continue in the new tab.
-        self.assertIn("tell the user to continue there", out)
+        self.assertIn("retired", out)
         self.assertIn("three or four sentences", argv_seen[0])  # the new PM says what it took over
+        self.running["w2:p3"] = name
         self.assertEqual(retire_name("w2:p3", "pm-" + "x" * 29, ctx=self.make()), True)  # clipped to 32 characters
         self.assertEqual(self.running["w2:p3"], "ex-pm-" + "x" * 26)
         self.running["w2:p4"] = "pm-x_"  # a name may end in _ (project_slug keeps it): no other name comes of it
@@ -1554,14 +1578,14 @@ class WorkerSubplanReminder(unittest.TestCase):
         self.save_task("repo-manual", pane="hc:t23", dispatched=False)
         for pane in ("hc:t22", "hc:t23"):
             self.assertEqual(self.fire_pre_tool("Edit", pane=pane), "")
-        # Registered PM session calling Edit is ignored.
+        # The registered PM receives the delegation reason instead of a worker reminder.
         ctx = self.make(pane="hc:t7")
         ctx.home.registrations.mkdir(parents=True, exist_ok=True)
         ctx.home.registration(project_slug(self.repo)).write_text(json.dumps({
             "name": pm_name(self.repo), "pane": "hc:t7", "project": "repo", "repo": self.repo,
         }))
         self.save_task("repo-pm", pane="hc:t7", dispatched=True)
-        self.assertEqual(self.fire_pre_tool("Edit", pane="hc:t7"), "")
+        self.assertEqual(json.loads(self.fire_pre_tool("Edit", pane="hc:t7"))["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 class PmSlowCommandGuardTests(unittest.TestCase):
@@ -1589,58 +1613,203 @@ class PmSlowCommandGuardTests(unittest.TestCase):
         }), encoding="utf-8")
         return ctx
 
-    def fire_bash(self, command, *, pane="hc:t7", tool_name="Bash", run_in_background=False, config=None):
+    def fire(self, tool, inputs, *, pane="hc:t7", config=None, pi=False):
         ctx = self.make(pane=pane, config=config)
         out = io.StringIO()
-        tool_input = {"command": command}
-        if run_in_background:
-            tool_input["run_in_background"] = True
-        payload = json.dumps({
-            "hook_event_name": "PreToolUse",
-            "tool_name": tool_name,
-            "tool_input": tool_input,
-            "cwd": self.repo,
-        })
-        with mock.patch.object(sys, "stdin", io.StringIO(payload)), contextlib.redirect_stdout(out):
+        payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": inputs, "cwd": self.repo}
+        if pi:
+            path = ctx.home.registration(project_slug(self.repo))
+            path.write_text(json.dumps({**json.loads(path.read_text()), "agent": "pi"}))
+            del payload["hook_event_name"]
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(out):
             hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
-        return out.getvalue().strip()
+        return json.loads(out.getvalue())["hookSpecificOutput"] if out.getvalue() else {}
 
-    def test_default_warn_mode_catches_all_slow_categories_without_blocking(self):
-        slow_cmds = [
-            "python3 tests/run_checks.py",
-            "python3 install.py --desktop",
-            "ssh mbp 'ls -la'",
-            "python3 pm.py land dudu-1",
-            "hc wait t9 --until idle",
-            "python3 pm.py wait dudu-1",
-            "sleep 30",
-        ]
-        for cmd in slow_cmds:
-            raw = self.fire_bash(cmd)
-            self.assertTrue(raw, f"expected warning for {cmd!r}")
-            hso = json.loads(raw)["hookSpecificOutput"]
-            self.assertEqual(hso["hookEventName"], "PreToolUse")
-            self.assertNotIn("permissionDecision", hso)
-            self.assertIn("additionalContext", hso)
+    def check_roles(self, name, inputs):
+        with self.subTest(name=name, inputs=inputs):
+            result = self.fire(name, inputs, config={"pm": {"slow_cmd_guard": "off"}, "lang": "zh"})
+            self.assertEqual(result.get("hookEventName"), "PreToolUse")
+            self.assertEqual(result.get("permissionDecision"), "deny")
+            self.assertIn("pm.py dispatch", result["permissionDecisionReason"])
+            self.assertIn("--send", result["permissionDecisionReason"])
+            self.assertEqual(self.fire(name, inputs, pane="hc:t99"), {})
 
-    def test_deny_mode_blocks_slow_foreground_command_and_off_mode_allows(self):
-        raw_deny = self.fire_bash("python3 pm.py land dudu-1", config={"pm": {"slow_cmd_guard": "deny"}, "lang": "zh"})
-        hso = json.loads(raw_deny)["hookSpecificOutput"]
-        self.assertEqual(hso["permissionDecision"], "deny")
-        self.assertIn("pm.py approve", hso["permissionDecisionReason"])
+    def test_native_tool_names_and_payloads(self):
+        for name in ("clocksleep", "clock.sleep", "clock__sleep", "mcp__clock__sleep", "wait_agent"):
+            self.check_roles(name, {"duration_ms": 1})
+        for name in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "functions.apply_patch"):
+            self.check_roles(name, {"file_path": str(Path(self.repo) / "module.py")})
+        for name in ("Bash", "shell_command", "functions.shell_command", "exec_command",
+                     "functions.exec_command", "exec", "functions.exec"):
+            self.check_roles(name, {"cmd": "sleep 30"})
+        self.check_roles("shell", {"command": ["/bin/sh", "-lc", "sleep 30"]})
+        self.check_roles("local_shell_call", {"action": {"command": ["sleep", "30"]}})
+        self.check_roles("write_stdin", {"session_id": 1, "chars": "", "yield_time_ms": 60000})
 
-        raw_off = self.fire_bash("python3 tests/run_checks.py", config={"pm": {"slow_cmd_guard": "off"}})
-        self.assertEqual(raw_off, "")
+    def test_coordinator_markdown_write_uses_same_paths_for_claude_and_agy(self):
+        ctx = self.make()
+        docs = ctx.home.project(project_slug(self.repo)).root / "docs"
+        briefs = Path(self.repo) / "briefs"
+        briefs.mkdir()
+        hidden = briefs / "../module.md"
+        if os.name != "nt":
+            hidden = briefs / "redirect.md"
+            hidden.symlink_to(Path(self.repo) / "module.md")
+        for path, allowed in ((briefs / "task-1.md", True), (ctx.home.root / "briefs/plan.md", True),
+                              (docs / "draft.md", True), (docs / ".history/draft.md", False),
+                              (ctx.home.project("project-b").root / "docs/task-1.md", False),
+                              (hidden, False), (briefs / "task.py", False),
+                              (Path(self.repo) / "module.md", False)):
+            for native in (False, True):
+                with self.subTest(path=path.name, native=native):
+                    data = {"cwd": self.repo}
+                    if native:
+                        data["toolCall"] = {"id": "task-1", "name": "write_to_file", "args": {"TargetFile": str(path)}}
+                    else:
+                        data.update(tool_name="Write", tool_input={"file_path": str(path)})
+                    out = io.StringIO()
+                    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))), contextlib.redirect_stdout(out):
+                        hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
+                    self.assertEqual(not out.getvalue(), allowed)
 
-    def test_skips_fast_commands_background_flag_quoted_mentions_and_non_pm_workers(self):
-        self.assertEqual(self.fire_bash("python3 pm.py status"), "")
-        self.assertEqual(self.fire_bash("python3 pm.py land dudu-1 --delegate"), "")
-        self.assertEqual(self.fire_bash("python3 mods/pm-dash/setup.py --status"), "")
-        self.assertEqual(self.fire_bash("sleep 2"), "")
-        self.assertEqual(self.fire_bash('python3 pm.py log dudu-1 "fixed ssh timeout and sleep 60"'), "")
-        self.assertEqual(self.fire_bash("python3 tests/run_checks.py", run_in_background=True), "")
-        # Non-PM worker pane is NOT guarded.
-        self.assertEqual(self.fire_bash("python3 tests/run_checks.py", pane="hc:t99"), "")
+    def test_agy_native_tool_policy_is_scoped_to_the_registered_terminal(self):
+        for name, args, blocked in (("run_command", {"CommandLine": "git status"}, False),
+                                    ("run_command", {"CommandLine": "make build"}, True),
+                                    ("write_to_file", {}, True), ("replace_file_content", {}, True),
+                                    ("command_status", {}, True), ("send_command_input", {}, True),
+                                    ("read_file", {}, False)):
+            for pane in ("hc:t7", "hc:task-1"):
+                with self.subTest(name=name, args=args, pane=pane):
+                    ctx = self.make(pane=pane)
+                    data = {"cwd": self.repo, "hookEventName": "PreToolUse",
+                            "toolCall": {"id": "task-1", "name": name, "args": args}}
+                    out = io.StringIO()
+                    with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))), contextlib.redirect_stdout(out):
+                        hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
+                    if blocked and pane == "hc:t7":
+                        decision = json.loads(out.getvalue())
+                        self.assertEqual(decision["decision"], "deny")
+                        self.assertIn("dispatch", decision["reason"])
+                    else:
+                        self.assertEqual(out.getvalue(), "")
+
+    def test_pm_shell_blocks_operations_including_background_and_compound_commands(self):
+        for cmd in (
+            "sleep 1", "while true; do sleep 2; done", "hc wait task-1", "python3 pm.py helper wait",
+            "pm.py watch", "pm.py send task-1 sample --wait", "wait", "watch -n 1 date", "tail -F events.log", "docker logs -f project-a",
+            "monit restart project-a", "sudo systemctl restart project-a", "service project-a restart",
+            "docker restart project-a", "docker compose restart project-a", "ssh remote-a 'monit restart project-a'",
+            "nohup python3 sample.py", "python3 sample.py &", "sh -c 'sleep 2'", "python3 sample.py",
+            "sed -i.bak s/a/b/ module.py", "printf sample > module.py", "git checkout -- module.py",
+            "apply_patch", "cat module.py | tee copy.py", "pm.py status && systemctl restart project-a",
+            "pm.py status\n/bin/sleep 20", "pm.py land task-1; rm module.py",
+            "docker --context ps restart project-a", "systemctl -H status restart project-a",
+            "git diff --output=module.py", "find . -delete", "echo \"$(sleep 2)\"",
+            "bash", "ssh remote-a", "python3 install.py", "python3 tests/run_checks.py",
+        ):
+            self.check_roles("Bash", {"command": cmd})
+        self.check_roles("Bash", {"command": "python3 sample.py", "run_in_background": True})
+        self.check_roles("exec_command", {"cmd": "python3 sample.py", "yield_time_ms": 1})
+
+    def test_pm_coordination_and_read_only_checks(self):
+        for cmd in (
+            "python3 pm.py status", "pm.py land task-1 --delegate", "hc ls", "git -C repo-a status --short",
+            self.make().procs.pm_command() + " dispatch --ask 'monit restart project-a'",
+            "pm.py update task-1 --send --note 'sleep 30; nohup sample.sh &'", 'hc send task-1 "sleep 30"',
+            "pm.py update task-1 --commit $(git rev-parse HEAD)", "git show HEAD | head -30", "cd repo-a && rg -n sleep .", "cat module.py 2>/dev/null",
+            "ls -l >/dev/null 2>&1", "monit status project-a", "systemctl is-active project-a",
+            "service project-a status", "docker ps", "find . -name '*.py'", "python3 setup.py --status",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fire("Bash", {"command": cmd}), {})
+        self.assertEqual(self.fire("shell", {"command": ["/bin/sh", "-lc", "git status"]}), {})
+        self.assertEqual(self.fire("clock.curr_time", {}), {})
+        self.assertEqual(self.fire("Bash", {"command": "pm.py watch", "run_in_background": True}), {})
+        self.check_roles("Bash", {"command": "pm.py watch; sleep 30", "run_in_background": True})
+        self.assertEqual(self.fire("Write", {"file_path": str(Path(self.repo) / "briefs/task-1.md")}), {})
+        self.check_roles("Write", {"file_path": str(Path(self.repo) / "briefs/../module.md")})
+
+    def test_trust_only_standard_command_paths_and_the_pm_launcher(self):
+        for cmd in ("./git status", "repo-a/ls", "/tmp/repo-a/git status", "/usr/bin/../local/project-a/ls",
+                    "./python3 pm.py status", "python3 /tmp/repo-a/pm.py wait task-1",
+                    "python3 ./setup.py --status", "hc ls && ./ls"):
+            self.check_roles("Bash", {"command": cmd})
+        for argv in (["/tmp/repo-a/bash", "-lc", "ls"], ["./git", "status"]):
+            self.check_roles("shell", {"command": argv})
+        for cmd in ("git status", "/usr/bin/git status", "/bin/ls", "/opt/homebrew/bin/rg --files"):
+            self.assertEqual(self.fire("Bash", {"command": cmd}), {})
+        self.assertEqual(self.fire("shell", {"command": ["/bin/sh", "-lc", "/bin/ls"]}), {})
+
+    def test_streams_and_repeat_sampling_belong_to_workers(self):
+        for cmd in ("hc events", "hc --json events --terminal t1", "lsof -r", "/usr/sbin/lsof +r2",
+                    "lsof -r 5 -p 123", "lsof -nPr5", "lsof -nP +r 5"):
+            self.check_roles("Bash", {"command": cmd})
+        for cmd in ("hc ls", "hc events --help", "lsof -nP -p 123", "lsof -cworker", "lsof -- +r2"):
+            self.assertEqual(self.fire("Bash", {"command": cmd}), {})
+
+    def test_coordinator_wait_and_git_inspection(self):
+        for cmd in ("pm.py wait task-1", "python3 pm.py --home ledger wait task-1 --timeout 30",
+                    "python3 ~/.claude/skills/pm/scripts/pm.py wait task-1",
+                    "git worktree list --porcelain", "git -C repo-a remote -v"):
+            self.assertEqual(self.fire("Bash", {"command": cmd}), {})
+        for cmd in ("wait", "hc wait t1", "pm.py helper wait", "pm.py wait task-1 && sleep 5",
+                    "git worktree remove repo-a", "git remote remove remote-a"):
+            self.check_roles("Bash", {"command": cmd})
+
+    def test_generated_brief_resend_only_admits_the_local_sent_file(self):
+        self.base = self.base / "ledger with spaces"
+        home = self.make().home
+        for path in (home.sent("task-1"), home.sent_escalated("task-1")):
+            cmd = f"hc send t1 {file_text(path)}"
+            self.assertEqual(self.fire("Bash", {"command": cmd}), {})
+            self.assertEqual(self.fire("shell", {"command": ["/bin/sh", "-lc", cmd]}), {})
+            for other in (cmd + " && sleep 10", cmd.replace("hc send", "echo"), "ssh remote-a " + shlex.quote(cmd),
+                          cmd.replace("$(cat ", "$(cat -n "), cmd.replace(")", "; sleep 10)")):
+                self.check_roles("Bash", {"command": other})
+        for path in (home.root / "task-1.md", home.sent_dir / ".." / "task-1.md", home.sent_dir / "sample.py"):
+            self.check_roles("Bash", {"command": f"hc send t1 {file_text(path)}"})
+
+    def test_tui_session_owns_pane_independently_of_tool_workdir(self):
+        pane = {"pane_id": "w1:p1", "workspace_id": "w1"}
+        sessions = [{"name": "session-a", "running": True}, {"name": "session-b", "running": True}]
+        for current in ("session-a", "session-b"):
+            tui = FakeTui(sessions=sessions, current_session=current, panes=[pane],
+                          agents=[{**pane, "session": "session-a", "name": "pm-project-a"}])
+            ctx = make_ctx(self.base, pane="w1:p1", workspace="w1", tui=tui, env={"HERDR_ENV": "1"}, out=StdOutput())
+            ctx.caller = Caller(ctx)
+            ctx.home.registrations.mkdir(parents=True, exist_ok=True)
+            ctx.home.registration("project-a").write_text(json.dumps({
+                "pane": "w1:p1", "workspace": "w1", "session": "session-a", "repo": self.repo, "name": "pm-project-a"
+            }))
+            payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                       "tool_input": {"command": "sleep 20"}, "cwd": str(self.base / "other")}
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(out):
+                hooks.cmd_hook_pre_tool(argparse.Namespace(), ctx=ctx)
+            if current == "session-a":
+                self.assertEqual(json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
+            else:
+                self.assertEqual(out.getvalue(), "")
+
+    def test_pi_tool_call_keeps_its_existing_policy(self):
+        self.assertIn("additionalContext", self.fire("bash", {"command": "sleep 30"}, pi=True))
+        self.assertEqual(self.fire("bash", {"command": "sleep 30"}, pi=True,
+                                   config={"pm": {"slow_cmd_guard": "off"}}), {})
+
+    def test_existing_advisory_modes_and_pm_identity(self):
+        for cmd in ("python3 pm.py land task-1", "ssh remote-a 'ls -la'"):
+            for mode, key in (("warn", "additionalContext"), ("deny", "permissionDecision"), ("off", None)):
+                with self.subTest(cmd=cmd, mode=mode):
+                    result = self.fire("Bash", {"command": cmd}, config={"pm": {"slow_cmd_guard": mode}})
+                    if key:
+                        self.assertIn(key, result)
+                    else:
+                        self.assertEqual(result, {})
+        for labels in ({"task": "task-1"}, {"helper": "helper-a"}, {"pm": "project-b"}):
+            with self.subTest(labels=labels):
+                self.hc.terminals["t7"] = {"address": "t7", "labels": labels}
+                self.assertEqual(self.fire("clocksleep", {"duration_ms": 1}), {})
+        self.assertEqual(self.fire("clocksleep", {"duration_ms": 1}, pane=""), {})
 
 
 if __name__ == "__main__":

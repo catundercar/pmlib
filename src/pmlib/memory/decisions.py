@@ -56,13 +56,3 @@ class Decisions:
             ):
                 kept.append(line)
         return kept
-
-
-def decision_lines(repo: str | Path) -> list[str]:
-    """The lines of the project's decisions file, oldest first; none without one."""
-    return Decisions(Context.from_env(), repo).lines()
-
-
-def unremembered_decisions(repo: str | Path) -> list[str]:
-    """Lines in decisions.md not already covered by active project or personal memory (`--once` always kept)."""
-    return Decisions(Context.from_env(), repo).unremembered()

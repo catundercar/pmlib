@@ -21,7 +21,10 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
+
+from ..osutil import normalize_session_kind
+from .agy_prompt import extract_agy_user_text
 
 
 def claude_folder(path: str | Path) -> str:
@@ -47,7 +50,7 @@ SESSION_TAIL = LINE_MAX      # max bytes searched back from EOF for the last new
 SINCE_MAX = 4 << 20          # max raw bytes scanned forward for `after`
 CONTEXT_SCAN_MAX = 8 << 20   # max raw bytes walked back for context_tokens
 SUMMARY_MAX = 300            # max chars for tool input/output one-line summary
-BODY_MAX = 20_000            # max chars for user/assistant text body
+BODY_MAX = 256_000           # max chars for user/assistant text body (preserves 10KB-100KB+ Markdown replies)
 KINDS_MOST = 8               # max unknown row types reported
 CACHE_MAX_ENTRIES = 256      # max cached transcript entries kept on disk
 
@@ -420,10 +423,15 @@ def _usage_tokens(usage: Any) -> int:
             + _int_token(usage.get("cache_creation_input_tokens")))
 
 
-def context_tokens_file(path: str | Path, max_scan: int = CONTEXT_SCAN_MAX) -> int:
-    """Context tokens held by a Claude Code transcript: input side of its latest non-sidechain
-    assistant call with usage, stopping at any compact_boundary (where postTokens holds the compacted
-    context size). Scans backwards from EOF, bounded by `max_scan` bytes."""
+def _scan_context_tokens_back(
+    path: str | Path,
+    extract: Callable[[dict[str, Any]], int | None],
+    *,
+    need_bytes: tuple[bytes, ...] = (),
+    include_partial: bool = True,
+    max_scan: int = CONTEXT_SCAN_MAX,
+) -> int:
+    """Bounded backwards JSONL scan for context tokens; `extract(row)` returns int to stop or None to continue."""
     if not path:
         return 0
     try:
@@ -431,27 +439,65 @@ def context_tokens_file(path: str | Path, max_scan: int = CONTEXT_SCAN_MAX) -> i
             size = os.fstat(f.fileno()).st_size
             if size <= 0:
                 return 0
-            for raw, at, _ in each_line_back(f, size, include_partial=True):
-                if raw is not None and (b'"usage"' in raw or b'"compact_boundary"' in raw or b"\\u" in raw):
+            end = size if include_partial else last_line_end(f, size)
+            for raw, at, _ in each_line_back(f, end, include_partial=include_partial):
+                if not include_partial and max_scan >= 0 and end - at > max_scan:
+                    break
+                if raw is not None and (not need_bytes or any(tok in raw for tok in need_bytes)):
                     try:
                         row = json.loads(raw.decode("utf-8", "replace"))
                     except ValueError:
                         row = None
-                    if isinstance(row, dict) and not row.get("isSidechain"):
-                        if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
-                            meta = row.get("compactMetadata")
-                            return _int_token(meta.get("postTokens")) if isinstance(meta, dict) else 0
-                        if row.get("type") == "assistant":
-                            msg = row.get("message")
-                            if isinstance(msg, dict):
-                                tokens = _usage_tokens(msg.get("usage"))
-                                if tokens > 0:
-                                    return tokens
-                if max_scan >= 0 and size - at >= max_scan:
+                    if isinstance(row, dict):
+                        val = extract(row)
+                        if val is not None:
+                            return val
+                if include_partial and max_scan >= 0 and size - at >= max_scan:
                     break
     except (OSError, TypeError, ValueError):
         return 0
     return 0
+
+
+def _iter_head_json(f: Any, size: int, need_bytes: tuple[bytes, ...] = ()) -> Iterator[dict[str, Any]]:
+    lines, _, _ = read_lines_forward(f, 0, size, SESSION_HEAD)
+    for raw, _ in lines:
+        if raw is None or not raw.strip():
+            continue
+        if need_bytes and not any(tok in raw for tok in need_bytes):
+            continue
+        try:
+            row = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def _claude_row_tokens(row: dict[str, Any]) -> int | None:
+    if row.get("isSidechain"):
+        return None
+    if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+        meta = row.get("compactMetadata")
+        return _int_token(meta.get("postTokens")) if isinstance(meta, dict) else 0
+    if row.get("type") == "assistant":
+        msg = row.get("message")
+        if isinstance(msg, dict):
+            tokens = _usage_tokens(msg.get("usage"))
+            if tokens > 0:
+                return tokens
+    return None
+
+
+def context_tokens_file(path: str | Path, max_scan: int = CONTEXT_SCAN_MAX) -> int:
+    """Context tokens held by a Claude Code transcript: input side of its latest non-sidechain
+    assistant call with usage, stopping at any compact_boundary (where postTokens holds the compacted
+    context size). Scans backwards from EOF, bounded by `max_scan` bytes."""
+    return _scan_context_tokens_back(
+        path, _claude_row_tokens,
+        need_bytes=(b'"usage"', b'"compact_boundary"', b"\\u"),
+        include_partial=True, max_scan=max_scan,
+    )
 
 
 def _block_text(blocks: list[Any]) -> str:
@@ -494,8 +540,51 @@ def _extract_transcript_questions(inp: Any, tidy: Tidier) -> list[dict[str, Any]
             opts.append(opt)
         if header or question or opts:
             q_obj: dict[str, Any] = {"header": header, "question": question or header, "options": opts}
+            if bool(item.get("multiSelect") or item.get("is_multi_select") or item.get("multi_select")):
+                q_obj["multiSelect"] = True
             out.append(q_obj)
     return out
+
+
+def extract_pending_question(items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Scan flat transcript `items` backwards for a trailing unanswered interactive question tool call.
+
+    Single source of truth shared by Quick and Project/Worker session views (returns both top-level
+    `questions` for Herdr mod compatibility and `input.questions` for desktop/mobile app compatibility).
+    """
+    for item in reversed(items):
+        if not isinstance(item, Mapping):
+            continue
+        item_type = str(item.get("type") or "").strip()
+        role = str(item.get("role") or "").strip()
+        if item_type == "thinking":
+            continue
+        if item_type == "user" or role == "user":
+            return None
+        if item_type == "text":
+            if str(item.get("text") or "").strip():
+                return None
+            continue
+        if item_type == "tool":
+            name = str(item.get("name") or "").strip()
+            if name not in QUESTION_TOOLS:
+                continue
+            if str(item.get("output") or "").strip():
+                return None
+            questions = item.get("questions")
+            if not isinstance(questions, list) or not questions:
+                continue
+            out: dict[str, Any] = {
+                "tool": name,
+                "source": "transcript",
+                "questions": questions,
+                "input": {"questions": questions},
+            }
+            call_id = str(item.get("id") or "").strip()
+            if call_id:
+                out["id"] = call_id
+            return out
+    return None
 
 
 def _unquote_arg_value(val: str) -> str:
@@ -636,7 +725,11 @@ def _parse_transcript_line(raw: bytes | None, end: int, tidy: Tidier) -> _Parsed
         if not isinstance(blk, dict):
             continue
         btype = blk.get("type")
-        if btype == "text" and isinstance(blk.get("text"), str):
+        if btype == "thinking":
+            ttext = blk.get("thinking") if isinstance(blk.get("thinking"), str) else blk.get("text")
+            if isinstance(ttext, str) and ttext.strip():
+                add_said("thinking", ttext)
+        elif btype == "text" and isinstance(blk.get("text"), str):
             add_said("text", blk["text"])
         elif btype == "tool_use":
             name = blk.get("name") if isinstance(blk.get("name"), str) else ""
@@ -693,14 +786,18 @@ def _join_lines(lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[str,
     calls: dict[str, dict[str, Any]] = {}
     ended = ""
     for line in lines:
-        for res in line.results:
+        for res_idx, res in enumerate(line.results):
             call = calls.pop(res["id"], None)
             if call is not None:
                 call["output"] = res["output"]
                 call["error"] = res["error"]
             elif orphans:
+                if res.get("offset") is not None:
+                    res["item_seq"] = f"{res['offset']}:r{res_idx}"
                 items.append(res)
-        for item in line.items:
+        for sub_idx, item in enumerate(line.items):
+            if item.get("offset") is not None:
+                item["item_seq"] = f"{item['offset']}:{sub_idx}"
             items.append(item)
             if item.get("type") == "tool" and item.get("id"):
                 calls[item["id"]] = item
@@ -711,16 +808,8 @@ def _join_lines(lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[str,
 
 def _session_started(f: Any, size: int) -> str:
     """Timestamp of the first non-meta, non-sidechain user/assistant row in the first SESSION_HEAD bytes."""
-    lines, _, _ = read_lines_forward(f, 0, size, SESSION_HEAD)
-    for raw, _ in lines:
-        if raw is None or not raw.strip():
-            continue
-        try:
-            row = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if (isinstance(row, dict)
-                and not row.get("isMeta")
+    for row in _iter_head_json(f, size):
+        if (not row.get("isMeta")
                 and not row.get("isSidechain")
                 and not row.get("isCompactSummary")
                 and not row.get("isVisibleInTranscriptOnly")
@@ -868,10 +957,220 @@ class _ContextCache:
 
 # ---- Claude Code Sessions implementation ------------------------------------
 
-class ClaudeSessions:
+class _BaseJsonlSessions:
+    """Shared pagination, caching, and path-validation base for JSONL transcript backends."""
+
+    kind: str = ""
+    _quiet_rows: frozenset[str] = QUIET_ROWS
+    _use_token_cache: bool = True
+    _skip_raw_after_ctx: tuple[bytes, ...] = ()
+
+    def _init_common(
+        self,
+        root_source: Path | Callable[[], Path] | None,
+        home: str | Path | Callable[[], str] | None,
+        cache_path: Path | Callable[[], Path | None] | None,
+        is_windows: bool | None,
+    ) -> None:
+        self._root_source = root_source
+        self._home_source = home
+        self._is_windows = is_windows
+        self._cache = _ContextCache(cache_path)
+
+    def _default_root(self) -> Path:
+        raise NotImplementedError
+
+    def _root_dir(self) -> Path:
+        if self._root_source is None:
+            return self._default_root()
+        return Path(self._root_source() if callable(self._root_source) else self._root_source)
+
+    def _tidier(self) -> Tidier:
+        if self._home_source is None:
+            return Tidier(is_windows=self._is_windows)
+        home = self._home_source() if callable(self._home_source) else str(self._home_source)
+        return Tidier(home=str(home), is_windows=self._is_windows)
+
+    @staticmethod
+    def _validate_under(candidate: Path, resolved_root: Path, *, require_subdir: bool = False) -> Path | None:
+        try:
+            rp = candidate.resolve()
+            if not rp.is_relative_to(resolved_root) or not rp.is_file():
+                return None
+            if require_subdir and rp.parent == resolved_root:
+                return None
+            return rp
+        except OSError:
+            return None
+
+    @staticmethod
+    def _newest_valid(candidates: Iterable[Path], check: Callable[[Path], Path | None]) -> Path | None:
+        best: Path | None = None
+        best_mtime = -1
+        for cand in candidates:
+            ok = check(cand)
+            if ok is None:
+                continue
+            try:
+                st = ok.stat()
+            except OSError:
+                continue
+            if best is None or st.st_mtime_ns > best_mtime:
+                best = ok
+                best_mtime = st.st_mtime_ns
+        return best
+
+    @staticmethod
+    def _recent_valid(candidates: Iterable[Path], check: Callable[[Path], Path | None], limit: int) -> list[Path]:
+        recent: list[tuple[int, Path]] = []
+        for cand in candidates:
+            ok = check(cand)
+            if ok is None:
+                continue
+            try:
+                recent.append((ok.stat().st_mtime_ns, ok))
+            except OSError:
+                continue
+        recent.sort(key=lambda item: item[0], reverse=True)
+        return [ok for _, ok in recent[:limit]]
+
+    @staticmethod
+    def _target_path(session: dict[str, Any] | Path | str | None, path: Path | None = None) -> Path | None:
+        if path is not None:
+            return path
+        if isinstance(session, (Path, str)) and str(session):
+            return Path(session)
+        if isinstance(session, dict):
+            raw_path = session.get("path")
+            if isinstance(raw_path, (Path, str)) and str(raw_path):
+                return Path(raw_path)
+        return None
+
+    def _tokens_for_path(self, path: Path) -> int:
+        fn = self._context_tokens_fn
+        return self._cache.get_tokens(path, fn) if self._use_token_cache else fn(path)
+
+    def context_tokens(self, session: dict[str, Any] | Path | str | None) -> int:
+        path = self.transcript(session)
+        return 0 if path is None else self._tokens_for_path(path)
+
+    def flush(self) -> None:
+        self._cache.flush()
+
+    def _join(self, lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[str, Any]], str]:
+        return _join_lines(lines, orphans=orphans)
+
+    def turns(
+        self,
+        session: dict[str, Any] | Path | str | None,
+        before: int | None = None,
+        limit: int = DEFAULT_LIMIT,
+        after: int | None = None,
+    ) -> Turns:
+        if isinstance(session, dict):
+            raw_kind = session.get("kind")
+            norm_kind = normalize_session_kind(raw_kind)
+            if norm_kind and norm_kind != self.kind:
+                raise UnsupportedSessionError(f"session kind {raw_kind!r} is not supported")
+        if before is not None and after is not None:
+            raise InvalidOffsetError("cannot specify both before and after")
+        if limit is None:
+            limit = DEFAULT_LIMIT
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > MAX_LIMIT:
+            raise InvalidOffsetError(f"limit must be between 1 and {MAX_LIMIT}")
+        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 0):
+            raise InvalidOffsetError("before must be a non-negative byte offset")
+        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
+            raise InvalidOffsetError("after must be a non-negative byte offset")
+
+        path = self.transcript(session)
+        if path is None:
+            raise SessionNotFoundError("session transcript not found")
+        sid = self._extract_id(session, path=path)
+        tidy = self._tidier()
+
+        try:
+            with open(path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if before is not None:
+                    if before > size:
+                        raise SessionChangedError("the transcript is shorter than that: it was replaced")
+                    if not line_start(f, before):
+                        raise InvalidOffsetError(f"no line of the transcript starts at byte {before}")
+                    return self._window(f, sid, before, limit, tidy, fresh=False, reset=False)
+                if after is not None and after <= size and line_start(f, after):
+                    return self._since(f, sid, size, after, tidy)
+                end = last_line_end(f, size)
+                out = self._window(f, sid, end, limit, tidy, fresh=True, reset=(after is not None))
+                out.started = self._started_fn(f, size)
+                if out.context == 0 and out.from_ > 0:
+                    out.context = self._tokens_for_path(path)
+                return out
+        except SessionError:
+            raise
+        except OSError as exc:
+            raise SessionNotFoundError(f"the transcript could not be read: {exc}") from exc
+
+    def _window(
+        self,
+        f: Any,
+        sid: str,
+        end: int,
+        limit: int,
+        tidy: Tidier,
+        *,
+        fresh: bool,
+        reset: bool,
+    ) -> Turns:
+        lines: list[_ParsedLine] = []
+        count = 0
+        from_off = end
+        found_ctx = False
+        skip_toks = self._skip_raw_after_ctx
+        parse_line = self._parse_line_fn
+        for raw, at, nxt in each_line_back(f, end, include_partial=False):
+            if found_ctx and skip_toks and raw is not None and any(tok in raw for tok in skip_toks):
+                from_off = at
+                if end - at >= SESSION_BACK:
+                    break
+                continue
+            parsed = parse_line(raw, nxt, tidy)
+            if parsed.context > 0:
+                found_ctx = True
+            lines.append(parsed)
+            count += len(parsed.items)
+            from_off = at
+            if count >= limit or end - at >= SESSION_BACK:
+                break
+        lines.reverse()
+        items, ended = self._join(lines, orphans=(from_off > 0))
+        ctx = _context_of(lines)
+        unknown = _unknown_kinds(lines, quiet=self._quiet_rows) if (fresh and not items) else None
+        return Turns(
+            kind=self.kind, id=sid, started="", ended=ended, items=items,
+            from_=from_off, offset=end, earlier=(from_off > 0), more=False,
+            reset=reset, context=ctx, unknown=unknown,
+        )
+
+    def _since(self, f: Any, sid: str, size: int, after: int, tidy: Tidier) -> Turns:
+        raw_lines, at, more = read_lines_forward(f, after, size, SINCE_MAX)
+        parse_line = self._parse_line_fn
+        lines = [parse_line(raw, end, tidy) for raw, end in raw_lines]
+        items, ended = self._join(lines, orphans=(after > 0))
+        return Turns(
+            kind=self.kind, id=sid, started="", ended=ended, items=items,
+            from_=after, offset=at, earlier=(after > 0), more=more,
+            reset=False, context=_context_of(lines), unknown=None,
+        )
+
+
+class ClaudeSessions(_BaseJsonlSessions):
     """Sessions implementation for Claude Code JSONL transcripts."""
 
     kind = "claude"
+    _context_tokens_fn = staticmethod(context_tokens_file)
+    _parse_line_fn = staticmethod(_parse_transcript_line)
+    _started_fn = staticmethod(_session_started)
 
     def __init__(
         self,
@@ -880,23 +1179,15 @@ class ClaudeSessions:
         cache_path: Path | Callable[[], Path | None] | None = None,
         is_windows: bool | None = None,
     ):
-        self._projects_source = projects_dir
-        self._home_source = home
-        self._is_windows = is_windows
-        self._cache = _ContextCache(cache_path)
+        self._init_common(projects_dir, home, cache_path, is_windows)
+
+    def _default_root(self) -> Path:
+        return default_claude_projects()
 
     def _projects_dir(self) -> Path:
-        if self._projects_source is None:
-            return default_claude_projects()
-        return Path(self._projects_source() if callable(self._projects_source) else self._projects_source)
+        return self._root_dir()
 
-    def _tidier(self) -> Tidier:
-        if self._home_source is None:
-            return Tidier(is_windows=self._is_windows)
-        home = self._home_source() if callable(self._home_source) else str(self._home_source)
-        return Tidier(home=str(home), is_windows=self._is_windows)
-
-    def _extract_id(self, session: dict[str, Any] | Path | str | None) -> str:
+    def _extract_id(self, session: dict[str, Any] | Path | str | None, path: Path | None = None) -> str:
         if isinstance(session, dict):
             sid = session.get("id")
             return sid if isinstance(sid, str) else ""
@@ -908,13 +1199,7 @@ class ClaudeSessions:
         """Accept `candidate` only when it resolves to a regular file `<projects_dir>/<folder>/<sid>.jsonl`."""
         if candidate.name != f"{sid}.jsonl":
             return None
-        try:
-            rp = candidate.resolve()
-            if not rp.is_relative_to(resolved_pdir) or rp.parent == resolved_pdir or not rp.is_file():
-                return None
-            return rp
-        except OSError:
-            return None
+        return self._validate_under(candidate, resolved_pdir, require_subdir=True)
 
     def transcript(self, session: dict[str, Any] | Path | str | None) -> Path | None:
         if session is None:
@@ -935,10 +1220,9 @@ class ClaudeSessions:
             return self._validated_path(p, resolved_pdir, p.stem)
         if not isinstance(session, dict):
             return None
-        kind = session.get("kind")
+        kind = normalize_session_kind(session.get("kind"))
         if kind and kind != self.kind:
             return None
-        # Validate id FIRST before touching any path hint or cache entry.
         sid = session.get("id")
         if not valid_session_id(sid):
             return None
@@ -952,37 +1236,24 @@ class ClaudeSessions:
             ok = self._validated_path(cached, resolved_pdir, sid)
             if ok is not None:
                 return ok
-        # Check hinted worktree/repo folders first (O(1) stat instead of scanning all project dirs).
         hints = session.get("hints") or ()
         if isinstance(hints, (str, Path)):
             hints = (hints,)
         for hint in hints:
             if not hint:
                 continue
-            cand = pdir / claude_folder(hint) / f"{sid}.jsonl"
-            ok = self._validated_path(cand, resolved_pdir, sid)
+            ok = self._validated_path(pdir / claude_folder(hint) / f"{sid}.jsonl", resolved_pdir, sid)
             if ok is not None:
                 self._cache.remember_path(sid, ok)
                 return ok
-        # Fallback: scan every project folder under ~/.claude/projects, newest mtime wins.
-        best: Path | None = None
-        best_mtime = -1
         try:
             entries = list(pdir.iterdir())
         except OSError:
             return None
-        for folder in entries:
-            cand = folder / f"{sid}.jsonl"
-            ok = self._validated_path(cand, resolved_pdir, sid)
-            if ok is None:
-                continue
-            try:
-                st = ok.stat()
-            except OSError:
-                continue
-            if best is None or st.st_mtime_ns > best_mtime:
-                best = ok
-                best_mtime = st.st_mtime_ns
+        best = self._newest_valid(
+            (folder / f"{sid}.jsonl" for folder in entries),
+            lambda c: self._validated_path(c, resolved_pdir, sid),
+        )
         if best is not None:
             self._cache.remember_path(sid, best)
         return best
@@ -996,11 +1267,7 @@ class ClaudeSessions:
         head_bytes: int = 128 << 10,
         exclude_ids: set[str] | frozenset[str] = frozenset(),
     ) -> dict[str, Any] | None:
-        """Bounded head-only lookup for an active Claude task whose session was not recorded yet.
-
-        Checks only the task's own project folder under projects_dir, reads at most `head_bytes`
-        per recent .jsonl file, and caches the result by (folder, dir_mtime_ns, max_file_mtime_ns).
-        """
+        """Bounded head-only lookup for an active Claude task whose session was not recorded yet."""
         if not task_id or not folder_hint:
             return None
         pdir = self._projects_dir()
@@ -1061,174 +1328,31 @@ class ClaudeSessions:
         self._cache.remember_task(task_id, folder_key, dir_st.st_mtime_ns, max_file_mtime, "")
         return None
 
-    def context_tokens(self, session: dict[str, Any] | Path | str | None) -> int:
-        path = self.transcript(session)
-        if path is None:
-            return 0
-        return self._cache.get_tokens(path)
-
-    def flush(self) -> None:
-        self._cache.flush()
-
-    def turns(
-        self,
-        session: dict[str, Any] | Path | str | None,
-        before: int | None = None,
-        limit: int = DEFAULT_LIMIT,
-        after: int | None = None,
-    ) -> Turns:
-        if isinstance(session, dict) and session.get("kind") and session.get("kind") != self.kind:
-            raise UnsupportedSessionError(f"session kind {session.get('kind')!r} is not supported")
-        if before is not None and after is not None:
-            raise InvalidOffsetError("cannot specify both before and after")
-        if limit is None:
-            limit = DEFAULT_LIMIT
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > MAX_LIMIT:
-            raise InvalidOffsetError(f"limit must be between 1 and {MAX_LIMIT}")
-        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 0):
-            raise InvalidOffsetError("before must be a non-negative byte offset")
-        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
-            raise InvalidOffsetError("after must be a non-negative byte offset")
-
-        path = self.transcript(session)
-        if path is None:
-            raise SessionNotFoundError("session transcript not found")
-        sid = self._extract_id(session)
-        tidy = self._tidier()
-
-        try:
-            with open(path, "rb") as f:
-                size = os.fstat(f.fileno()).st_size
-                if before is not None:
-                    if before > size:
-                        raise SessionChangedError("the transcript is shorter than that: it was replaced")
-                    if not line_start(f, before):
-                        raise InvalidOffsetError(f"no line of the transcript starts at byte {before}")
-                    return self._window(f, sid, before, limit, tidy, fresh=False, reset=False)
-                if after is not None and after <= size and line_start(f, after):
-                    return self._since(f, sid, size, after, tidy)
-                end = last_line_end(f, size)
-                out = self._window(f, sid, end, limit, tidy, fresh=True, reset=(after is not None))
-                out.started = _session_started(f, size)
-                if out.context == 0 and out.from_ > 0:
-                    out.context = self._cache.get_tokens(path)
-                return out
-        except SessionError:
-            raise
-        except OSError as exc:
-            raise SessionNotFoundError(f"the transcript could not be read: {exc}") from exc
-
-    def _window(
-        self,
-        f: Any,
-        sid: str,
-        end: int,
-        limit: int,
-        tidy: Tidier,
-        *,
-        fresh: bool,
-        reset: bool,
-    ) -> Turns:
-        lines: list[_ParsedLine] = []
-        count = 0
-        from_off = end
-        for raw, at, nxt in each_line_back(f, end, include_partial=False):
-            parsed = _parse_transcript_line(raw, nxt, tidy)
-            lines.append(parsed)
-            count += len(parsed.items)
-            from_off = at
-            if count >= limit or end - at >= SESSION_BACK:
-                break
-        lines.reverse()
-        items, ended = _join_lines(lines, orphans=(from_off > 0))
-        ctx = _context_of(lines)
-        unknown = _unknown_kinds(lines) if (fresh and not items) else None
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=from_off,
-            offset=end,
-            earlier=(from_off > 0),
-            more=False,
-            reset=reset,
-            context=ctx,
-            unknown=unknown,
-        )
-
-    def _since(self, f: Any, sid: str, size: int, after: int, tidy: Tidier) -> Turns:
-        raw_lines, at, more = read_lines_forward(f, after, size, SINCE_MAX)
-        lines = [_parse_transcript_line(raw, end, tidy) for raw, end in raw_lines]
-        items, ended = _join_lines(lines, orphans=(after > 0))
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=after,
-            offset=at,
-            earlier=(after > 0),
-            more=more,
-            reset=False,
-            context=_context_of(lines),
-            unknown=None,
-        )
-
 
 # ---- Antigravity (agy) transcript parsing & Sessions implementation ---------
 
-_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
-_AGY_USER_REQUEST_OPEN_RE = re.compile(r"^\s*<USER_REQUEST>\s*", re.S)
-_AGY_TRAILING_META_RE = re.compile(r"\n<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b.*$", re.S)
-_AGY_QUIET_ROWS = frozenset({"SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE", "GENERIC"})
 _AGY_TRANSCRIPT_NAMES = ("transcript_full.jsonl", "transcript.jsonl")
-
-
-def _extract_agy_user_text(content: str) -> str:
-    raw = str(content or "")
-    m = _AGY_USER_REQUEST_RE.search(raw)
-    if m:
-        return m.group(1).strip()
-    if _AGY_USER_REQUEST_OPEN_RE.match(raw):
-        cleaned = _AGY_USER_REQUEST_OPEN_RE.sub("", raw, count=1)
-        cleaned = _AGY_TRAILING_META_RE.sub("", cleaned)
-        return cleaned.strip()
-    return raw.strip()
 
 
 def _agy_row_context_tokens(row: dict[str, Any]) -> int:
     return _int_token(row.get("input_tokens")) + _int_token(row.get("cache_read_tokens"))
 
 
+def _agy_extract_tokens(row: dict[str, Any]) -> int | None:
+    if row.get("type") in ("PLANNER_RESPONSE", "CHECKPOINT") and row.get("status") in ("DONE", None, ""):
+        tokens = _agy_row_context_tokens(row)
+        if tokens > 0:
+            return tokens
+    return None
+
+
 def agy_context_tokens_file(path: str | Path, max_scan: int = CONTEXT_SCAN_MAX) -> int:
     """Context tokens held by an agy transcript: input + cache_read of its latest DONE PLANNER_RESPONSE or CHECKPOINT."""
-    if not path:
-        return 0
-    try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            if size <= 0:
-                return 0
-            for raw, at, _ in each_line_back(f, size, include_partial=True):
-                if raw is not None and (b'"PLANNER_RESPONSE"' in raw or b'"CHECKPOINT"' in raw):
-                    try:
-                        row = json.loads(raw.decode("utf-8", "replace"))
-                    except ValueError:
-                        row = None
-                    if isinstance(row, dict) and row.get("type") in ("PLANNER_RESPONSE", "CHECKPOINT"):
-                        status = row.get("status")
-                        if status in ("DONE", None, ""):
-                            tokens = _agy_row_context_tokens(row)
-                            if tokens > 0:
-                                return tokens
-                if max_scan >= 0 and size - at >= max_scan:
-                    break
-    except (OSError, TypeError, ValueError):
-        return 0
-    return 0
+    return _scan_context_tokens_back(
+        path, _agy_extract_tokens,
+        need_bytes=(b'"PLANNER_RESPONSE"', b'"CHECKPOINT"'),
+        include_partial=True, max_scan=max_scan,
+    )
 
 
 def _parse_agy_tool_args(raw_args: Any) -> Any:
@@ -1238,6 +1362,32 @@ def _parse_agy_tool_args(raw_args: Any) -> Any:
         except ValueError:
             return raw_args
     return raw_args
+
+
+def _agy_thinking_text(row: Mapping[str, Any]) -> str:
+    """Extract readable thinking/reasoning text from an agy PLANNER_RESPONSE row."""
+    for key in ("thinking", "thought", "reasoning"):
+        val = row.get(key)
+        if isinstance(val, str):
+            clean = val.strip()
+            if clean:
+                return clean
+        elif isinstance(val, list):
+            parts: list[str] = []
+            for blk in val:
+                if isinstance(blk, str) and blk.strip():
+                    parts.append(blk.strip())
+                elif isinstance(blk, Mapping):
+                    txt = blk.get("thinking") if isinstance(blk.get("thinking"), str) else blk.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt.strip())
+            if parts:
+                return "\n".join(parts)
+        elif isinstance(val, Mapping):
+            txt = val.get("thinking") if isinstance(val.get("thinking"), str) else val.get("text")
+            if isinstance(txt, str) and txt.strip():
+                return txt.strip()
+    return ""
 
 
 def _parse_agy_transcript_line(raw: bytes | None, end: int, tidy: Tidier) -> _ParsedLine:
@@ -1282,7 +1432,7 @@ def _parse_agy_transcript_line(raw: bytes | None, end: int, tidy: Tidier) -> _Pa
             return out
         content = row.get("content")
         if isinstance(content, str):
-            text = _extract_agy_user_text(content)
+            text = extract_agy_user_text(content)
             if text:
                 out.talk = True
                 out.at = at
@@ -1297,6 +1447,9 @@ def _parse_agy_transcript_line(raw: bytes | None, end: int, tidy: Tidier) -> _Pa
         out.talk = True
         out.at = at
         out.context = _agy_row_context_tokens(row)
+        thinking = _agy_thinking_text(row)
+        if thinking:
+            out.items.append({"type": "thinking", "at": at, "text": tidy.body(thinking), "offset": end})
         content = row.get("content")
         if isinstance(content, str) and content.strip():
             out.items.append({"type": "text", "at": at, "text": tidy.body(content.strip()), "offset": end})
@@ -1355,7 +1508,7 @@ def _join_agy_lines(lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[
     pending_calls: list[dict[str, Any]] = []
     ended = ""
     for line in lines:
-        for res in line.results:
+        for res_idx, res in enumerate(line.results):
             call = calls_by_id.pop(res["id"], None) if res.get("id") else None
             if call is not None:
                 if call in pending_calls:
@@ -1369,8 +1522,12 @@ def _join_agy_lines(lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[
                 call["output"] = res["output"]
                 call["error"] = res["error"]
             elif orphans and res.get("id"):
+                if res.get("offset") is not None:
+                    res["item_seq"] = f"{res['offset']}:r{res_idx}"
                 items.append(res)
-        for item in line.items:
+        for sub_idx, item in enumerate(line.items):
+            if item.get("offset") is not None:
+                item["item_seq"] = f"{item['offset']}:{sub_idx}"
             items.append(item)
             if item.get("type") == "tool":
                 if item.get("id"):
@@ -1382,25 +1539,22 @@ def _join_agy_lines(lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[
 
 
 def _agy_session_started(f: Any, size: int) -> str:
-    lines, _, _ = read_lines_forward(f, 0, size, SESSION_HEAD)
-    for raw, _ in lines:
-        if raw is None or not raw.strip():
-            continue
-        try:
-            row = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if isinstance(row, dict) and row.get("type") in ("USER_INPUT", "PLANNER_RESPONSE"):
+    for row in _iter_head_json(f, size):
+        if row.get("type") in ("USER_INPUT", "PLANNER_RESPONSE"):
             ts = row.get("created_at")
             if isinstance(ts, str) and ts:
                 return ts
     return ""
 
 
-class AgySessions:
+class AgySessions(_BaseJsonlSessions):
     """Sessions implementation for Antigravity CLI (`agy`) JSONL transcripts."""
 
     kind = "agy"
+    _use_token_cache = False
+    _context_tokens_fn = staticmethod(agy_context_tokens_file)
+    _parse_line_fn = staticmethod(_parse_agy_transcript_line)
+    _started_fn = staticmethod(_agy_session_started)
 
     def __init__(
         self,
@@ -1409,56 +1563,53 @@ class AgySessions:
         cache_path: Path | Callable[[], Path | None] | None = None,
         is_windows: bool | None = None,
     ):
-        self._agy_source = agy_dir
-        self._home_source = home
-        self._is_windows = is_windows
-        self._cache = _ContextCache(cache_path)
+        self._init_common(agy_dir, home, cache_path, is_windows)
+
+    def _default_root(self) -> Path:
+        return default_agy_dir()
 
     def _agy_dir(self) -> Path:
-        if self._agy_source is None:
-            return default_agy_dir()
-        return Path(self._agy_source() if callable(self._agy_source) else self._agy_source)
+        return self._root_dir()
 
-    def _tidier(self) -> Tidier:
-        if self._home_source is None:
-            return Tidier(is_windows=self._is_windows)
-        home = self._home_source() if callable(self._home_source) else str(self._home_source)
-        return Tidier(home=str(home), is_windows=self._is_windows)
+    def _join(self, lines: list[_ParsedLine], orphans: bool) -> tuple[list[dict[str, Any]], str]:
+        return _join_agy_lines(lines, orphans=orphans)
 
-    def _extract_id(self, session: dict[str, Any] | Path | str | None) -> str:
+    def _extract_id(self, session: dict[str, Any] | Path | str | None, path: Path | None = None) -> str:
         if isinstance(session, dict):
             sid = session.get("id")
             if isinstance(sid, str) and sid:
                 return sid
-            raw_path = session.get("path")
-            if isinstance(raw_path, (Path, str)) and str(raw_path):
-                p = Path(raw_path)
-                # <agy_dir>/brain/<cid>/.system_generated/logs/transcript[_full].jsonl
-                if len(p.parts) >= 4 and p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
-                    return p.parent.parent.parent.name
-                return p.stem
+        p = self._target_path(session, path)
+        if p is None:
             return ""
-        if isinstance(session, (Path, str)) and str(session):
-            p = Path(session)
-            if len(p.parts) >= 4 and p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
-                return p.parent.parent.parent.name
-            return p.stem
-        return ""
+        if len(p.parts) >= 4 and p.parent.name == "logs" and p.parent.parent.name == ".system_generated":
+            return p.parent.parent.parent.name
+        return p.stem
 
     def _validated_path(self, candidate: Path, resolved_root: Path) -> Path | None:
         if candidate.name not in _AGY_TRANSCRIPT_NAMES:
             return None
+        return self._validate_under(candidate, resolved_root, require_subdir=False)
+
+    def _prefer_full(self, path: Path, resolved_root: Path) -> Path:
+        """Upgrade compact `transcript.jsonl` to sibling `transcript_full.jsonl` when available and non-empty."""
+        if path.name != "transcript.jsonl":
+            return path
+        full = self._validated_path(path.with_name("transcript_full.jsonl"), resolved_root)
+        if full is None:
+            return path
         try:
-            rp = candidate.resolve()
-            if not rp.is_relative_to(resolved_root) or not rp.is_file():
-                return None
-            return rp
+            if full.stat().st_size > 0 or path.stat().st_size == 0:
+                return full
         except OSError:
-            return None
+            return path
+        return path
 
     def transcript(self, session: dict[str, Any] | Path | str | None) -> Path | None:
-        if isinstance(session, dict) and session.get("kind") and session.get("kind") != self.kind:
-            return None
+        if isinstance(session, dict):
+            kind = normalize_session_kind(session.get("kind"))
+            if kind and kind != self.kind:
+                return None
         adir = self._agy_dir()
         try:
             resolved_root = adir.resolve()
@@ -1466,139 +1617,41 @@ class AgySessions:
             return None
         if isinstance(session, (Path, str)):
             raw_path = str(session)
-            return self._validated_path(Path(raw_path), resolved_root) if raw_path else None
+            if not raw_path:
+                return None
+            ok = self._validated_path(Path(raw_path), resolved_root)
+            return self._prefer_full(ok, resolved_root) if ok is not None else None
         if not isinstance(session, dict):
             return None
         raw_path = session.get("path")
         if isinstance(raw_path, (Path, str)) and str(raw_path):
             ok = self._validated_path(Path(raw_path), resolved_root)
             if ok is not None:
-                return ok
+                return self._prefer_full(ok, resolved_root)
         sid = session.get("id")
         if not valid_session_id(sid):
             return None
         logs = adir / "brain" / sid / ".system_generated" / "logs"
+        first_empty_full: Path | None = None
         for name in _AGY_TRANSCRIPT_NAMES:
             ok = self._validated_path(logs / name, resolved_root)
-            if ok is not None:
-                return ok
-        return None
-
-    def context_tokens(self, session: dict[str, Any] | Path | str | None) -> int:
-        path = self.transcript(session)
-        if path is None:
-            return 0
-        return agy_context_tokens_file(path)
-
-    def flush(self) -> None:
-        self._cache.flush()
-
-    def turns(
-        self,
-        session: dict[str, Any] | Path | str | None,
-        before: int | None = None,
-        limit: int = DEFAULT_LIMIT,
-        after: int | None = None,
-    ) -> Turns:
-        if isinstance(session, dict) and session.get("kind") and session.get("kind") != self.kind:
-            raise UnsupportedSessionError(f"session kind {session.get('kind')!r} is not supported")
-        if before is not None and after is not None:
-            raise InvalidOffsetError("cannot specify both before and after")
-        if limit is None:
-            limit = DEFAULT_LIMIT
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > MAX_LIMIT:
-            raise InvalidOffsetError(f"limit must be between 1 and {MAX_LIMIT}")
-        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 0):
-            raise InvalidOffsetError("before must be a non-negative byte offset")
-        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
-            raise InvalidOffsetError("after must be a non-negative byte offset")
-
-        path = self.transcript(session)
-        if path is None:
-            raise SessionNotFoundError("session transcript not found")
-        sid = self._extract_id(session)
-        tidy = self._tidier()
-
-        try:
-            with open(path, "rb") as f:
-                size = os.fstat(f.fileno()).st_size
-                if before is not None:
-                    if before > size:
-                        raise SessionChangedError("the transcript is shorter than that: it was replaced")
-                    if not line_start(f, before):
-                        raise InvalidOffsetError(f"no line of the transcript starts at byte {before}")
-                    return self._window(f, sid, before, limit, tidy, fresh=False, reset=False)
-                if after is not None and after <= size and line_start(f, after):
-                    return self._since(f, sid, size, after, tidy)
-                end = last_line_end(f, size)
-                out = self._window(f, sid, end, limit, tidy, fresh=True, reset=(after is not None))
-                out.started = _agy_session_started(f, size)
-                if out.context == 0 and out.from_ > 0:
-                    out.context = agy_context_tokens_file(path)
-                return out
-        except SessionError:
-            raise
-        except OSError as exc:
-            raise SessionNotFoundError(f"the transcript could not be read: {exc}") from exc
-
-    def _window(
-        self,
-        f: Any,
-        sid: str,
-        end: int,
-        limit: int,
-        tidy: Tidier,
-        *,
-        fresh: bool,
-        reset: bool,
-    ) -> Turns:
-        lines: list[_ParsedLine] = []
-        count = 0
-        from_off = end
-        for raw, at, nxt in each_line_back(f, end, include_partial=False):
-            parsed = _parse_agy_transcript_line(raw, nxt, tidy)
-            lines.append(parsed)
-            count += len(parsed.items)
-            from_off = at
-            if count >= limit or end - at >= SESSION_BACK:
-                break
-        lines.reverse()
-        items, ended = _join_agy_lines(lines, orphans=(from_off > 0))
-        ctx = _context_of(lines)
-        unknown = _unknown_kinds(lines) if (fresh and not items) else None
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=from_off,
-            offset=end,
-            earlier=(from_off > 0),
-            more=False,
-            reset=reset,
-            context=ctx,
-            unknown=unknown,
-        )
-
-    def _since(self, f: Any, sid: str, size: int, after: int, tidy: Tidier) -> Turns:
-        raw_lines, at, more = read_lines_forward(f, after, size, SINCE_MAX)
-        lines = [_parse_agy_transcript_line(raw, end, tidy) for raw, end in raw_lines]
-        items, ended = _join_agy_lines(lines, orphans=(after > 0))
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=after,
-            offset=at,
-            earlier=(after > 0),
-            more=more,
-            reset=False,
-            context=_context_of(lines),
-            unknown=None,
-        )
+            if ok is None:
+                continue
+            if name == "transcript_full.jsonl":
+                try:
+                    if ok.stat().st_size == 0:
+                        first_empty_full = ok
+                        continue
+                except OSError:
+                    continue
+            if first_empty_full is not None:
+                try:
+                    if ok.stat().st_size == 0:
+                        return first_empty_full
+                except OSError:
+                    pass
+            return ok
+        return first_empty_full
 
 
 # ---- Codex CLI transcript parsing & Sessions implementation -----------------
@@ -1643,41 +1696,28 @@ def _codex_usage_context_tokens(payload: dict[str, Any]) -> int:
     return 0
 
 
+def _codex_extract_tokens(row: dict[str, Any]) -> int | None:
+    rtype = row.get("type")
+    if rtype == "compacted":
+        return 0
+    payload = row.get("payload")
+    if isinstance(payload, dict) and (
+        rtype == "token_usage_record" or (rtype == "event_msg" and payload.get("type") == "token_count")
+    ):
+        tokens = _codex_usage_context_tokens(payload)
+        if tokens > 0:
+            return tokens
+    return None
+
+
 def codex_context_tokens_file(path: str | Path, max_scan: int = CONTEXT_SCAN_MAX) -> int:
     """Context tokens held by a Codex rollout JSONL: latest `token_count` or `token_usage_record`
     input token count, stopping at any `compacted` boundary. Bounded backwards scan from EOF."""
-    if not path:
-        return 0
-    try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            if size <= 0:
-                return 0
-            for raw, at, _ in each_line_back(f, size, include_partial=True):
-                if raw is not None and (
-                    b'"token_count"' in raw or b'"token_usage_record"' in raw or b'"compacted"' in raw
-                ):
-                    try:
-                        row = json.loads(raw.decode("utf-8", "replace"))
-                    except ValueError:
-                        row = None
-                    if isinstance(row, dict):
-                        rtype = row.get("type")
-                        if rtype == "compacted":
-                            return 0
-                        payload = row.get("payload")
-                        if isinstance(payload, dict):
-                            if rtype == "token_usage_record" or (
-                                rtype == "event_msg" and payload.get("type") == "token_count"
-                            ):
-                                tokens = _codex_usage_context_tokens(payload)
-                                if tokens > 0:
-                                    return tokens
-                if max_scan >= 0 and size - at >= max_scan:
-                    break
-    except (OSError, TypeError, ValueError):
-        return 0
-    return 0
+    return _scan_context_tokens_back(
+        path, _codex_extract_tokens,
+        need_bytes=(b'"token_count"', b'"token_usage_record"', b'"compacted"'),
+        include_partial=True, max_scan=max_scan,
+    )
 
 
 def _codex_is_boilerplate_user_block(text: str) -> bool:
@@ -1964,36 +2004,24 @@ def _parse_codex_transcript_line(raw: bytes | None, end: int, tidy: Tidier) -> _
 def _codex_session_started(f: Any, size: int) -> str:
     """Timestamp of the first real conversation item in the first SESSION_HEAD bytes,
     falling back to session_meta's timestamp."""
-    lines, _, _ = read_lines_forward(f, 0, size, SESSION_HEAD)
     meta_ts = ""
-    for raw, _ in lines:
-        if raw is None or not raw.strip():
-            continue
-        try:
-            row = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if not isinstance(row, dict):
-            continue
+    for row in _iter_head_json(f, size, need_bytes=(b'"response_item"', b'"session_meta"')):
         rtype = row.get("type")
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         ts = row.get("timestamp") if isinstance(row.get("timestamp"), str) else ""
         if rtype == "session_meta" and not meta_ts:
             meta_ts = ts or (payload.get("timestamp") if isinstance(payload.get("timestamp"), str) else "")
             continue
-        if rtype == "response_item":
+        if rtype == "response_item" and ts:
             ptype = payload.get("type")
             if ptype == "message":
                 role = payload.get("role")
-                if role == "user" and _codex_message_text(payload.get("content"), filter_user_boilerplate=True):
-                    if ts:
-                        return ts
-                elif role == "assistant" and _codex_message_text(payload.get("content")):
-                    if ts:
-                        return ts
-            elif ptype in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
-                if ts:
+                if (role == "user" and _codex_message_text(payload.get("content"), filter_user_boilerplate=True)) or (
+                    role == "assistant" and _codex_message_text(payload.get("content"))
+                ):
                     return ts
+            elif ptype in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
+                return ts
     return meta_ts
 
 
@@ -2034,10 +2062,24 @@ def _codex_head_session_id(path: Path) -> str:
     return ""
 
 
-class CodexSessions:
+def _codex_matches_id(path: Path, sid: str) -> bool:
+    meta_id = _codex_head_session_id(path)
+    if meta_id:
+        return meta_id == sid
+    # Older files may only identify their session by their canonical filename.
+    match = _CODEX_ROLLOUT_ID_RE.match(path.stem)
+    return path.stem == sid or bool(match and match.group(1) == sid)
+
+
+class CodexSessions(_BaseJsonlSessions):
     """Sessions implementation for Codex CLI (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`) transcripts."""
 
     kind = "codex"
+    _quiet_rows = _CODEX_QUIET_ROWS
+    _skip_raw_after_ctx = (b'"token_count"', b'"token_usage_record"', b'"turn_context"', b'"session_meta"')
+    _context_tokens_fn = staticmethod(codex_context_tokens_file)
+    _parse_line_fn = staticmethod(_parse_codex_transcript_line)
+    _started_fn = staticmethod(_codex_session_started)
 
     def __init__(
         self,
@@ -2046,54 +2088,31 @@ class CodexSessions:
         cache_path: Path | Callable[[], Path | None] | None = None,
         is_windows: bool | None = None,
     ):
-        self._sessions_source = sessions_dir
-        self._home_source = home
-        self._is_windows = is_windows
-        self._cache = _ContextCache(cache_path)
+        self._init_common(sessions_dir, home, cache_path, is_windows)
+
+    def _default_root(self) -> Path:
+        return default_codex_sessions()
 
     def _sessions_dir(self) -> Path:
-        if self._sessions_source is None:
-            return default_codex_sessions()
-        return Path(self._sessions_source() if callable(self._sessions_source) else self._sessions_source)
-
-    def _tidier(self) -> Tidier:
-        if self._home_source is None:
-            return Tidier(is_windows=self._is_windows)
-        home = self._home_source() if callable(self._home_source) else str(self._home_source)
-        return Tidier(home=str(home), is_windows=self._is_windows)
+        return self._root_dir()
 
     def _extract_id(self, session: dict[str, Any] | Path | str | None, path: Path | None = None) -> str:
         if isinstance(session, dict):
             sid = session.get("id")
             if isinstance(sid, str) and sid:
                 return sid
-        target = path
-        if target is None and isinstance(session, (Path, str)) and str(session):
-            target = Path(session)
-        elif target is None and isinstance(session, dict):
-            raw_path = session.get("path")
-            if isinstance(raw_path, (Path, str)) and str(raw_path):
-                target = Path(raw_path)
-        if target is not None:
-            m = _CODEX_ROLLOUT_ID_RE.match(target.stem)
-            if m:
-                return m.group(1)
-            meta_id = _codex_head_session_id(target)
-            if meta_id:
-                return meta_id
-            return target.stem
-        return ""
+        target = self._target_path(session, path)
+        if target is None:
+            return ""
+        m = _CODEX_ROLLOUT_ID_RE.match(target.stem)
+        if m:
+            return m.group(1)
+        return _codex_head_session_id(target) or target.stem
 
     def _validated_path(self, candidate: Path, resolved_root: Path) -> Path | None:
         if candidate.suffix != ".jsonl" or ".." in candidate.name:
             return None
-        try:
-            rp = candidate.resolve()
-            if not rp.is_relative_to(resolved_root) or not rp.is_file():
-                return None
-            return rp
-        except OSError:
-            return None
+        return self._validate_under(candidate, resolved_root, require_subdir=False)
 
     def transcript(self, session: dict[str, Any] | Path | str | None) -> Path | None:
         if session is None:
@@ -2110,7 +2129,7 @@ class CodexSessions:
             return self._validated_path(Path(raw_path), resolved_root) if raw_path else None
         if not isinstance(session, dict):
             return None
-        kind = session.get("kind")
+        kind = normalize_session_kind(session.get("kind"))
         if kind and kind != self.kind:
             return None
         sid = session.get("id")
@@ -2119,7 +2138,7 @@ class CodexSessions:
         explicit = session.get("path")
         if isinstance(explicit, (Path, str)) and str(explicit):
             ok = self._validated_path(Path(explicit), resolved_root)
-            if ok is not None:
+            if ok is not None and (not sid or _codex_matches_id(ok, sid)):
                 if valid_session_id(sid):
                     self._cache.remember_path(sid, ok)
                 return ok
@@ -2128,167 +2147,28 @@ class CodexSessions:
         cached = self._cache.cached_path(sid)
         if cached is not None:
             ok = self._validated_path(cached, resolved_root)
-            if ok is not None:
+            if ok is not None and _codex_matches_id(ok, sid):
                 return ok
-        # Fast filename-suffix match: `rollout-YYYY-MM-DDTHH-MM-SS-<sid>.jsonl` or `<sid>.jsonl`.
-        best: Path | None = None
-        best_mtime = -1
         try:
             direct_hits = list(sdir.rglob(f"*{sid}.jsonl"))
         except OSError:
             return None
-        for cand in direct_hits:
-            name = cand.name
-            if name != f"{sid}.jsonl" and not name.endswith(f"-{sid}.jsonl"):
-                continue
-            ok = self._validated_path(cand, resolved_root)
-            if ok is None:
-                continue
-            try:
-                st = ok.stat()
-            except OSError:
-                continue
-            if best is None or st.st_mtime_ns > best_mtime:
-                best = ok
-                best_mtime = st.st_mtime_ns
+        best = self._newest_valid(
+            (c for c in direct_hits if c.name == f"{sid}.jsonl" or c.name.endswith(f"-{sid}.jsonl")),
+            lambda c: (ok if (ok := self._validated_path(c, resolved_root)) is not None and _codex_matches_id(ok, sid) else None),
+        )
         if best is not None:
             self._cache.remember_path(sid, best)
             return best
-        # Fallback: bounded head peek on recent rollout-*.jsonl files whose filename omits sid.
-        recent: list[tuple[int, Path]] = []
         try:
-            for cand in sdir.rglob("rollout-*.jsonl"):
-                ok = self._validated_path(cand, resolved_root)
-                if ok is None:
-                    continue
-                try:
-                    recent.append((ok.stat().st_mtime_ns, ok))
-                except OSError:
-                    continue
+            rollouts = list(sdir.rglob("rollout-*.jsonl"))
         except OSError:
             return None
-        recent.sort(key=lambda item: item[0], reverse=True)
-        for _, ok in recent[:_CODEX_FALLBACK_SCAN_MAX]:
+        for ok in self._recent_valid(rollouts, lambda c: self._validated_path(c, resolved_root), _CODEX_FALLBACK_SCAN_MAX):
             if _codex_head_session_id(ok) == sid:
                 self._cache.remember_path(sid, ok)
                 return ok
         return None
-
-    def context_tokens(self, session: dict[str, Any] | Path | str | None) -> int:
-        path = self.transcript(session)
-        if path is None:
-            return 0
-        return self._cache.get_tokens(path, codex_context_tokens_file)
-
-    def flush(self) -> None:
-        self._cache.flush()
-
-    def turns(
-        self,
-        session: dict[str, Any] | Path | str | None,
-        before: int | None = None,
-        limit: int = DEFAULT_LIMIT,
-        after: int | None = None,
-    ) -> Turns:
-        if isinstance(session, dict) and session.get("kind") and session.get("kind") != self.kind:
-            raise UnsupportedSessionError(f"session kind {session.get('kind')!r} is not supported")
-        if before is not None and after is not None:
-            raise InvalidOffsetError("cannot specify both before and after")
-        if limit is None:
-            limit = DEFAULT_LIMIT
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > MAX_LIMIT:
-            raise InvalidOffsetError(f"limit must be between 1 and {MAX_LIMIT}")
-        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 0):
-            raise InvalidOffsetError("before must be a non-negative byte offset")
-        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
-            raise InvalidOffsetError("after must be a non-negative byte offset")
-
-        path = self.transcript(session)
-        if path is None:
-            raise SessionNotFoundError("session transcript not found")
-        sid = self._extract_id(session, path=path)
-        tidy = self._tidier()
-
-        try:
-            with open(path, "rb") as f:
-                size = os.fstat(f.fileno()).st_size
-                if before is not None:
-                    if before > size:
-                        raise SessionChangedError("the transcript is shorter than that: it was replaced")
-                    if not line_start(f, before):
-                        raise InvalidOffsetError(f"no line of the transcript starts at byte {before}")
-                    return self._window(f, sid, before, limit, tidy, fresh=False, reset=False)
-                if after is not None and after <= size and line_start(f, after):
-                    return self._since(f, sid, size, after, tidy)
-                end = last_line_end(f, size)
-                out = self._window(f, sid, end, limit, tidy, fresh=True, reset=(after is not None))
-                out.started = _codex_session_started(f, size)
-                if out.context == 0 and out.from_ > 0:
-                    out.context = self._cache.get_tokens(path, codex_context_tokens_file)
-                return out
-        except SessionError:
-            raise
-        except OSError as exc:
-            raise SessionNotFoundError(f"the transcript could not be read: {exc}") from exc
-
-    def _window(
-        self,
-        f: Any,
-        sid: str,
-        end: int,
-        limit: int,
-        tidy: Tidier,
-        *,
-        fresh: bool,
-        reset: bool,
-    ) -> Turns:
-        lines: list[_ParsedLine] = []
-        count = 0
-        from_off = end
-        for raw, at, nxt in each_line_back(f, end, include_partial=False):
-            parsed = _parse_codex_transcript_line(raw, nxt, tidy)
-            lines.append(parsed)
-            count += len(parsed.items)
-            from_off = at
-            if count >= limit or end - at >= SESSION_BACK:
-                break
-        lines.reverse()
-        items, ended = _join_lines(lines, orphans=(from_off > 0))
-        ctx = _context_of(lines)
-        unknown = _unknown_kinds(lines, quiet=_CODEX_QUIET_ROWS) if (fresh and not items) else None
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=from_off,
-            offset=end,
-            earlier=(from_off > 0),
-            more=False,
-            reset=reset,
-            context=ctx,
-            unknown=unknown,
-        )
-
-    def _since(self, f: Any, sid: str, size: int, after: int, tidy: Tidier) -> Turns:
-        raw_lines, at, more = read_lines_forward(f, after, size, SINCE_MAX)
-        lines = [_parse_codex_transcript_line(raw, end, tidy) for raw, end in raw_lines]
-        items, ended = _join_lines(lines, orphans=(after > 0))
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=after,
-            offset=at,
-            earlier=(after > 0),
-            more=more,
-            reset=False,
-            context=_context_of(lines),
-            unknown=None,
-        )
 
 
 # ---- pi transcript parsing & Sessions implementation ------------------------
@@ -2342,37 +2222,24 @@ def _pi_usage_context_tokens(usage: Any) -> int:
     )
 
 
+def _pi_extract_tokens(row: dict[str, Any]) -> int | None:
+    rtype = row.get("type")
+    if rtype == "compaction":
+        return 0
+    if rtype == "message":
+        msg = row.get("message")
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            tokens = _pi_usage_context_tokens(msg.get("usage"))
+            if tokens > 0:
+                return tokens
+    return None
+
+
 def pi_context_tokens_file(path: str | Path, max_scan: int = CONTEXT_SCAN_MAX) -> int:
     """Context size of a pi transcript: latest assistant message input+cache tokens (stopping at compaction)."""
-    try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            end = last_line_end(f, size)
-            for raw, at, _ in each_line_back(f, end, include_partial=False):
-                if end - at > max_scan:
-                    break
-                if raw is None or not raw.strip():
-                    continue
-                try:
-                    row = json.loads(raw.decode("utf-8", "replace"))
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                rtype = row.get("type")
-                if rtype == "compaction":
-                    return 0
-                if rtype != "message":
-                    continue
-                msg = row.get("message")
-                if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                    continue
-                tokens = _pi_usage_context_tokens(msg.get("usage"))
-                if tokens > 0:
-                    return tokens
-    except OSError:
-        pass
-    return 0
+    return _scan_context_tokens_back(
+        path, _pi_extract_tokens, include_partial=False, max_scan=max_scan,
+    )
 
 
 def _pi_content_text(content: Any) -> str:
@@ -2501,17 +2368,8 @@ def _parse_pi_transcript_line(raw: bytes | None, end: int, tidy: Tidier) -> _Par
 def _pi_session_started(f: Any, size: int) -> str:
     """Timestamp of the first user/assistant message in the first SESSION_HEAD bytes,
     falling back to the opening `session` row's timestamp."""
-    lines, _, _ = read_lines_forward(f, 0, size, SESSION_HEAD)
     meta_ts = ""
-    for raw, _ in lines:
-        if raw is None or not raw.strip():
-            continue
-        try:
-            row = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if not isinstance(row, dict):
-            continue
+    for row in _iter_head_json(f, size):
         ts = row.get("timestamp") if isinstance(row.get("timestamp"), str) else ""
         rtype = row.get("type")
         if rtype == "session" and ts and not meta_ts:
@@ -2524,10 +2382,14 @@ def _pi_session_started(f: Any, size: int) -> str:
     return meta_ts
 
 
-class PiSessions:
+class PiSessions(_BaseJsonlSessions):
     """Sessions implementation for pi (`~/.pi/agent/sessions/--<encoded-cwd>--/<ts>_<id>.jsonl`) transcripts."""
 
     kind = "pi"
+    _quiet_rows = _PI_QUIET_ROWS
+    _context_tokens_fn = staticmethod(pi_context_tokens_file)
+    _parse_line_fn = staticmethod(_parse_pi_transcript_line)
+    _started_fn = staticmethod(_pi_session_started)
 
     def __init__(
         self,
@@ -2536,54 +2398,32 @@ class PiSessions:
         cache_path: Path | Callable[[], Path | None] | None = None,
         is_windows: bool | None = None,
     ):
-        self._sessions_source = sessions_dir
-        self._home_source = home
-        self._is_windows = is_windows
-        self._cache = _ContextCache(cache_path)
+        self._init_common(sessions_dir, home, cache_path, is_windows)
+
+    def _default_root(self) -> Path:
+        return default_pi_sessions()
 
     def _sessions_dir(self) -> Path:
-        if self._sessions_source is None:
-            return default_pi_sessions()
-        return Path(self._sessions_source() if callable(self._sessions_source) else self._sessions_source)
-
-    def _tidier(self) -> Tidier:
-        if self._home_source is None:
-            return Tidier(is_windows=self._is_windows)
-        home = self._home_source() if callable(self._home_source) else str(self._home_source)
-        return Tidier(home=str(home), is_windows=self._is_windows)
+        return self._root_dir()
 
     def _extract_id(self, session: dict[str, Any] | Path | str | None, path: Path | None = None) -> str:
         if isinstance(session, dict):
             sid = session.get("id")
             if isinstance(sid, str) and sid:
                 return sid
-        target = path
-        if target is None and isinstance(session, (Path, str)) and str(session):
-            target = Path(session)
-        elif target is None and isinstance(session, dict):
-            raw_path = session.get("path")
-            if isinstance(raw_path, (Path, str)) and str(raw_path):
-                target = Path(raw_path)
-        if target is not None:
-            meta_id, _ = pi_read_meta_head(target)
-            if meta_id:
-                return meta_id
-            m = _PI_FILENAME_ID_RE.match(target.stem)
-            if m:
-                return m.group(1)
-            return target.stem
-        return ""
+        target = self._target_path(session, path)
+        if target is None:
+            return ""
+        meta_id, _ = pi_read_meta_head(target)
+        if meta_id:
+            return meta_id
+        m = _PI_FILENAME_ID_RE.match(target.stem)
+        return m.group(1) if m else target.stem
 
     def _validated_path(self, candidate: Path, resolved_root: Path) -> Path | None:
         if candidate.suffix != ".jsonl" or ".." in candidate.name:
             return None
-        try:
-            rp = candidate.resolve()
-            if not rp.is_relative_to(resolved_root) or rp.parent == resolved_root or not rp.is_file():
-                return None
-            return rp
-        except OSError:
-            return None
+        return self._validate_under(candidate, resolved_root, require_subdir=True)
 
     @staticmethod
     def _matches_sid(path: Path, sid: str) -> bool:
@@ -2608,7 +2448,7 @@ class PiSessions:
             return self._validated_path(Path(raw_path), resolved_root) if raw_path else None
         if not isinstance(session, dict):
             return None
-        kind = session.get("kind")
+        kind = normalize_session_kind(session.get("kind"))
         if kind and kind != self.kind:
             return None
         sid = session.get("id")
@@ -2628,7 +2468,6 @@ class PiSessions:
             ok = self._validated_path(cached, resolved_root)
             if ok is not None and self._matches_sid(ok, sid):
                 return ok
-        # Check hinted cwd folders first (O(1) directory lookup).
         hints = session.get("hints") or ()
         if isinstance(hints, (str, Path)):
             hints = (hints,)
@@ -2654,186 +2493,38 @@ class PiSessions:
         for folder in hint_folders:
             if not folder.is_dir():
                 continue
-            best_hint: Path | None = None
-            best_mtime = -1
             try:
                 cands = list(folder.glob("*.jsonl"))
             except OSError:
                 continue
-            for cand in cands:
-                ok = self._validated_path(cand, resolved_root)
-                if ok is None or not self._matches_sid(ok, sid):
-                    continue
-                try:
-                    st = ok.stat()
-                except OSError:
-                    continue
-                if best_hint is None or st.st_mtime_ns > best_mtime:
-                    best_hint = ok
-                    best_mtime = st.st_mtime_ns
+            best_hint = self._newest_valid(
+                cands,
+                lambda c: (ok if (ok := self._validated_path(c, resolved_root)) is not None and self._matches_sid(ok, sid) else None),
+            )
             if best_hint is not None:
                 self._cache.remember_path(sid, best_hint)
                 return best_hint
-        # Fast filename-suffix match across session folders: `<ts>_<sid>.jsonl` or `<sid>.jsonl`.
-        best: Path | None = None
-        best_mtime = -1
         try:
             direct_hits = list(sdir.rglob(f"*{sid}.jsonl"))
         except OSError:
             return None
-        for cand in direct_hits:
-            name = cand.name
-            if name != f"{sid}.jsonl" and not name.endswith(f"_{sid}.jsonl"):
-                continue
-            ok = self._validated_path(cand, resolved_root)
-            if ok is None:
-                continue
-            try:
-                st = ok.stat()
-            except OSError:
-                continue
-            if best is None or st.st_mtime_ns > best_mtime:
-                best = ok
-                best_mtime = st.st_mtime_ns
+        best = self._newest_valid(
+            (c for c in direct_hits if c.name == f"{sid}.jsonl" or c.name.endswith(f"_{sid}.jsonl")),
+            lambda c: self._validated_path(c, resolved_root),
+        )
         if best is not None:
             self._cache.remember_path(sid, best)
             return best
-        # Bounded head peek on recent jsonl files whose filename omits sid.
-        recent: list[tuple[int, Path]] = []
         try:
-            for cand in sdir.rglob("*.jsonl"):
-                ok = self._validated_path(cand, resolved_root)
-                if ok is None:
-                    continue
-                try:
-                    recent.append((ok.stat().st_mtime_ns, ok))
-                except OSError:
-                    continue
+            all_jsonl = list(sdir.rglob("*.jsonl"))
         except OSError:
             return None
-        recent.sort(key=lambda item: item[0], reverse=True)
-        for _, ok in recent[:_PI_FALLBACK_SCAN_MAX]:
+        for ok in self._recent_valid(all_jsonl, lambda c: self._validated_path(c, resolved_root), _PI_FALLBACK_SCAN_MAX):
             meta_id, _ = pi_read_meta_head(ok)
             if meta_id == sid:
                 self._cache.remember_path(sid, ok)
                 return ok
         return None
-
-    def context_tokens(self, session: dict[str, Any] | Path | str | None) -> int:
-        path = self.transcript(session)
-        if path is None:
-            return 0
-        return self._cache.get_tokens(path, pi_context_tokens_file)
-
-    def flush(self) -> None:
-        self._cache.flush()
-
-    def turns(
-        self,
-        session: dict[str, Any] | Path | str | None,
-        before: int | None = None,
-        limit: int = DEFAULT_LIMIT,
-        after: int | None = None,
-    ) -> Turns:
-        if isinstance(session, dict) and session.get("kind") and session.get("kind") != self.kind:
-            raise UnsupportedSessionError(f"session kind {session.get('kind')!r} is not supported")
-        if before is not None and after is not None:
-            raise InvalidOffsetError("cannot specify both before and after")
-        if limit is None:
-            limit = DEFAULT_LIMIT
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > MAX_LIMIT:
-            raise InvalidOffsetError(f"limit must be between 1 and {MAX_LIMIT}")
-        if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 0):
-            raise InvalidOffsetError("before must be a non-negative byte offset")
-        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
-            raise InvalidOffsetError("after must be a non-negative byte offset")
-
-        path = self.transcript(session)
-        if path is None:
-            raise SessionNotFoundError("session transcript not found")
-        sid = self._extract_id(session, path=path)
-        tidy = self._tidier()
-
-        try:
-            with open(path, "rb") as f:
-                size = os.fstat(f.fileno()).st_size
-                if before is not None:
-                    if before > size:
-                        raise SessionChangedError("the transcript is shorter than that: it was replaced")
-                    if not line_start(f, before):
-                        raise InvalidOffsetError(f"no line of the transcript starts at byte {before}")
-                    return self._window(f, sid, before, limit, tidy, fresh=False, reset=False)
-                if after is not None and after <= size and line_start(f, after):
-                    return self._since(f, sid, size, after, tidy)
-                end = last_line_end(f, size)
-                out = self._window(f, sid, end, limit, tidy, fresh=True, reset=(after is not None))
-                out.started = _pi_session_started(f, size)
-                if out.context == 0 and out.from_ > 0:
-                    out.context = self._cache.get_tokens(path, pi_context_tokens_file)
-                return out
-        except SessionError:
-            raise
-        except OSError as exc:
-            raise SessionNotFoundError(f"the transcript could not be read: {exc}") from exc
-
-    def _window(
-        self,
-        f: Any,
-        sid: str,
-        end: int,
-        limit: int,
-        tidy: Tidier,
-        *,
-        fresh: bool,
-        reset: bool,
-    ) -> Turns:
-        lines: list[_ParsedLine] = []
-        count = 0
-        from_off = end
-        for raw, at, nxt in each_line_back(f, end, include_partial=False):
-            parsed = _parse_pi_transcript_line(raw, nxt, tidy)
-            lines.append(parsed)
-            count += len(parsed.items)
-            from_off = at
-            if count >= limit or end - at >= SESSION_BACK:
-                break
-        lines.reverse()
-        items, ended = _join_lines(lines, orphans=(from_off > 0))
-        ctx = _context_of(lines)
-        unknown = _unknown_kinds(lines, quiet=_PI_QUIET_ROWS) if (fresh and not items) else None
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=from_off,
-            offset=end,
-            earlier=(from_off > 0),
-            more=False,
-            reset=reset,
-            context=ctx,
-            unknown=unknown,
-        )
-
-    def _since(self, f: Any, sid: str, size: int, after: int, tidy: Tidier) -> Turns:
-        raw_lines, at, more = read_lines_forward(f, after, size, SINCE_MAX)
-        lines = [_parse_pi_transcript_line(raw, end, tidy) for raw, end in raw_lines]
-        items, ended = _join_lines(lines, orphans=(after > 0))
-        return Turns(
-            kind=self.kind,
-            id=sid,
-            started="",
-            ended=ended,
-            items=items,
-            from_=after,
-            offset=at,
-            earlier=(after > 0),
-            more=more,
-            reset=False,
-            context=_context_of(lines),
-            unknown=None,
-        )
 
 
 # ---- Multi-agent registry (Claude Code + agy + Codex + pi implemented; others unsupported) -----
@@ -2850,8 +2541,12 @@ class SessionRegistry:
 
     def _backend(self, session: dict[str, Any] | Path | str | None) -> tuple[str, Any | None]:
         if isinstance(session, dict):
-            kind = str(session.get("kind") or "")
-            return kind, self.backends.get(kind)
+            raw_kind = str(session.get("kind") or "")
+            norm_kind = normalize_session_kind(raw_kind)
+            if not norm_kind:
+                return "", None
+            backend = self.backends.get(norm_kind)
+            return (norm_kind if backend is not None else raw_kind), backend
         if isinstance(session, (Path, str)) and str(session):
             return "claude", self.backends.get("claude")
         return "", None

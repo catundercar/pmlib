@@ -34,8 +34,12 @@ from .envelope import (
     Priority,
     ReportState,
     extract_env_id,
+    extract_env_ids,
     format_deliver_text,
     new_env_id,
+    split_trailing_internal_block,
+    strip_env_anchors,
+    strip_internal_protocol,
 )
 from .mailbox import MailboxItem, MailboxStore
 from .principal import Principal, RoleKind, resolve_local_principal
@@ -114,6 +118,7 @@ __all__ = [
     "endpoint_from_dict",
     "evaluate_batch_readiness",
     "extract_env_id",
+    "extract_env_ids",
     "format_deliver_text",
     "is_news",
     "is_remote_endpoint",
@@ -127,6 +132,9 @@ __all__ = [
     "record_endpoint",
     "resolve_local_principal",
     "safe_endpoint_uid",
+    "split_trailing_internal_block",
+    "strip_env_anchors",
+    "strip_internal_protocol",
     "wake_fields",
     "wake_fields_for",
     "wake_rule",

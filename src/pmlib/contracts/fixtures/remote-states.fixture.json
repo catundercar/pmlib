@@ -8,7 +8,10 @@
       "build_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "capabilities": [
         "advisor",
-        "task_archive"
+        "task_archive",
+        "operations",
+        "quick_project_link",
+        "approval_policy"
       ],
       "now": "2026-11-28 12:00:00",
       "server_now_ms": 1795867200000,
@@ -89,7 +92,17 @@
               "max_calls": 3
             }
           },
-          "compact_tokens": 200000,
+          "approval_policy": {
+            "source": "project",
+            "allow": [
+              {
+                "action": "git_push_ff",
+                "remote": "origin",
+                "branch": "main"
+              }
+            ]
+          },
+          "compact_tokens": 150000,
           "conversation": "/workspace/ledger/projects/alpha/conversation.jsonl",
           "worktrees": "/workspace/worktrees/alpha",
           "helpers": [
@@ -268,7 +281,11 @@
             "source": "global",
             "override": null
           },
-          "compact_tokens": 200000,
+          "approval_policy": {
+            "source": "default",
+            "allow": []
+          },
+          "compact_tokens": 150000,
           "conversation": "/workspace/ledger/projects/notes/conversation.jsonl",
           "worktrees": "",
           "turn": {
@@ -527,11 +544,14 @@
           "terminal": "t20",
           "pane": "hc:t20",
           "cwd": "/workspace/ledger/quick/q-20261128-a1b2/work",
+          "project_slug": null,
+          "project_name": null,
           "turn_count": 1,
           "scratch_files_count": 1,
           "created_at": "2026-11-28 11:45:00",
           "updated_at": "2026-11-28 11:46:00",
           "last_active_ms": 1795867140000,
+          "last_activity_ms": 1795867140000,
           "archived_at": null,
           "promoted_to": null
         }
@@ -589,8 +609,8 @@
         "alpha-0": 4
       },
       "ended_engines": {},
-      "compact_tokens": 200000,
-      "rotate_tokens": 200000
+      "compact_tokens": 150000,
+      "rotate_tokens": 150000
     }
   }
 }

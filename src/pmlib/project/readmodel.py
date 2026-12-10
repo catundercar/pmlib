@@ -9,16 +9,18 @@ import datetime
 import os
 from pathlib import Path
 import re
-import subprocess
-import threading
 from typing import Mapping
 
 from ..errors import NotFound
 from ..home import project_slug
 from ..ledger.deps import evaluate_depends_on
+from ..messaging.envelope import is_bare_hc_notice, strip_internal_protocol
 from ..messaging.mailbox import MailboxStore, merge_receipts_compat
 from ..store import REPO_FILES_MAX, Store, project_folders, registration_slug, valid_slug, valid_task_id, valid_task_number
+from .git_read import DIFF_READ_MAX_BYTES, _git_run, _plain_ref
 from .project import project_display_name
+from .task_diff import query
+from .task_repos import DiffError, legacy_fallback
 
 LOG_LIMIT_DEFAULT = 50
 LOG_LIMIT_MAX = 2000
@@ -30,26 +32,19 @@ COMMITS_MAX = 200
 COMMITS_LIMIT_MAX = 500
 DIFF_LINES_DEFAULT = 400
 DIFF_LINES_MAX = 2000
-DIFF_READ_MAX_BYTES = 2 * 1024 * 1024
 DIFF_LINE_MAX_CHARS = 2000
 STATUS_MAX_BYTES = 1 * 1024 * 1024
-GIT_TIMEOUT = 15
 
 ACTIVE_STATUSES = ("proposed", "in_progress", "review", "blocked", "paused")
 CLOSED_STATUSES = ("merged", "released", "done", "abandoned")
 ATTACHED_STATUSES = ("in_progress", "review", "blocked")
 
 IMAGE_MARK = re.compile(r"\[Image #\d+\][ \t]*")  # as pm-project's model.js IMAGE_MARK
-_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/+-]*$")
 _COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _FULL_HASH_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHORTSTAT_RE = re.compile(r"(\d+) (files? changed|insertions?\(\+\)|deletions?\(-\))")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-_STRIP_GIT_ENV = frozenset({
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE", "GIT_PREFIX", "GIT_EXTERNAL_DIFF",
-})
+
 
 
 class NotFoundError(NotFound):
@@ -78,6 +73,65 @@ def _extract_live(live) -> tuple[frozenset[str] | set[str] | None, frozenset[str
     if isinstance(live, dict):
         return live.get("hc_live"), live.get("tui_panes")
     return getattr(live, "hc_live", None), getattr(live, "tui_panes", None)
+
+
+class OwnerIndex:
+    """Pre-indexed PM ownership lookup matching `owner_of(task, pms)` without repeated `Path.resolve()` calls."""
+
+    def __init__(self, pms: list[dict] | None) -> None:
+        self._pms: list[dict] = list(pms or ())
+        self._resolve_cache: dict[str, str] = {}
+        self._by_slug: dict[str, dict] = {}
+        self._exact_folder: dict[str, dict] = {}
+        self._nested_folders: list[tuple[dict, tuple[str, ...]]] = []
+        self._by_name: dict[str, dict] = {}
+        for p in self._pms:
+            pslug = _pm_slug(p)
+            if pslug and pslug not in self._by_slug:
+                self._by_slug[pslug] = p
+            resolved_folders: list[str] = []
+            for f in project_folders(p):
+                prepo_raw = f.get("path") or ""
+                if not prepo_raw:
+                    continue
+                prepo = self._resolve_path(prepo_raw)
+                if prepo:
+                    resolved_folders.append(prepo)
+                    if prepo not in self._exact_folder:
+                        self._exact_folder[prepo] = p
+            if resolved_folders:
+                self._nested_folders.append((p, tuple(dict.fromkeys(resolved_folders))))
+            pproj = str(p.get("project") or "").lower()
+            if pproj and pproj not in self._by_name:
+                self._by_name[pproj] = p
+
+    def _resolve_path(self, raw_path: str) -> str:
+        hit = self._resolve_cache.get(raw_path)
+        if hit is None:
+            hit = str(Path(raw_path).resolve())
+            self._resolve_cache[raw_path] = hit
+        return hit
+
+    def owner_of(self, task: Mapping) -> dict | None:
+        pslug = str(task.get("project_slug") or "").strip()
+        if pslug and valid_slug(pslug):
+            hit = self._by_slug.get(pslug)
+            if hit is not None:
+                return hit
+        raw_repo = task.get("repo") or ""
+        repo = self._resolve_path(str(raw_repo)) if raw_repo else ""
+        if repo:
+            exact = self._exact_folder.get(repo)
+            if exact is not None:
+                return exact
+            for p, folders in self._nested_folders:
+                for prepo in folders:
+                    if repo.startswith(prepo + "/") or repo.startswith(prepo + os.sep):
+                        return p
+        tproj = str(task.get("project") or "").lower()
+        if tproj:
+            return self._by_name.get(tproj)
+        return None
 
 
 def owner_of(task: dict, pms: list[dict]) -> dict | None:
@@ -191,6 +245,7 @@ def project_lost(
     ended=None,
     repo_exists: bool | None = None,
     reattaching: set[str] | frozenset[str] = frozenset(),
+    owner_index: OwnerIndex | None = None,
 ) -> dict | None:
     """Agents of one non-archived project whose local herdr-core terminals disappeared without being closed on purpose.
 
@@ -223,9 +278,12 @@ def project_lost(
                 lost_pm = {"address": pm_addr, "how": how, **({"at": at} if at else {})}
 
     all_pms = pms if pms is not None else [reg]
+    idx = owner_index if owner_index is not None else OwnerIndex(all_pms)
     lost_threads: list[dict] = []
     for t in tasks or []:
         if not isinstance(t, Mapping):
+            continue
+        if not task_lost(t, hc_live, tui_panes, ended):
             continue
         tid = t.get("id") or ""
         pane = t.get("pane") or ""
@@ -235,10 +293,8 @@ def project_lost(
         # that was merely parked on the PM's own terminal (`cmd_new` without `--pane ""`).
         if not pane.startswith("hc:") or "/" in pane or pane in (pm_pane, prev_pm_pane):
             continue
-        owner = owner_of(t, all_pms)
+        owner = idx.owner_of(t)
         if not owner or (owner.get("name") or "") != pm_name:
-            continue
-        if not task_lost(t, hc_live, tui_panes, ended):
             continue
         addr = pane[3:]
         ended_row = (ended or {}).get(addr)
@@ -401,6 +457,7 @@ def compute_counts(
     tui_panes=None,
     today: str = "",
     shown: set[str] | frozenset[str] | None = None,
+    owner_index: OwnerIndex | None = None,
 ) -> dict:
     """Compute canonical per-PM counts and overview totals using pm.py's unified rules.
 
@@ -416,6 +473,7 @@ def compute_counts(
             by_pm[name] = _empty_pm_counts()
 
     reviews = review_map(tasks, shown=shown)
+    idx = owner_index if owner_index is not None else OwnerIndex(pms)
     unclaimed_blocked = 0
 
     for t in tasks:
@@ -423,7 +481,7 @@ def compute_counts(
             continue
         if reviews.get(t.get("review_of")) is t:
             continue
-        owner = owner_of(t, pms)
+        owner = idx.owner_of(t)
         pm_name = owner["name"] if owner else ""
         status, is_answered = folded_status(t, reviews, answered)
         counts = by_pm.get(pm_name)
@@ -564,13 +622,14 @@ class Projects:
             return True
         return bool(self.store.tasks(slug))
 
-    def _answered_for(self, pms: list[dict], tasks: list[dict]) -> set[str]:
+    def _answered_for(self, pms: list[dict], tasks: list[dict], *, owner_index: OwnerIndex | None = None) -> set[str]:
+        idx = owner_index if owner_index is not None else OwnerIndex(pms)
         blocked: dict[str, dict[str, str]] = {}
         asked: dict[str, str] = {}
         for t in tasks:
             if not isinstance(t, Mapping) or t.get("status") != "blocked" or not t.get("id"):
                 continue
-            owner = owner_of(t, pms)
+            owner = idx.owner_of(t)
             pm_name = owner["name"] if owner else ""
             blocked.setdefault(pm_name, {})[t["id"]] = t.get("title") or ""
             asked[t["id"]] = asked_at(t)
@@ -595,11 +654,13 @@ class Projects:
         tasks: list[dict] | None = None,
         answered: set[str] | frozenset[str] | None = None,
         shown: set[str] | frozenset[str] | None = None,
+        owner_index: OwnerIndex | None = None,
     ) -> dict:
         """Return `{"by_pm": {pm_name: {...}}, "totals": {...}}` using the unified count rules."""
         regs = self.store.registrations() if pms is None else pms
         every = self.store.tasks() if tasks is None else tasks
-        ans = self._answered_for(regs, every) if answered is None else answered
+        idx = owner_index if owner_index is not None else OwnerIndex(regs)
+        ans = self._answered_for(regs, every, owner_index=idx) if answered is None else answered
         day = datetime.datetime.now().strftime("%Y-%m-%d") if today is None else today
         hc_live, tui_panes = _extract_live(self.live if live is None else live)
         return compute_counts(
@@ -610,6 +671,7 @@ class Projects:
             tui_panes=tui_panes,
             today=day,
             shown=shown,
+            owner_index=idx,
         )
 
     def list(self, *, live=None, today: str | None = None) -> list[dict]:
@@ -655,6 +717,22 @@ class Projects:
         if not valid_slug(slug) or not self._project_known(slug):
             raise NotFoundError(f"no project {slug}")
         out = self.store.events(slug, before=before, after=after, limit=limit)
+        raw_events = out.get("events")
+        if isinstance(raw_events, list):
+            cleaned_events: list[dict] = []
+            for ev in raw_events:
+                if isinstance(ev, Mapping) and ev.get("type") == "user" and isinstance(ev.get("text"), str):
+                    raw_txt = ev["text"]
+                    if is_bare_hc_notice(raw_txt):
+                        continue
+                    if "#env_" in raw_txt or "[from" in raw_txt.lower():
+                        cleaned_txt = strip_internal_protocol(raw_txt)
+                        if not cleaned_txt or is_bare_hc_notice(cleaned_txt):
+                            continue
+                        if cleaned_txt != raw_txt:
+                            ev = {**ev, "text": cleaned_txt}
+                cleaned_events.append(ev)
+            out["events"] = cleaned_events
         if before is None:
             primary: list[dict] = []
             dirs_fn = getattr(self.store, "_dirs", None)
@@ -793,11 +871,21 @@ class Projects:
         offset: int = 0,
         limit: int = DIFF_LINES_DEFAULT,
         commits_limit: int = COMMITS_MAX,
+        format: str | None = None,
+        **selectors,
     ) -> dict:
         if not valid_slug(slug) or not self._project_known(slug):
             raise NotFoundError(f"no project {slug}")
         if not valid_task_id(task_id):
             raise ValueError(f"invalid task id: {task_id!r}")
+        if format or selectors:
+            if format != "task-diff-v1" or file is not None or offset:
+                raise DiffError("invalid_request")
+            task = self.store.task(task_id)
+            if not task or not any(t.get("id") == task_id for t in self.store.tasks(slug)):
+                raise DiffError("not_found")
+            return query(self.store, self.sessions, slug, task, self.store.registration(slug),
+                         commit=commit, limit=limit, **selectors)
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > DIFF_LINES_MAX:
@@ -848,6 +936,11 @@ class Projects:
                 branch=branch,
                 base=base_pref,
             )
+        if gd_rc != 0:
+            candidates = [task.get("worktree"), *(f["path"] for f in project_folders(reg))]
+            fallback = legacy_fallback(candidates, task, reg)
+            if fallback:
+                repo_path, gd_rc = fallback, 0
         if gd_rc != 0:
             if commit is not None or file is not None:
                 raise NotFoundError("the project folder is not a git repository")
@@ -990,108 +1083,6 @@ class Projects:
             "uncommitted": uncommitted,
             "recorded_commit": recorded_commit,
         }
-
-
-def _plain_ref(name: object) -> bool:
-    return (
-        isinstance(name, str)
-        and bool(_REF_RE.match(name))
-        and ".." not in name
-        and "//" not in name
-        and not name.endswith("/")
-        and not name.endswith(".lock")
-        and len(name) <= 255
-    )
-
-
-def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIP_GIT_ENV}
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["LC_ALL"] = "C"
-    return env
-
-
-def _git_run(
-    repo: Path,
-    args: list[str],
-    *,
-    max_bytes: int = DIFF_READ_MAX_BYTES,
-    timeout: float = GIT_TIMEOUT,
-    literal_pathspecs: bool = False,
-) -> tuple[bytes, bool, int | None]:
-    cmd = [
-        "git",
-        *(["--literal-pathspecs"] if literal_pathspecs else []),
-        "-C",
-        str(repo),
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.quotepath=false",
-        *args,
-    ]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        env=_git_env(),
-    )
-    assert proc.stdout is not None
-    timed_out = False
-
-    def _on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        try:
-            proc.kill()
-        except OSError:
-            pass
-
-    timer = threading.Timer(timeout, _on_timeout)
-    timer.daemon = True
-    timer.start()
-    buf = bytearray()
-    truncated = False
-    try:
-        while True:
-            need = (max_bytes + 1) - len(buf)
-            if need <= 0:
-                truncated = True
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                break
-            chunk = proc.stdout.read(min(65536, need))
-            if not chunk:
-                break
-            buf.extend(chunk)
-        if len(buf) > max_bytes:
-            truncated = True
-            del buf[max_bytes:]
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-    finally:
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.wait()
-        timer.cancel()
-    if timed_out:
-        return bytes(buf), truncated, None
-    return bytes(buf), truncated, (0 if truncated else proc.returncode)
 
 
 def _git_resolve(repo: Path, ref: str) -> str:

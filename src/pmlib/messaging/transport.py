@@ -14,6 +14,8 @@ except ImportError:  # pragma: no cover - Python 3.7 fallback
     Literal = Any  # type: ignore[misc,assignment]
 
 
+PM_SEND_TIMEOUT_S = 70.0
+
 LinkState = Literal["connected", "connecting", "disconnected", "unauthorized"]
 
 
@@ -91,7 +93,7 @@ class Transport(Protocol):
         item: MailboxItem,
         *,
         if_idle: bool,
-        timeout_s: float = 70.0,
+        timeout_s: float = PM_SEND_TIMEOUT_S,
     ) -> DeliverOutcome: ...
 
     def observe(

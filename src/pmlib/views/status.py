@@ -5,6 +5,10 @@ from pathlib import Path
 import re
 import sys
 
+from ..project.readmodel import Projects
+from ..project import task_diff
+from ..project.diff_policy import SMALL_SOURCE, SMALL_TOTAL, UI_SUFFIXES, parse_numstat_z, side_file, ui_file
+from ..project.flywheel import diff_risk_hint
 from ..commands.emit import exit_with
 from ..context import Context
 from ..discord import DiscordMirror
@@ -18,6 +22,7 @@ from ..ledger.family import format_children_summary, task_children_map
 from ..ledger.ledger import Ledger
 from ..ledger.plan import plan_progress
 from ..ledger.task import ACTIVE, CLOSED, hc_terminal_of, needs_cleanup, started_by_pm, task_number
+from ..manager.seat import inspect_seat_health, live_source_sha
 from ..osutil import clip
 from ..project.project import ProjectRegistry, in_scope
 from ..project.readmodel import owner_of, task_offline
@@ -163,7 +168,8 @@ def cmd_board(a, ctx=None):
 
 def cmd_status(a, ctx=None):
     ctx = Context.from_env() if ctx is None else ctx
-    tr = ctx.config.tr
+    is_zh = ctx.config.lang() == "zh"
+    tr = (lambda en, zh: zh) if is_zh else (lambda en, zh: en)
     ledger = Ledger(ctx)
     projects = ProjectRegistry(ctx)
     listing = ctx.tui.agents()
@@ -175,30 +181,34 @@ def cmd_status(a, ctx=None):
         if x["pane_id"] in pm_panes:
             ctx.out.line(f"  {x['name']}  {x['pane_id']}{' (this session)' if x['pane_id'] == ctx.pane else ''}  "
                          f"{x.get('agent_status')}  {x.get('cwd')}")
-    regs = ctx.home.registrations
-    hc_recs = []
-    if regs.exists():
-        for p in sorted(regs.glob("*.json")):
-            try:
-                rec = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(rec, dict) and rec.get("runtime") == "hc":
-                hc_recs.append(rec)
-    in_hc = [pm for pm in (projects.hc_pm(r.get("repo") or "") for r in hc_recs) if pm]
+    all_regs = [rec for _, rec in ctx.store._registrations_with_stem(copy=False)]
+    hc_recs = [rec for rec in all_regs if isinstance(rec, dict) and rec.get("runtime") == "hc"]
+    in_hc = [pm for pm in (projects.hc_pm(r.get("repo") or registration_slug(r)) for r in hc_recs) if pm]
     live_hc_by_name = {pm["name"]: pm for pm in in_hc}
     for pm in in_hc:
         ctx.out.line(f"  {pm['name']}  {pm['pane_id']}{' (this session)' if pm['pane_id'] == ctx.pane else ''}  "
                      f"{pm['agent_status']}  {pm['cwd']}")
     if not pm_panes and not in_hc:
         ctx.out.line("  (none)")
+    disk_source_sha_box = [None]
+
+    def _lazy_disk_sha():
+        if disk_source_sha_box[0] is None:
+            disk_source_sha_box[0] = live_source_sha(ctx)
+        return disk_source_sha_box[0]
+
     for rec in hc_recs:
         rslug = registration_slug(rec)
         if rec.get("archived") or not (rec.get("repo") or rslug):
             continue
         live_pm = live_hc_by_name.get(rec.get("name"))
         live_state = str(live_pm.get("agent_status") or "") if live_pm else "offline"
-        undel = Delivery(ctx, rec.get("repo") or "", slug=rslug or None).undelivered_status(live_state=live_state)
+        if live_pm and not rec.get("machine"):
+            health = inspect_seat_health(ctx, rec.get("repo") or "", rec, slug=rslug, disk_sha=_lazy_disk_sha)
+            if health and not health["ok"] and health.get("message"):
+                pane = rec.get("pane") or f"hc:{rec.get('terminal') or '?'}"
+                ctx.out.line(f"  ! {rec['name']} ({pane}): {health['message']}")
+        undel = Delivery(ctx, rec.get("repo") or "", slug=rslug or None).undelivered_status(live_state=live_state, rec=rec)
         if undel:
             mins = max(1, int(undel["waiting_seconds"] // 60))
             pane = rec.get("pane") or f"hc:{rec.get('terminal') or '?'}"
@@ -217,7 +227,7 @@ def cmd_status(a, ctx=None):
                 f"  ! {rec['name']}（{pane}）：{what_zh}已等待 {mins} 分钟未送达"
                 f"（状态={st_word}{no_del_zh}{f'，{why}' if why else ''}）",
             ))
-    tasks = ledger.raw_tasks()
+    tasks = ledger.raw_tasks(readonly=True)
     scope = projects.status_scope(tasks, getattr(a, "repo", "."), getattr(a, "all", False))
     pms = projects.pm_records() if scope else []
     # This project's tasks: in its folder or one under it (issues/site-a), or the board's for its PM (owner_of).
@@ -289,12 +299,24 @@ def cmd_status(a, ctx=None):
                         "`retire`):", "\n已汇报、worker 终端还开着（`pm.py idle-workers --close <t>` 关掉；`land`、`retire` 也会关）："))
         for t, term in reported:
             ctx.out.line(f"  {ledger.task_ref(t, by_id)}  hc:{term}  [{t['status']}]  {t['title']}")
+    pm_recs_all = all_regs
     helper_repos = [scope] if scope else list(dict.fromkeys(
-        [p.get("repo") for p in projects.pm_records() if p.get("repo")] + [t["repo"] for t in active if t.get("repo")]))
+        [p.get("repo") for p in pm_recs_all if p.get("repo")] + [t["repo"] for t in active if t.get("repo")]))
+    reg_by_slug = {registration_slug(r): r for r in pm_recs_all if isinstance(r, dict)}
+    reg_folder_idx = ctx.store._reg_folder_index()
+    slug_resolve_cache = {}
+    tasks_by_slug = {}
+    for t in tasks:
+        tslug = ctx.store._task_slug(t, reg_folder_idx, _resolve_cache=slug_resolve_cache)
+        if tslug:
+            tasks_by_slug.setdefault(tslug, []).append(t)
     running_helpers = []
     for hrepo in helper_repos:
-        reconcile_project_helpers_for(ctx, hrepo)
-        running_helpers += project_running_helpers_for(ctx, hrepo)
+        hslug = ctx.store.folder_project_slug(str(hrepo))
+        hreg = reg_by_slug.get(hslug)
+        htasks = tasks_by_slug.get(hslug, ())
+        reconcile_project_helpers_for(ctx, hrepo, reg=hreg, tasks=htasks, slug=hslug)
+        running_helpers += project_running_helpers_for(ctx, hrepo, reg=hreg, tasks=htasks, slug=hslug)
     if running_helpers:
         ctx.out.line(tr("\nRunning helpers (`pm.py helper ls --all` for details):",
                         "\n运行中的 helper（详情见 `pm.py helper ls --all`）："))
@@ -337,10 +359,6 @@ def cmd_status(a, ctx=None):
     ctx.out.line("\n".join(dict.fromkeys(found)) if found else "  (none)")
 
 
-SMALL_SOURCE = 40   # a change the PM may read and land without a reviewer (playbook §4): source lines …
-SMALL_TOTAL = 150   # … and all lines, tests and evidence included
-
-
 def cmd_diff(a, ctx=None):
     """What a task's branch changes against its base, without the diff text: the diffstat, line totals (all, and
     source without tests and evidence), deleted, binary and UI files, and whether it is small enough for the PM to
@@ -352,8 +370,21 @@ def cmd_diff(a, ctx=None):
     except (StoreError, IdentityError):
         raise
     except PmError as e:
+        if getattr(a, "json", False):
+            ctx.out.json(task_diff.error("not_found"))
+            raise SystemExit(1)
         exit_with(ctx, e)
     a.id = task["id"]
+    if getattr(a, "json", False):
+        try:
+            projects = Projects(ctx.store, sessions=ctx.agents.sessions_reader())
+            data = projects.change(ctx.store.task_project_slug(task), a.id, format="task-diff-v1",
+                                   limit=a.limit, commit=a.commit, **task_diff.selectors(a))
+        except (ValueError, PmError) as exc:
+            ctx.out.json(task_diff.error(exc.code if isinstance(exc, task_diff.DiffError) else "not_found"))
+            raise SystemExit(1)
+        ctx.out.line(json.dumps(data, ensure_ascii=True, separators=(",", ":")))
+        return
     worktree, branch = task.get("worktree"), task.get("branch")
     repo = worktree if worktree and Path(worktree).is_dir() else task["repo"]
     if not branch:
@@ -364,16 +395,7 @@ def cmd_diff(a, ctx=None):
     numstat = ctx.git.run(repo, *named, "diff", "--numstat", "-z", span)
     if numstat is None:
         sys.exit(tr(f"git diff {span} failed in {repo}", f"在 {repo} 里 git diff {span} 失败"))
-    files, tokens = [], iter(numstat.split("\0"))
-    for token in tokens:
-        if not token.strip():
-            continue
-        added, removed, path = token.lstrip("\n").split("\t", 2)
-        if not path:  # a rename: the old and new names follow
-            next(tokens, "")
-            path = next(tokens, "")
-        binary = added == "-"
-        files.append((0 if binary else int(added), 0 if binary else int(removed), path, binary))
+    files = parse_numstat_z(numstat)
     deleted = [p for p in (ctx.git.run(repo, *named, "diff", "--name-only", "-z", "--diff-filter=D", span) or "").split("\0")
                if p.strip()]
     source = [f for f in files if not side_file(f[2])]
@@ -413,36 +435,10 @@ def cmd_diff(a, ctx=None):
                     "yourself",
                     f"小改动（§4）：否，{'；'.join(why)}：开审查线程" if why else
                     "小改动（§4）：是，只要不涉及发布、安全、协议，也不改界面：自己读 diff"))
-
-
-def side_file(path):
-    """A test or evidence: not counted as source by `diff`. Docs count: for an agent, a playbook is code."""
-    path = path.lower()  # Tests/ in a Swift package
-    name = Path(path).name
-    return (path.startswith(("evidence/", "tests/", "test/")) or "/tests/" in path or "/test/" in path
-            or name.startswith("test_") or ".test." in name
-            or name.endswith(("_test.py", "_test.go", ".spec.js", ".spec.ts")))
-
-
-UI_SUFFIXES = (".css", ".scss", ".html", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".jsx", ".tsx", ".vue",
-               ".svelte", ".xib", ".storyboard")
-
-
-def ui_file(path, text=None):
-    """A file whose change shows on screen: styles, pages, images, components, Xcode interface files and asset
-    catalogs, a Swift file that imports SwiftUI or UIKit (text: its content on the branch), and a mod's own code and
-    manifest (mods/<mod>/*.js, mod.json, its assets), whose result is visual. Tests are not. Other native UI (an
-    AppKit view, another toolkit) does not show in a name: the PM judges it (§4)."""
-    name = Path(path).name.lower()
-    if side_file(path):
-        return False
-    if name.endswith(UI_SUFFIXES) or ".xcassets/" in path:
-        return True
-    if text and name.endswith(".swift") and re.search(r"^\s*import\s+(SwiftUI|UIKit)\b", text, re.M):
-        return True
-    parts = Path(path).parts
-    return len(parts) >= 3 and parts[0] == "mods" and "scripts" not in parts and (
-        name.endswith((".js", ".mjs", ".ts")) or name == "mod.json")
+    slug = ctx.store.task_project_slug(task)
+    fw_line = diff_risk_hint(ctx, slug, [f[2] for f in files] + list(deleted))
+    if fw_line:
+        ctx.out.line(fw_line)
 
 
 def cmd_find(a, ctx=None):
@@ -468,5 +464,9 @@ def register_status_views(sub):
     so.add_argument("--closed", action="store_true", help="closed tasks too (done, merged, released, …)")
     so.add_argument("--repo", default=".")
     df = sub.add_parser("diff", help="what a task's branch changes: the diffstat and line totals, no diff text")
+    task_diff.options(df)
+    df.add_argument("--json", action="store_true")
+    df.add_argument("--commit")
+    df.add_argument("--limit", type=int, default=200)
     df.add_argument("id")
     sub.add_parser("find").add_argument("--repo", default=".")

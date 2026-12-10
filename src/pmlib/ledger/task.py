@@ -307,7 +307,22 @@ def reconcile_task_endpoint(raw: MutableMapping[str, Any]) -> None:
 
 
 def hc_terminal_of(task: Any) -> str:
-    ep = task_endpoint(task)
+    raw = _raw_dict(task)
+    if raw is None:
+        return ""
+    if "endpoint" not in raw or raw.get("endpoint") is None:
+        pane = raw.get("pane")
+        if type(pane) is str and pane:
+            s = pane.strip()
+            if s.startswith("hc:"):
+                rest = s[3:].strip()
+                if rest and not rest.startswith("sh:"):
+                    return rest
+            elif not raw.get("terminal"):
+                return ""
+        elif not raw.get("terminal"):
+            return ""
+    ep = record_endpoint(raw)
     return ep.hc_target if ep is not None else ""
 
 

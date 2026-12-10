@@ -5,6 +5,8 @@ from . import (
     dispatch as dispatch_cmd,
     dream as dream_cmd,
     events as events_cmd,
+    flywheel as flywheel_cmd,
+    foreground_host,  # eagerly load the installed seat entry point
     helpers as helpers_cmd,
     ledger as ledger_cmd,
     manager as manager_cmd,
@@ -14,6 +16,13 @@ from . import (
     quick as quick_cmd,
     task_archive as task_archive_cmd,
     review as review_cmd,
+    secrets as secrets_cmd,
+    services as services_cmd,
+    timers as timers_cmd,
+    outbox as outbox_cmd,
+    approvals as approvals_cmd,
+    dormancy as dormancy_cmd,
+    workbench as workbench_cmd,
     workers as workers_cmd,
 )
 from ..events import agy_watch, deliver as events_deliver, deps_watch  # noqa: F401
@@ -76,6 +85,13 @@ CORE_COMMANDS = {
     "project": (project_cmd, "cmd_project"),
     "quick": (quick_cmd, "cmd_quick"),
     "helper": (helpers_cmd, "cmd_helper"),
+    "secret": (secrets_cmd, "cmd_secret"),
+    "service": (services_cmd, "cmd_service"),
+    "timer": (timers_cmd, "cmd_timer"),
+    "outbox": (outbox_cmd, "cmd_outbox"),
+    "approval": (approvals_cmd, "cmd_approval"),
+    "dormancy": (dormancy_cmd, "cmd_dormancy"),
+    "workbench": (workbench_cmd, "cmd_workbench"),
     "advise": (helpers_cmd, "cmd_advise"),
     "dash": (dash_view, "cmd_dash"),
     "decide": (memory_cmd, "cmd_decide"),
@@ -85,6 +101,7 @@ CORE_COMMANDS = {
     "adopt": (memory_cmd, "cmd_adopt"),
     "memory": (memory_cmd, "cmd_memory"),
     "dream": (dream_cmd, "cmd_dream"),
+    "flywheel": (flywheel_cmd, "cmd_flywheel"),
     "handover": (manager_cmd, "cmd_handover"),
     "decisions": (memory_cmd, "cmd_decisions"),
     "conversation": (ledger_cmd, "cmd_conversation"),
@@ -127,10 +144,18 @@ def register_core_commands(sub):
     project_cmd.register_project_command(sub)
     quick_cmd.register_quick_command(sub)
     helpers_cmd.register_helper_commands(sub)
+    secrets_cmd.register_secret_command(sub)
+    services_cmd.register_service_command(sub)
+    timers_cmd.register_timer_command(sub)
+    outbox_cmd.register_outbox_command(sub)
+    approvals_cmd.register_approval_command(sub)
+    dormancy_cmd.register_dormancy_command(sub)
+    workbench_cmd.register_workbench_command(sub)
     helpers_cmd.register_advise_command(sub)
     dash_view.register_dash_view(sub)
     memory_cmd.register_memory_commands(sub)
     dream_cmd.register_dream_commands(sub)
+    flywheel_cmd.register_flywheel_commands(sub)
     manager_cmd.register_handover_command(sub)
     memory_cmd.register_decisions_command(sub)
     ledger_cmd.register_conversation_command(sub)

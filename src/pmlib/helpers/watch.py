@@ -7,15 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from ..agents.base import HOOKED_KINDS, terminal_kind
+from ..agents.trust import safe_workspace_dir, workspace_trust_allowed
 from ..context import Context
 from ..events import stalls as stalls_mod
-from ..home import project_slug
 from ..ledger.ledger import Change, Ledger
 from ..ledger.task import Task
 from ..messaging.address import parse_legacy_endpoint
 from ..messaging.typist import unblock_endpoint
 from ..project.conversation import Conversation
 from ..terminals.events import RECONCILE
+from ..terminals.hc import terminal_has_active_report, terminal_record_status
 from ..terminals.screen import classify_stuck_screen, known_prompt_action
 from .records import (
     _clear_helper_cleanup_for,
@@ -43,13 +44,13 @@ class HelperWatcher:
         if not repo:
             return set()
         repo_str = str(repo)
-        slug = project_slug(repo_str)
+        slug = self.ctx.store.folder_project_slug(repo_str)
         reg = self.ctx.store.registration(slug)
         terms = {
             h["terminal"] for h in helper_entries(reg)
             if h.get("terminal") and (h.get("status") == "running" or h.get("cleanup_term"))
         }
-        for t in self._ledger.project_tasks(repo_str):
+        for t in self._ledger.project_tasks(repo_str, readonly=True):
             for h in helper_entries(t):
                 if h.get("terminal") and (h.get("status") == "running" or h.get("cleanup_term")):
                     terms.add(h["terminal"])
@@ -67,12 +68,12 @@ class HelperWatcher:
         if not repo:
             return float(RECONCILE)
         repo_str = str(repo)
-        slug = project_slug(repo_str)
+        slug = self.ctx.store.folder_project_slug(repo_str)
         reg = self.ctx.store.registration(slug)
         owners: list[tuple[str, str, str, str, Any]] = []
         if any(h.get("status") == "running" or h.get("cleanup_term") for h in helper_entries(reg)):
             owners.append(("pm", f"pm-{slug}", slug, repo_str, reg))
-        for t in self._ledger.project_tasks(repo_str):
+        for t in self._ledger.project_tasks(repo_str, readonly=True):
             if any(h.get("status") == "running" or h.get("cleanup_term") for h in helper_entries(t)):
                 owners.append(("task", t["id"], slug, t.get("repo") or repo_str, t))
         if not owners:
@@ -92,10 +93,10 @@ class HelperWatcher:
                     continue  # helper wait handles terminal cleanup (and respects --keep)
                 term = h["terminal"]
                 info = self.ctx.hc.get_raw(term, errors=True) or {}
-                state = (info.get("status") or {}).get("state")
+                state = terminal_record_status(info)[0]
                 bg = bool(self.ctx.procs.background_work(info)) if info.get("state") == "live" and not info.get("error") else False
                 if (info.get("error") or info.get("state") != "live" or (state in ("idle", "done") and not bg)
-                        or (info.get("reported") and not info.get("status"))):
+                        or (info.get("reported") and not terminal_has_active_report(info))):
                     kill_helper_terminal_for(self.ctx, term)
                     _clear_helper_cleanup_for(self.ctx, owner_kind, owner_id, oslug, term)
                 else:
@@ -125,7 +126,7 @@ class HelperWatcher:
                     continue
                 gone = ((info.get("error") or {}).get("kind") == "not_found"
                         or info.get("state") != "live"
-                        or (info.get("reported") and not info.get("status")))
+                        or (info.get("reported") and not terminal_has_active_report(info)))
                 if gone:
                     _harvest_entry_for(
                         self.ctx, owner_kind, owner_id, oslug, orepo, h,
@@ -135,7 +136,7 @@ class HelperWatcher:
                 if is_advisor:
                     # Persistent advisor helpers stay idle between `pm.py advise` rounds to preserve prompt cache.
                     continue
-                state = (info.get("status") or {}).get("state")
+                state = terminal_record_status(info)[0]
                 turn = info.get("turn") or 0
                 stop_key = ("helper", term)
                 if state in ("blocked", "error"):
@@ -152,12 +153,18 @@ class HelperWatcher:
                         due = min(due, stall_grace - (now_m - known[1]))
                         continue
                     raw_screen = self.ctx.hc.read(term)
+                    helper_dir = safe_workspace_dir(h.get("cwd") or "")
+                    allow_helper_trust = bool(helper_dir) and workspace_trust_allowed(self.ctx.config.read())
                     pkind, keys = known_prompt_action(
-                        raw_screen, allow_trust=self.ctx.git.is_owned_worktree(h.get("cwd") or ""),
+                        raw_screen,
+                        allow_trust=allow_helper_trust,
+                        trust_dir=helper_dir or None,
+                        agent_kind=h.get("kind"),
+                        require_trust_dir=True,
                     )
                     auto_key = ("helper-auto", term, pkind)
                     ep = parse_legacy_endpoint(f"hc:{term}", runtime_hint="hc")
-                    pressed = (unblock_endpoint(self.ctx, ep, keys)
+                    pressed = (unblock_endpoint(self.ctx, ep, keys, expected_screen=raw_screen)
                                if keys and stops.get(auto_key, 0) < 2 and ep is not None else False)
                     if pressed is None:  # another typist on this terminal right now: look again, not stuck yet
                         due = min(due, stall_grace)
@@ -222,10 +229,6 @@ class HelperWatcher:
 
 
 # ── Legacy module-level wrappers (Stages 1-5 compatibility bridge) ─────────────────────────────────────────────
-
-
-def active_helper_terminals(repo: str | Path) -> set[str]:
-    return HelperWatcher(Context.from_env()).active_terminals(repo)
 
 
 def watch_helpers(repo: str | Path, stops: dict[Any, Any], bases: Any = None) -> float:

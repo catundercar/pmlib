@@ -23,12 +23,14 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping
 
+from ..project.task_repos import key, merge_entries
 from ..agents import codex_hooks
 from ..context import Context
 from ..errors import Refused
 from ..home import project_slug
 from ..ledger.ledger import Ledger
 from ..messaging.address import Endpoint
+from .brief import node_memories
 from ..messaging.outbox import CONTEXT_FILE, CREDENTIAL_FILE, TaskTokens
 from ..messaging.transports.remote_hc import RemoteHcTransport
 
@@ -129,6 +131,8 @@ def worker_context(ctx: Context, task: Mapping[str, Any]) -> dict[str, Any]:
         "lang": ctx.config.lang() if ctx.config is not None else "en",
         "pm": str(remote.get("pm") or DEFAULT_REMOTE_PM),
         "updated": ctx.clock.now(),
+        # `recall` there reads these: the machine's own ledger has none of this project's memories.
+        "memories": node_memories(ctx, dict(task)),
     }
 
 
@@ -185,10 +189,11 @@ class RemoteWorkspace:
         return res
 
     def codex_hook_args(self, prep: RemotePrep) -> list[str]:
-        """Verify the remote install with our verifier. A local receipt cannot attest to remote files."""
+        """Check target files and target policy against the dispatching runtime."""
         try:
             verifier = Path(codex_hooks.__file__).read_text(encoding="utf-8")
-            response = self.exec(["python3", "-I", "-", prep.worktree, prep.repo], stdin=verifier,
+            reference = codex_hooks.dispatch_reference(self.ctx.home.root, self.ctx.env)
+            response = self.exec(["python3", "-I", "-", prep.worktree, prep.repo, json.dumps(reference)], stdin=verifier,
                                  what="verify installed Codex hooks", check=False)
             args = json.loads(response.get("stdout") or "null") if response.get("code") == 0 else None
             if (isinstance(args, list) and len(args) == 2 and args[0] == "-c"
@@ -497,6 +502,10 @@ def record_remote_worker(ctx: Context, task_id: str, *, machine: str, terminal: 
             raw["remote_history"] = hist[-8:]
         raw["remote"] = {"machine": machine, "terminal": terminal, "epoch": int(epoch), "worktree": prep.worktree,
                          "state_dir": prep.state_dir, "repo": prep.repo, "base_sha": prep.base_sha, "pm": pm_command}
+        merge_entries(raw, [dict(repo_id=key("r", task_id, machine, epoch, prep.worktree), node=machine,
+                                 epoch=epoch, root=prep.worktree, alias=Path(prep.worktree).name,
+                                 base_ref=raw.get("base"), base_oid=prep.base_sha, branch=raw.get("branch"),
+                                 head=None, source="dispatch", ownership="shared")])
         raw["endpoint"] = Endpoint(runtime="hc", machine=machine, terminal=terminal, workspace=prep.worktree,
                                    agent_kind=str((raw.get("worker") or {}).get("kind") or ""),
                                    epoch=int(epoch)).to_dict()

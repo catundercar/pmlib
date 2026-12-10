@@ -33,6 +33,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping
 
+from ..agents.codex_hooks import inject_codex_hook_args
 from ..messaging.address import Endpoint
 from ..messaging.envelope import Envelope, format_deliver_text
 from ..messaging.mailbox import MailboxItem
@@ -40,6 +41,7 @@ from ..messaging.nodes import MAX_SYNC_BYTES, safe_name, signed_request
 from ..messaging.outbox import CONTEXT_FILE, CREDENTIAL_FILE, WorkerObsJournal, WorkerOutbox
 from ..messaging.transports.local_hc import LocalHcTransport
 from ..store import write_atomic
+from ..terminals.hc import terminal_has_active_report, terminal_record_status
 from .wire import HubUnavailable
 
 
@@ -199,8 +201,16 @@ class HcDriver:
         if not task.meta.get("terminal"):
             if not self.worker_command:
                 return "rejected"
-            argv = ["env", f"PM_WORKER_STATE={task.dir}", *self.worker_command]
-            term = self.ctx.hc.start_terminal(f"{task.task_id}", task.worktree or str(task.dir), argv, ())
+            worker_argv = list(self.worker_command)
+            work_dir = task.worktree or str(task.dir)
+            if getattr(self.ctx, "agents", None) is not None:
+                kind = self.ctx.agents.kind_from_argv(worker_argv)
+                if kind:
+                    self.ctx.agents.ensure_workspace_trusted(kind, work_dir)
+                    if kind == "codex" and getattr(self.ctx, "home", None) is not None and getattr(self.ctx, "env", None) is not None:
+                        worker_argv = inject_codex_hook_args(self.ctx, kind, worker_argv, work_dir, work_dir)
+            argv = ["env", f"PM_WORKER_STATE={task.dir}", *worker_argv]
+            term = self.ctx.hc.start_terminal(f"{task.task_id}", work_dir, argv, ())
             if not term:
                 return "not_ready"
             task.save_meta(terminal=str(term))
@@ -232,8 +242,8 @@ class HcDriver:
         err = (info.get("error") or {}).get("kind") if isinstance(info.get("error"), Mapping) else info.get("error")
         if err in ("not_found", "finished") or str(info.get("state") or "") in ("exited", "finished", "removed"):
             return {"status": "", "reported": False, "gone": True}
-        st = info.get("status") if isinstance(info.get("status"), Mapping) else {}
-        return {"status": str(st.get("state") or ""), "reported": info.get("reported") is not False and bool(st),
+        st_state = terminal_record_status(info)[0]
+        return {"status": st_state, "reported": info.get("reported") is not False and terminal_has_active_report(info),
                 "gone": False}
 
 

@@ -9,8 +9,9 @@ from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
 
+from ... import osutil
 from ...context import Context
-from ...terminals.hc import _exec_bin, send_succeeded
+from ...terminals.hc import _exec_bin, send_succeeded, terminal_record_status
 from ..address import Endpoint
 from ..envelope import format_deliver_text
 from ..mailbox import MailboxItem
@@ -36,15 +37,17 @@ def _error_kind(res: Mapping[str, Any] | None) -> tuple[str, str]:
     return "", ""
 
 
+# Agents whose TUI always runs the terminal in raw mode once it reports a status (see `heal_tty`).
+_RAW_TUI_AGENTS = frozenset({"claude"})
+
+
+def _real_hc(ctx: Context) -> bool:
+    """Whether `ctx.hc` drives real local terminals (not a test double), so their termios may be touched."""
+    return getattr(ctx.hc, "_runner", None) is None and type(ctx.hc).__name__ == "HcHost"
+
+
 def _status_state_of(info: Mapping[str, Any] | None) -> str:
-    if not isinstance(info, Mapping):
-        return ""
-    raw = info.get("status")
-    if isinstance(raw, Mapping):
-        return str(raw.get("state") or "").strip().lower()
-    if isinstance(raw, str):
-        return raw.strip().lower()
-    return ""
+    return terminal_record_status(info)[0]
 
 
 def _can_report_status(info: Mapping[str, Any] | None) -> bool:
@@ -269,6 +272,41 @@ class LocalHcTransport:
     def _term_addr(endpoint: Endpoint) -> str:
         return endpoint.hc_target or endpoint.terminal
 
+    def heal_tty(self, endpoint: Endpoint, info: Mapping[str, Any] | None = None, *, healer: Any = None) -> str:
+        """Put a local raw-mode agent's terminal back into raw mode if it was left cooked; "healed", "" or "error:...".
+
+        A cooked terminal under Claude Code turns every Enter into a newline, so a typed prompt never starts a turn
+        and W6 recovery can only retry Enter until it gives up. Acts only on this machine's terminals, only for a
+        Claude Code foreground that has reported a settled status (its startup, which is cooked until Ink enables raw
+        mode, is left alone), and only when that process owns the terminal's foreground (`heal_cooked_agent_tty`)."""
+        if endpoint.machine or endpoint.runtime not in ("", "hc"):
+            return ""
+        if healer is None:
+            if not _real_hc(self.ctx):
+                return ""
+            healer = osutil.heal_cooked_agent_tty
+        if info is None:
+            term = self._term_addr(endpoint)
+            info = self.ctx.hc.get_raw(term, errors=True) if term else None
+        if not isinstance(info, Mapping) or info.get("state") not in (None, "live"):
+            return ""
+        fg = info.get("foreground") if isinstance(info.get("foreground"), Mapping) else {}
+        argv = fg.get("argv") if isinstance(fg.get("argv"), list) else []
+        if osutil.normalize_session_kind(fg.get("name") or (argv[0] if argv else "")) not in _RAW_TUI_AGENTS:
+            return ""
+        if _status_state_of(info) not in ("idle", "done", "working", "blocked"):
+            return ""
+        try:
+            pid = int(fg.get("pid") or 0)
+        except (TypeError, ValueError):
+            return ""
+        if pid <= 1:
+            return ""
+        try:
+            return str(healer(pid) or "")
+        except Exception as err:  # noqa: BLE001 - a probe must never block delivery
+            return f"error:{type(err).__name__}"
+
     def capabilities(self, endpoint: Endpoint, *, pre_info: Mapping[str, Any] | None = None) -> TransportCapabilities:
         if pre_info is None:
             term = self._term_addr(endpoint)
@@ -285,12 +323,20 @@ class LocalHcTransport:
             supports_if_idle=can_report,
         )
 
-    def _build_payload(self, item: MailboxItem, *, occupation_hint: str = "", retry_note: str = "") -> str:
+    def _build_payload(
+        self,
+        item: MailboxItem,
+        *,
+        occupation_hint: str = "",
+        retry_note: str = "",
+        piggyback: str = "",
+    ) -> str:
         return format_deliver_text(
             item.envelope,
             attempt=item.next_attempt(),
             occupation_hint=occupation_hint,
             retry_note=retry_note,
+            piggyback=piggyback,
         )
 
     def deliver(
@@ -302,6 +348,7 @@ class LocalHcTransport:
         timeout_s: float = 70.0,
         occupation_hint: str = "",
         retry_note: str = "",
+        piggyback: str = "",
         pre_info: Mapping[str, Any] | None = None,
     ) -> DeliverOutcome:
         term = self._term_addr(endpoint)
@@ -323,7 +370,10 @@ class LocalHcTransport:
         can_report = _can_report_status(pre_info)
         use_if_idle = bool(if_idle and can_report)
 
-        payload = self._build_payload(item, occupation_hint=occupation_hint, retry_note=retry_note)
+        self.heal_tty(endpoint, pre_info)
+        payload = self._build_payload(
+            item, occupation_hint=occupation_hint, retry_note=retry_note, piggyback=piggyback
+        )
         sent = self.ctx.hc.send(
             term,
             payload,
@@ -355,6 +405,7 @@ class LocalHcTransport:
         timeout_s: float = 70.0,
         occupation_hint: str = "",
         retry_note: str = "",
+        piggyback: str = "",
         pre_info: Mapping[str, Any] | None = None,
     ) -> AsyncDeliverHandle:
         """Launch non-blocking async `hc send` subprocess (or immediate handle when `ctx.hc` is mocked)."""
@@ -368,6 +419,7 @@ class LocalHcTransport:
                 timeout_s=timeout_s,
                 occupation_hint=occupation_hint,
                 retry_note=retry_note,
+                piggyback=piggyback,
                 pre_info=pre_info,
             )
             return _ImmediateDeliverHandle(outcome, now_ms)
@@ -391,8 +443,11 @@ class LocalHcTransport:
         pre_turn = int(pre_info.get("turn") or 0) if (isinstance(pre_info, Mapping) and pre_info.get("turn") is not None) else None
         pre_sms = int(pre_info.get("status_ms") or 0) if (isinstance(pre_info, Mapping) and pre_info.get("status_ms") is not None) else None
         use_if_idle = bool(if_idle and _can_report_status(pre_info))
-        payload = self._build_payload(item, occupation_hint=occupation_hint, retry_note=retry_note)
-        hc_bin = self.ctx.hc.bin() if hasattr(self.ctx.hc, "bin") else "hc"
+        self.heal_tty(endpoint, pre_info)
+        payload = self._build_payload(
+            item, occupation_hint=occupation_hint, retry_note=retry_note, piggyback=piggyback
+        )
+        hc_bin = self.ctx.hc.bin(self.ctx.env or None)
         argv = [_exec_bin(hc_bin, env=self.ctx.env), "send"]
         if use_if_idle:
             argv.extend(("--if", "idle"))
@@ -461,9 +516,7 @@ class LocalHcTransport:
             })
         elif isinstance(info, Mapping):
             t_state = str(info.get("state") or "live").strip().lower()
-            a_state = _status_state_of(info)
-            raw_s = info.get("status")
-            s_msg = str(raw_s.get("msg") or raw_s.get("message") or "").strip() if isinstance(raw_s, Mapping) else ""
+            a_state, s_msg = terminal_record_status(info)
             reported = _can_report_status(info)
             obs.append({
                 "src": "supervisor",

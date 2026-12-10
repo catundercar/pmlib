@@ -13,13 +13,14 @@ from typing import Any, Callable, Iterator, Mapping
 
 from ..context import Clock, Context, seconds_since
 from ..events.deliver import Delivery
-from ..home import project_slug
 from ..ledger.ledger import Change, Ledger, slugify
 from ..ledger.task import Task, hc_terminal_of
 from ..messaging.envelope import P4_BATCH
-from ..osutil import clip
+from ..osutil import clip, strip_screen_env_anchors
 from ..project.conversation import Conversation
+from ..secrets.perms import ensure_private_dir, is_within_root
 from ..store import lock_file, replace_task_file, unlock_file, write_atomic
+from ..terminals.hc import terminal_has_active_report
 from ..workers.send import queue_send_for, terminal_envelope
 from .config import HELPER_SCREEN_LINES, HELPER_TIMEOUT, HELPER_WAIT_MAX_PRINT, _positive_int
 
@@ -105,7 +106,7 @@ def capture_helper_screen_for(
     terminal screen and write them atomically to result_path. Returns the captured text, or "" if empty/unavailable."""
     if not term:
         return ""
-    raw = ctx.hc.read(term, lines=lines)
+    raw = strip_screen_env_anchors(ctx.hc.read(term, lines=lines))
     if not raw:
         return ""
     cleaned = [ln.rstrip() for ln in str(raw).splitlines()]
@@ -122,7 +123,10 @@ def capture_helper_screen_for(
         f"<!-- Captured from terminal screen ({note_en}). -->\n\n",
         f"<!-- 从终端屏幕截取（{note_zh}）。 -->\n\n",
     )
-    write_atomic(Path(result_path), (header + tail + "\n").encode("utf-8"), replace_fn=replace_task_file)
+    target_path = Path(result_path)
+    ensure_private_dir(target_path.parent, within=ctx.home.root)
+    target_mode = 0o600 if is_within_root(target_path, ctx.home.root) else None
+    write_atomic(target_path, (header + tail + "\n").encode("utf-8"), replace_fn=replace_task_file, mode=target_mode)
     return tail
 
 
@@ -323,7 +327,7 @@ def finalize_helper_for(
     hterm = entry.get("terminal") or term
     if kill_term and hterm and transitioned[0]:
         kill_helper_terminal_for(ctx, hterm, remove=remove_term)
-    if notify and transitioned[0]:
+    if transitioned[0] and (notify or (owner_kind == "pm" and entry.get("triage") and status == "blocked")):
         _notify_helper_owner_for(ctx, owner_kind, owner_id, repo, entry, slug=slug)
     return entry, transitioned[0]
 
@@ -355,14 +359,21 @@ def helper_should_wake_pm(ctx: Context, entry: Mapping[str, Any], status: str) -
     """Whether a PM-owned helper notification should wake the PM.
 
     Quiet helpers (`quiet=True`) suppress wake-ups on normal completion (e.g. `land` helpers whose task
-    status transition already woke the PM, or background `auto-dream` helpers). For a quiet task-scoped
-    exec helper (`for_task` set), abnormal failure (`timeout`/`exited`/`blocked`/`error`) still wakes the PM
-    if the target task remains `in_progress`, so a failed delegated merge is never silently lost.
+    status transition already woke the PM, or background `auto-dream` helpers). Approve-delegated merge
+    helpers (`land_helper=True`, `for_task` set) also suppress redundant `done`/`exited` wake-ups once
+    their target task has already reached `merged` or `done`, without affecting ordinary `exec` helpers
+    (such as post-merge deploy helpers). For a quiet task-scoped exec helper (`for_task` set), abnormal
+    failure (`timeout`/`exited`/`failed`/`blocked`/`error`) still wakes the PM if the target task remains
+    `in_progress`, so a failed delegated merge is never silently lost.
     """
+    for_task = str(entry.get("for_task") or "").strip()
+    if entry.get("land_helper") and for_task and status in ("done", "exited"):
+        task = ctx.store.task(for_task)
+        if isinstance(task, Mapping) and task.get("status") in ("merged", "done"):
+            return False
     if not entry.get("quiet"):
         return True
-    for_task = str(entry.get("for_task") or "").strip()
-    if not for_task or status not in ("timeout", "exited", "blocked", "error"):
+    if not for_task or status not in ("timeout", "exited", "failed", "blocked", "error"):
         return False
     task = ctx.store.task(for_task)
     return bool(isinstance(task, Mapping) and task.get("status") == "in_progress")
@@ -431,6 +442,14 @@ def _harvest_entry_for(
     name = entry.get("name") or ""
     result = Path(entry.get("result") or "")
     file_text_val = helper_result_text(result) if entry.get("result") else ""
+    if entry.get("triage") and not file_text_val:
+        task_id = entry["for_task"]
+        summary = ctx.config.tr(
+            f"Triage of {task_id} ended without a conclusion ({reason}). Worker recovery is unconfirmed.",
+            f"{task_id} 的排查未返回结论（{reason}），worker 是否恢复仍待确认。",
+        )
+        return finalize_helper_for(ctx, owner_kind, owner_id, slug, repo, term=term, name=name,
+                                   status="blocked", summary=summary, kill_term=kill_term, notify=notify)
     text = file_text_val
     fallback = ""
     if not text and entry.get("result") and term:
@@ -489,7 +508,7 @@ def reconcile_owner_helpers_for(
             info = ctx.hc.get_raw(term, errors=True) or {}
         gone = ((info.get("error") or {}).get("kind") == "not_found"
                 or (not info.get("error") and info.get("state") != "live")
-                or (info.get("reported") and not info.get("status")))
+                or (info.get("reported") and not terminal_has_active_report(info)))
         if gone:
             entry, _ = _harvest_entry_for(
                 ctx, owner_kind, owner_id, slug, repo, h, reason="gone", kill_term=False, notify=eff_notify,
@@ -499,38 +518,55 @@ def reconcile_owner_helpers_for(
     return out
 
 
-def reconcile_project_helpers_for(ctx: Context, repo: str | Path, notify: bool = True) -> list[dict[str, Any]]:
+def reconcile_project_helpers_for(
+    ctx: Context,
+    repo: str | Path,
+    notify: bool = True,
+    *,
+    reg: dict[str, Any] | None = None,
+    tasks: Sequence[Any] | None = None,
+    slug: str | None = None,
+) -> list[dict[str, Any]]:
     """Reconcile all running helpers across a project's PM registration and tasks.
     Fast-path: does zero hc calls when no running helper exists anywhere in the project."""
     if not repo:
         return []
     repo_str = str(repo)
-    slug = project_slug(repo_str)
-    reg = ctx.store.registration(slug)
-    tasks = Ledger(ctx).project_tasks(repo_str)
-    pm_has = any(h.get("status") == "running" for h in helper_entries(reg))
-    task_owners = [t for t in tasks if any(h.get("status") == "running" for h in helper_entries(t))]
+    eff_slug = slug if slug is not None else ctx.store.folder_project_slug(repo_str)
+    eff_reg = reg if reg is not None else ctx.store.registration(eff_slug)
+    eff_tasks = tasks if tasks is not None else Ledger(ctx).project_tasks(repo_str, readonly=True)
+    pm_has = any(h.get("status") == "running" for h in helper_entries(eff_reg))
+    task_owners = [t for t in eff_tasks if any(h.get("status") == "running" for h in helper_entries(t))]
     if not pm_has and not task_owners:
         return []
     live_rows = ctx.hc.live_rows()
     out: list[dict[str, Any]] = []
     if pm_has:
-        out += reconcile_owner_helpers_for(ctx, "pm", f"pm-{slug}", slug, repo_str, live_rows=live_rows, notify=notify)
+        out += reconcile_owner_helpers_for(ctx, "pm", f"pm-{eff_slug}", eff_slug, repo_str, live_rows=live_rows, notify=notify)
     for t in task_owners:
         out += reconcile_owner_helpers_for(
-            ctx, "task", t["id"], slug, t.get("repo") or repo_str, live_rows=live_rows, notify=notify,
+            ctx, "task", t["id"], eff_slug, t.get("repo") or repo_str, live_rows=live_rows, notify=notify,
         )
     return out
 
 
-def project_running_helpers_for(ctx: Context, repo: str | Path) -> list[dict[str, Any]]:
+def project_running_helpers_for(
+    ctx: Context,
+    repo: str | Path,
+    *,
+    reg: dict[str, Any] | None = None,
+    tasks: Sequence[Any] | None = None,
+    slug: str | None = None,
+) -> list[dict[str, Any]]:
     """All helpers currently marked `running` across this project's PM registration and tasks (no hc calls)."""
     if not repo:
         return []
     repo_str = str(repo)
-    slug = project_slug(repo_str)
-    out = [h for h in helper_entries(ctx.store.registration(slug)) if h.get("status") == "running"]
-    for t in Ledger(ctx).project_tasks(repo_str):
+    eff_slug = slug if slug is not None else ctx.store.folder_project_slug(repo_str)
+    eff_reg = reg if reg is not None else ctx.store.registration(eff_slug)
+    out = [h for h in helper_entries(eff_reg) if h.get("status") == "running"]
+    eff_tasks = tasks if tasks is not None else Ledger(ctx).project_tasks(repo_str, readonly=True)
+    for t in eff_tasks:
         out += [h for h in helper_entries(t) if h.get("status") == "running"]
     return out
 
@@ -538,7 +574,7 @@ def project_running_helpers_for(ctx: Context, repo: str | Path) -> list[dict[str
 def project_active_counts_for(ctx: Context, repo: str | Path) -> tuple[int, list[dict[str, Any]]]:
     """(active_threads_count, running_helpers_list) for enforcing `helpers.project_max`."""
     repo_str = str(repo)
-    tasks = Ledger(ctx).project_tasks(repo_str)
+    tasks = Ledger(ctx).project_tasks(repo_str, readonly=True)
     in_prog = [t for t in tasks if t.get("status") == "in_progress" and not t.get("retired")]
     hc_needed = any(hc_terminal_of(t) for t in in_prog)
     live = ctx.hc.live_terminals() if hc_needed else None
@@ -547,7 +583,7 @@ def project_active_counts_for(ctx: Context, repo: str | Path) -> tuple[int, list
         term = hc_terminal_of(t)
         if not term or live is None or term in live:
             active_threads += 1
-    return active_threads, project_running_helpers_for(ctx, repo_str)
+    return active_threads, project_running_helpers_for(ctx, repo_str, tasks=tasks)
 
 
 def _clear_helper_cleanup_for(ctx: Context, owner_kind: str, owner_id: str, slug: str, term: str) -> None:
@@ -615,125 +651,5 @@ def format_helper_wait_lines(ctx: Context, items: list[dict[str, Any]], as_json:
 # ── Legacy module-level shims (Stages 1-5 compatibility bridge) ─────────────────────────────────────────────
 
 
-def helper_result_path(slug: str, owner_dir: str, name: str) -> Path:
-    return helper_result_path_for(Context.from_env(), slug, owner_dir, name)
-
-
-def capture_helper_screen(
-    term: str,
-    result_path: str | Path,
-    reason: str = "unreported",
-    lines: int = HELPER_SCREEN_LINES,
-) -> str:
-    return capture_helper_screen_for(Context.from_env(), term, result_path, reason=reason, lines=lines)
-
-
-def kill_helper_terminal(term: str, remove: bool = False) -> bool:
-    return kill_helper_terminal_for(Context.from_env(), term, remove=remove)
-
-
-def _helper_wait_lock_path(owner_id: str) -> Path:
-    return _helper_wait_lock_path_for(Context.from_env(), owner_id)
-
-
-@contextlib.contextmanager
-def helper_wait_guard(owner_id: str) -> Iterator[None]:
-    with helper_wait_guard_for(Context.from_env(), owner_id):
-        yield
-
-
 def helper_wait_active(owner_id: str) -> bool:
     return helper_wait_active_for(Context.from_env(), owner_id)
-
-
-def update_helper_owner(
-    owner_kind: str,
-    owner_id: str,
-    slug: str,
-    mutate_fn: Callable[[list[dict[str, Any]]], Any],
-    task_note: str | None = None,
-) -> tuple[dict[str, Any] | None, bool]:
-    return update_helper_owner_for(Context.from_env(), owner_kind, owner_id, slug, mutate_fn, task_note=task_note)
-
-
-def finalize_helper(
-    owner_kind: str,
-    owner_id: str,
-    slug: str,
-    repo: str,
-    *,
-    term: str = "",
-    name: str = "",
-    status: str = "done",
-    summary: str = "",
-    fallback: str = "",
-    kill_term: bool = False,
-    remove_term: bool = False,
-    notify: bool = True,
-    cleanup_term: bool = False,
-    note_text: str = "",
-) -> tuple[dict[str, Any] | None, bool]:
-    return finalize_helper_for(
-        Context.from_env(), owner_kind, owner_id, slug, repo,
-        term=term, name=name, status=status, summary=summary, fallback=fallback,
-        kill_term=kill_term, remove_term=remove_term, notify=notify,
-        cleanup_term=cleanup_term, note_text=note_text,
-    )
-
-
-def _send_to_worker_if_active(owner_id: str, entry: dict[str, Any], msg: str) -> bool:
-    return _send_to_worker_if_active_for(Context.from_env(), owner_id, entry, msg)
-
-
-def _notify_helper_owner(owner_kind: str, owner_id: str, repo: str, entry: dict[str, Any]) -> None:
-    _notify_helper_owner_for(Context.from_env(), owner_kind, owner_id, repo, entry)
-
-
-def _harvest_entry(
-    owner_kind: str,
-    owner_id: str,
-    slug: str,
-    repo: str,
-    entry: dict[str, Any],
-    *,
-    reason: str = "done",
-    kill_term: bool = False,
-    notify: bool = True,
-) -> tuple[dict[str, Any] | None, bool]:
-    return _harvest_entry_for(
-        Context.from_env(), owner_kind, owner_id, slug, repo, entry,
-        reason=reason, kill_term=kill_term, notify=notify,
-    )
-
-
-def reconcile_owner_helpers(
-    owner_kind: str,
-    owner_id: str,
-    slug: str,
-    repo: str,
-    live_rows: dict[str, Any] | None = None,
-    notify: bool = True,
-) -> list[dict[str, Any]]:
-    return reconcile_owner_helpers_for(
-        Context.from_env(), owner_kind, owner_id, slug, repo, live_rows=live_rows, notify=notify,
-    )
-
-
-def reconcile_project_helpers(repo: str | Path, notify: bool = True) -> list[dict[str, Any]]:
-    return reconcile_project_helpers_for(Context.from_env(), repo, notify=notify)
-
-
-def project_running_helpers(repo: str | Path) -> list[dict[str, Any]]:
-    return project_running_helpers_for(Context.from_env(), repo)
-
-
-def project_active_counts(repo: str | Path) -> tuple[int, list[dict[str, Any]]]:
-    return project_active_counts_for(Context.from_env(), repo)
-
-
-def _clear_helper_cleanup(owner_kind: str, owner_id: str, slug: str, term: str) -> None:
-    _clear_helper_cleanup_for(Context.from_env(), owner_kind, owner_id, slug, term)
-
-
-def _helper_owner_ledger_paths(owner_kind: str, owner_id: str, slug: str) -> tuple[list[Path], list[Path]]:
-    return _helper_owner_ledger_paths_for(Context.from_env(), owner_kind, owner_id, slug)

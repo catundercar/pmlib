@@ -35,6 +35,34 @@ class Refused(PmError):
     code: int = 1
 
 
+class SecretDetected(Refused):
+    """A suspected plaintext secret was rejected at an entry boundary (never includes plaintext)."""
+
+    code: int = 1
+    error_code: str = "secret_detected"
+
+    def __init__(
+        self,
+        findings: list[dict[str, object]],
+        message: str = "",
+        *,
+        code: int = 1,
+        stream: str = "stderr",
+    ) -> None:
+        self.findings = list(findings)
+        msg = message or "suspected secret detected; use `pm.py secret set` or the app secret form instead"
+        payload = {
+            "error": self.error_code,
+            "message": msg,
+            "findings": self.findings,
+        }
+        super().__init__(msg, code=code, payload=payload, stream=stream)
+
+
+class CapacityFull(Refused):
+    """A helper could not start because its owner or project has reached capacity."""
+
+
 class NotFound(PmError, LookupError):
     """The requested task, project, session, or resource does not exist."""
 

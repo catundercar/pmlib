@@ -38,6 +38,7 @@ class UpdateRequest(Options):
     base: str | None = None
     brief: str | None = None
     commit: str | None = None
+    repo_entry: list[str] | None = None
     release: str | None = None
     parent: str | None = None
     note: str | None = None
@@ -62,6 +63,7 @@ class UpdateRequest(Options):
         return cls(
             id=a.id,
             **values,
+            repo_entry=getattr(a, "repo_entry", None),
             note=getattr(a, "note", None),
             depends_on=getattr(a, "depends_on", None),
             option=getattr(a, "option", None),
@@ -122,6 +124,7 @@ class TransitionPlan:
     auto_resume_blocked: bool = False
     pre_term: str = ""
     pre_turn: int | None = None
+    repo_binding: tuple | None = None
     idem_key: str = ""
     env_id: str = ""
 
@@ -145,6 +148,7 @@ class TransitionHooks:
     round_starts: Callable[[dict[str, Any], str, int | None], None]
     remember_session: Callable[[dict[str, Any]], None]
     tr: Callable[[str, str], str] = lambda en, zh: en
+    register_repos: Callable | None = None
 
 
 @dataclass(repr=False, eq=False)
@@ -190,6 +194,11 @@ def record_applied_key(task: dict[str, Any], idem_key: str, *, env_id: str, now:
     task["last_applied_keys"] = keys_order
 
 
+def repo_binding(task):
+    return (task.get("diff_epoch"), (task.get("endpoint") or {}).get("epoch"),
+            task.get("session_since"), task.get("worker_pane"))
+
+
 def apply_transition(task: dict[str, Any], plan: TransitionPlan, hooks: TransitionHooks, note: Callable[..., Any],
                      now: str, result: Transition) -> dict[str, Any] | None:
     """The locked change of `pm.py update` on the task record `task` (Phase B). Fills `result` and returns `task`."""
@@ -208,6 +217,11 @@ def apply_transition(task: dict[str, Any], plan: TransitionPlan, hooks: Transiti
                 return None
     req = plan.request
     changes: list[str] = []
+    if req.repo_entry and hooks.register_repos:
+        if plan.repo_binding != repo_binding(task):
+            raise Refused("stale_worker_epoch")
+        hooks.register_repos(task, req.repo_entry)
+        changes.append("repos updated")
     told: dict[str, Any] = {}
     will_auto_review, resolved_sha = False, ""
     prev_status = task.get("status") or ""
@@ -220,6 +234,9 @@ def apply_transition(task: dict[str, Any], plan: TransitionPlan, hooks: Transiti
             task.pop("parent")
         elif value is not None and task.get(f, "" if f == "parent" else None) != value:
             changes.append(f"{f}={value}")
+            if f == "worktree" and not task.get("diff_epoch"):
+                # A later path report cannot create a legacy dispatch grant.
+                task["worktree_reassigned"] = True
             task[f] = value
             if f == "pane":
                 task.pop("closed", None)

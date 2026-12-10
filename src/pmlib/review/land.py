@@ -34,20 +34,6 @@ def verify_commands_for(
     return [line for line in lines if line and not line.startswith("#")]
 
 
-def verify_commands(
-    repo: str | Path,
-    *,
-    project_slug_val: str | None = None,
-    folder_alias: str | None = None,
-) -> list[str] | None:
-    return verify_commands_for(
-        Context.from_env(),
-        repo,
-        project_slug_val=project_slug_val,
-        folder_alias=folder_alias,
-    )
-
-
 # `land` exit codes: 1 a check failed or timed out, 2 refused (nothing was changed), 4 conflicts,
 # 5 the merge could not be undone (the main checkout's state is printed), 128+n stopped by signal n.
 LAND_REFUSED, LAND_CONFLICTS, LAND_STUCK = 2, 4, 5
@@ -105,8 +91,3 @@ def branch_matches_approved_commit_for(ctx: Context, repo: str | Path, branch: s
             return False  # merged something other than base
         cur = p1
     return False
-
-
-def _branch_matches_approved_commit(repo: str | Path, branch: str | None, base: str | None,
-                                    approved_commit: str) -> bool:
-    return branch_matches_approved_commit_for(Context.from_env(), repo, branch, base, approved_commit)

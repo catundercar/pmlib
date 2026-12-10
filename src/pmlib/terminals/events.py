@@ -40,7 +40,7 @@ def replace_task_file(source, target):
             time.sleep(.02 * (attempt + 1))
 
 
-from .. import config as config_mod  # noqa: E402 - import after replace_task_file so store -> events -> config has no cycle
+from .. import config as config_mod, osutil  # noqa: E402 - store imports replace_task_file during startup
 
 
 def relevant_fact(message, terminals=None):
@@ -154,8 +154,8 @@ class DirectoryEvents:
                 raise OSError(ctypes.get_errno(), "inotify_init1")
             try:
                 for path in paths:
-                    # MODIFY | CLOSE_WRITE | MOVED_FROM/TO | CREATE/DELETE | DELETE/MOVE_SELF
-                    if api.inotify_add_watch(self.fd, os.fsencode(path), 0xFCA) < 0:
+                    # MODIFY | ATTRIB (enqueue touch) | CLOSE_WRITE | MOVED_FROM/TO | CREATE/DELETE | DELETE/MOVE_SELF
+                    if api.inotify_add_watch(self.fd, os.fsencode(path), 0xFCE) < 0:
                         raise OSError(ctypes.get_errno(), "inotify_add_watch")
                 self.pipe = os.pipe()
             except BaseException:
@@ -318,6 +318,9 @@ class ChangeWaiter:
         self.folders = None
         self.queue = queue.Queue(maxsize=1)
         self.stop = threading.Event()
+        self.urgent = threading.Event()
+        self.urgent_files = None
+        self.urgent_paths = ()
         self.process_lock = threading.Lock()
         self.process = None
         self.thread = None
@@ -343,6 +346,31 @@ class ChangeWaiter:
         if hc_args is not None:
             self.thread = threading.Thread(target=self._facts, daemon=True, name="pm-hc-events")
             self.thread.start()
+
+    def set_urgent_files(self, files):
+        """Follow the enqueue hint and currently bound transcript, including their parent directories."""
+        paths = tuple(dict.fromkeys(files))
+        if paths == self.urgent_paths and self.urgent_files is not None and self.urgent_files.active:
+            return
+        if self.urgent_files is not None:
+            self.urgent_files.close()
+            self.urgent_files = None
+        self.urgent_paths = paths
+        if paths:
+            try:
+                self.urgent_files = DirectoryEvents({p.parent for p in paths}, self._wake_urgent, paths)
+            except (OSError, AttributeError):
+                return  # The caller still reconciles periodically.
+            # Cover changes between the preceding look and subscription.
+            self._wake_urgent()
+
+    def _wake_urgent(self):
+        self.urgent.set()
+        self.wake()
+
+    def wait_urgent(self, timeout):
+        self.urgent.wait(timeout)
+        self.urgent.clear()
 
     def follow(self, hc_args):
         """Follow other terminals' facts from now on (a task's worker was replaced).
@@ -455,6 +483,8 @@ class ChangeWaiter:
                 self.files.close()
             if self.folders:
                 self.folders.close()
+            if self.urgent_files:
+                self.urgent_files.close()
 
 
 WAIT_POLL = 5  # one-shot grace before declaring a stopped worker unreported
@@ -483,4 +513,4 @@ def change_waiter(paths, hc_args=None, files=(), terminals=None, folders=()):
     if ChangeWaiter is None:
         return TimedLooks()
     more = {**({"terminals": terminals} if terminals is not None else {}), **({"folders": folders} if folders else {})}
-    return ChangeWaiter(paths, hc_args, files=files, hc=str(config_mod.config().get("hc") or "hc"), **more)
+    return ChangeWaiter(paths, hc_args, files=files, hc=osutil.resolve_hc_bin(config_mod.config().get("hc")), **more)

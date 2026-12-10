@@ -78,8 +78,22 @@ def _parse_cli_args(parser: argparse.ArgumentParser, argv):
     return parser.parse_args(raw)
 
 
+_PARSER_CACHE_KEY = None
+_PARSER_CACHE = None
+
+
+def _get_parser():
+    """Return a cached CLI parser for `main()` while honoring monkeypatches to `build_parser` or `register_core_commands`."""
+    global _PARSER_CACHE_KEY, _PARSER_CACHE
+    key = (_STANDALONE, id(build_parser), id(register_core_commands))
+    if _PARSER_CACHE is None or _PARSER_CACHE_KEY != key:
+        _PARSER_CACHE = build_parser()
+        _PARSER_CACHE_KEY = key
+    return _PARSER_CACHE
+
+
 def main(argv=None, ctx=None):
-    p = build_parser()
+    p = _get_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
     home = None
     if _STANDALONE and raw[:1] == ["--home"] and len(raw) > 2:

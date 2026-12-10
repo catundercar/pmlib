@@ -119,8 +119,6 @@ class AppliedReportsStore:
             result=dict(row.get("result") or {}) if isinstance(row.get("result"), Mapping) else {},
         )
 
-    def has_key(self, idempotency_key: str) -> bool:
-        return self.get(idempotency_key) is not None
 
     def record(self, receipt: ApplyReceipt) -> None:
         if not receipt.idempotency_key:

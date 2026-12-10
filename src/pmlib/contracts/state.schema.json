@@ -55,6 +55,9 @@
         "$ref": "#/$defs/ProfileSummary"
       }
     },
+    "provider_catalog": {
+      "$ref": "#/$defs/ProviderCatalog"
+    },
     "pms": {
       "type": "array",
       "items": {
@@ -187,6 +190,28 @@
         }
       }
     },
+    "ApprovalAllowRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "remote", "branch"],
+      "properties": {
+        "action": { "type": "string", "enum": ["git_push_ff"] },
+        "remote": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string", "minLength": 1 }
+      }
+    },
+    "PmApprovalPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "allow"],
+      "properties": {
+        "source": { "type": "string", "enum": ["default", "project"] },
+        "allow": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ApprovalAllowRule" }
+        }
+      }
+    },
     "ProfileSummary": {
       "type": "object",
       "additionalProperties": false,
@@ -196,6 +221,60 @@
         "kind": { "type": "string" },
         "model": { "type": "string" },
         "effort": { "type": "string" }
+      }
+    },
+    "ProviderModelOption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "label"],
+      "properties": {
+        "value": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ProviderCatalogAgent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "primary": { "type": "boolean" },
+        "models": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProviderModelOption" }
+        }
+      }
+    },
+    "ProviderCatalogProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ProviderCatalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["labels", "agents", "profiles"],
+      "properties": {
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "agents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProviderCatalogAgent" }
+        },
+        "profiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProviderCatalogProfile" }
+        }
       }
     },
     "ProjectFolder": {
@@ -301,6 +380,46 @@
         "unclaimed_blocked": { "type": "integer", "minimum": 0 }
       }
     },
+    "Operation": {
+      "type": "object",
+      "required": ["operation_id", "operation", "target", "state", "result_version", "updated_at", "summary"],
+      "properties": {
+        "operation_id": { "type": "string", "minLength": 1 },
+        "operation": { "type": "string", "minLength": 1 },
+        "target": { "type": "object", "required": ["machine", "project"], "properties": {
+          "machine": { "type": "string" }, "project": { "type": "string" }
+        } },
+        "state": { "enum": ["received", "accepted", "claimed", "running", "verifying", "succeeded", "failed", "cancelled", "uncertain", "needs_input"] },
+        "result_version": { "type": "integer", "minimum": 0 },
+        "updated_at": { "type": "number", "description": "Unix seconds on the journal owner." },
+        "summary": { "type": "string" },
+        "receipt_published": { "type": "boolean" },
+        "cancel_requested": { "type": "boolean" }
+      }
+    },
+    "SeatHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "warnings", "reload_recommended", "message"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["missing_compact_env", "compact_env_mismatch", "stale_seat_code"]
+          }
+        },
+        "reload_recommended": { "type": "boolean" },
+        "message": { "type": "string" },
+        "seat_pid": { "type": "integer", "minimum": 1 },
+        "agent_pid": { "type": "integer", "minimum": 1 },
+        "seat_source_sha": { "type": "string" },
+        "disk_source_sha": { "type": "string" },
+        "expected_compact_env": { "type": "string" },
+        "actual_compact_env": { "type": ["string", "null"] }
+      }
+    },
     "PmEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -350,6 +469,7 @@
         "archived_count": { "type": "integer", "minimum": 0 },
         "archived_tasks": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/ArchivedTask" } },
         "advisor": { "$ref": "#/$defs/PmAdvisorState" },
+        "approval_policy": { "$ref": "#/$defs/PmApprovalPolicy" },
         "compact_tokens": { "type": "integer", "minimum": 0 },
         "conversation": { "type": "string" },
         "worktrees": {
@@ -357,6 +477,26 @@
           "description": "Path to the project worktree home directory (or empty string when the project has no folders/repo). Always a string, NEVER string[]."
         },
         "context_tokens": { "type": "integer", "minimum": 1 },
+        "operations": { "type": "array", "items": { "$ref": "#/$defs/Operation" } },
+        "operation_claims": { "enum": ["enabled", "paused"] },
+        "dormancy": {
+          "type": "object",
+          "required": ["enabled", "idle_s", "state"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "idle_s": { "type": "integer" },
+            "state": { "enum": ["awake", "sleeping", "waking"] },
+            "since_ms": { "type": "integer" },
+            "keep_warm_until_ms": { "type": "integer" },
+            "sleeps": { "type": "integer" },
+            "wakes": { "type": "integer" },
+            "fallbacks": { "type": "integer" },
+            "last_idle_compact_ms": { "type": "integer" },
+            "idle_compacts": { "type": "integer" },
+            "last_wake": { "type": "object" }
+          }
+        },
+        "seat_health": { "$ref": "#/$defs/SeatHealth" },
         "receipts": {
           "type": "array",
           "items": { "type": "object" }
@@ -560,15 +700,19 @@
         "terminal": { "type": "string" },
         "pane": { "type": "string" },
         "cwd": { "type": "string" },
+        "project_slug": { "type": ["string", "null"] },
+        "project_name": { "type": ["string", "null"] },
         "turn_count": { "type": "integer", "minimum": 0 },
         "scratch_files_count": { "type": "integer", "minimum": 0 },
         "context_tokens": { "type": "integer", "minimum": 1 },
         "question": { "type": ["object", "null"] },
+        "blocked_reason": { "type": "string" },
         "agent_session": { "type": ["object", "null"] },
         "hibernated_at": { "type": "string" },
         "created_at": { "type": "string" },
         "updated_at": { "type": "string" },
         "last_active_ms": { "type": "integer", "minimum": 0 },
+        "last_activity_ms": { "type": "integer", "minimum": 0 },
         "archived_at": { "type": ["string", "null"] },
         "promoted_to": { "type": ["string", "null"] }
       }

@@ -47,6 +47,34 @@ def _opt_int(val: Any) -> int | None:
     return None
 
 
+def _is_shell_command_exec(prog: str, argv: Iterable[Any]) -> bool:
+    """Whether a shell argv runs a command string (`zsh -ic '...'`, `sh -c '...'`, `cmd /c ...`, etc.)
+    rather than sitting at an interactive shell prompt."""
+    args = [str(x) for x in argv][1:]
+    if len(args) < 2:
+        return False
+    shell = prog.lstrip("-").lower()
+    if shell in ("zsh", "bash", "sh", "fish"):
+        for i, arg in enumerate(args):
+            if arg == "--":
+                break
+            if arg.startswith("--command="):
+                return True
+            if i + 1 >= len(args):
+                break
+            if arg in ("-c", "--command"):
+                return True
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                return True
+        return False
+    if shell == "cmd":
+        return any(args[i].lower() in ("/c", "/k") and i + 1 < len(args) for i in range(len(args)))
+    if shell in ("pwsh", "powershell"):
+        flags = {"-c", "-command", "-f", "-file", "-enc", "-encodedcommand"}
+        return any(args[i].lower() in flags and i + 1 < len(args) for i in range(len(args)))
+    return False
+
+
 def is_shell_terminal(info: TerminalInfo | Mapping[str, Any] | None) -> bool:
     """Whether a herdr-core terminal's foreground program is a plain interactive shell (no agent running)."""
     if isinstance(info, TerminalInfo):
@@ -58,7 +86,59 @@ def is_shell_terminal(info: TerminalInfo | Mapping[str, Any] | None) -> bool:
     if not argv:
         return False
     prog = PureWindowsPath(str(argv[0])).stem.lower() if osutil.WINDOWS else Path(str(argv[0])).name
-    return prog in SHELL_NAMES and not agents_base.is_seat_argv(info.get("argv") or [])
+    if prog not in SHELL_NAMES:
+        return False
+    if agents_base.is_seat_argv(info.get("argv") or []):
+        return False
+    return not _is_shell_command_exec(prog, argv)
+
+
+_RECORD_STATE_RANK = {"error": 5, "blocked": 4, "working": 3, "idle": 2, "done": 1}
+
+
+def terminal_record_status(info: Mapping[str, Any] | None) -> tuple[str, str]:
+    """Effective `(state, msg)` from `info['status']`, falling back to active named 7501 `info['records']`
+    (e.g. Codex's `records['startup/hooks'] = {'app': 'codex', 'kind': 'permission', 'state': 'blocked'}`)."""
+    if not isinstance(info, Mapping):
+        return "", ""
+    raw_status = info.get("status")
+    if isinstance(raw_status, Mapping):
+        st = str(raw_status.get("state") or "").strip().lower()
+        msg = str(raw_status.get("msg") or raw_status.get("message") or "").strip()
+        if st:
+            return st, msg
+    elif isinstance(raw_status, str) and raw_status.strip():
+        return raw_status.strip().lower(), ""
+    records = info.get("records")
+    if not isinstance(records, Mapping):
+        return "", ""
+    best_rank = -1
+    best_state = ""
+    best_msg = ""
+    for rec in records.values():
+        if not isinstance(rec, Mapping):
+            continue
+        st = str(rec.get("state") or "").strip().lower()
+        if not st:
+            continue
+        rank = _RECORD_STATE_RANK.get(st, 0)
+        if rank > best_rank:
+            best_rank = rank
+            best_state = st
+            best_msg = str(rec.get("msg") or rec.get("message") or "").strip()
+    return best_state, best_msg
+
+
+def terminal_has_active_report(info: Mapping[str, Any] | None) -> bool:
+    """True when `info` carries either a primary 7501 `status` or an active named `records` entry."""
+    if not isinstance(info, Mapping):
+        return False
+    raw_status = info.get("status")
+    if isinstance(raw_status, str) and raw_status.strip():
+        return True
+    if isinstance(raw_status, Mapping) and bool(raw_status):
+        return True
+    return bool(terminal_record_status(info)[0])
 
 
 def send_succeeded(sent: Mapping[str, Any] | None, info: Mapping[str, Any] | None = None) -> bool:
@@ -71,7 +151,7 @@ def send_succeeded(sent: Mapping[str, Any] | None, info: Mapping[str, Any] | Non
         return False
     if sent.get("started"):
         return True
-    has_status = bool((info or {}).get("status"))
+    has_status = terminal_has_active_report(info)
     return (not has_status) and ("started" in sent) and (sent.get("status") is None)
 
 
@@ -104,10 +184,7 @@ class TerminalInfo:
 
     @property
     def has_status(self) -> bool:
-        status = self.raw.get("status")
-        if isinstance(status, str):
-            return bool(status.strip())
-        return isinstance(status, Mapping) and bool(status)
+        return terminal_has_active_report(self.raw)
 
     @property
     def foreground_pid(self) -> int | None:
@@ -127,16 +204,7 @@ class TerminalInfo:
 
     @classmethod
     def from_dict(cls, row: Mapping[str, Any]) -> TerminalInfo:
-        raw_status = row.get("status")
-        if isinstance(raw_status, Mapping):
-            agent_state = str(raw_status.get("state") or "")
-            status_msg = str(raw_status.get("msg") or raw_status.get("message") or "")
-        elif isinstance(raw_status, str):
-            agent_state = raw_status.strip()
-            status_msg = ""
-        else:
-            agent_state = ""
-            status_msg = ""
+        agent_state, status_msg = terminal_record_status(row)
         labels_raw = row.get("labels")
         labels = {str(k): str(v) for k, v in labels_raw.items()} if isinstance(labels_raw, Mapping) else {}
         argv_raw = row.get("argv")
@@ -223,6 +291,8 @@ class HcHost:
         self._screen_of_fn = screen_of_fn
         self._screen_line_fn = screen_line_fn
         self.last_worker_info: dict[str, Any] | None = None
+        self.last_start_error: dict[str, Any] | None = None
+        self._last_call_error: dict[str, Any] | None = None
 
     def _cfg_dict(self) -> dict[str, Any]:
         if self._config is None:
@@ -249,9 +319,8 @@ class HcHost:
         else:
             time.sleep(seconds)
 
-    def bin(self) -> str:
-        """The herdr-core CLI path from config, else `hc` from PATH."""
-        return str(self._cfg_dict().get("hc") or "hc")
+    def bin(self, env: Mapping[str, str] | None = None) -> str:
+        return osutil.resolve_hc_bin(self._cfg_dict().get("hc"), env)
 
     def __call__(self, *args: Any, errors: bool = False, env: Any = None, timeout: float = 60) -> Any:
         return self.call(*args, errors=errors, env=env, timeout=timeout)
@@ -260,6 +329,7 @@ class HcHost:
              input: str | None = None) -> Any:
         """Parsed JSON of a herdr-core CLI call, or None when hc is missing or fails. `input`: text piped to hc's
         stdin (`hc file write`, `hc exec -i`)."""
+        self._last_call_error = None
         if self._runner is not None:
             kw: dict[str, Any] = {}
             if errors:
@@ -274,13 +344,42 @@ class HcHost:
         try:
             cut = args.index("--") if "--" in args else len(args)
             out = subprocess.run(
-                [_exec_bin(self.bin(), env=env), *args[:cut], "--json", *args[cut:]],
+                [_exec_bin(self.bin(env), env=env), *args[:cut], "--json", *args[cut:]],
                 capture_output=True, text=True, timeout=timeout, env=env, input=input,
             )
             if out.returncode != 0:
-                return json.loads(out.stderr or "null") if errors else None
+                raw_err_text = (out.stderr or "").strip()
+                if errors:
+                    if raw_err_text:
+                        try:
+                            return json.loads(raw_err_text)
+                        except ValueError:
+                            self._last_call_error = {"kind": "cli_error", "message": raw_err_text.splitlines()[0][:240]}
+                            return None
+                    raw_out_text = (out.stdout or "").strip()
+                    if raw_out_text:
+                        try:
+                            parsed_out = json.loads(raw_out_text)
+                            if isinstance(parsed_out, dict) and parsed_out.get("error"):
+                                return parsed_out
+                        except ValueError:
+                            self._last_call_error = {"kind": "cli_error", "message": raw_out_text.splitlines()[0][:240]}
+                            return None
+                    self._last_call_error = {"kind": "cli_error", "message": f"hc exited with code {out.returncode}"}
+                    return None
+                return None
             return json.loads(out.stdout)
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+        except subprocess.TimeoutExpired:
+            cmd_name = str(args[0]) if args else ""
+            self._last_call_error = {
+                "kind": "timeout",
+                "message": f"hc {cmd_name} timed out after {timeout}s".strip(),
+            }
+            return None
+        except OSError as exc:
+            self._last_call_error = {"kind": "hc_unavailable", "message": str(exc)}
+            return None
+        except ValueError:
             return None
 
     def rpc(self, method: str, params: Any = None) -> dict[str, Any] | None:
@@ -302,15 +401,15 @@ class HcHost:
                     return reply
         return None
 
-    def get_raw(self, term: str, *, errors: bool = False) -> dict[str, Any] | None:
+    def get_raw(self, term: str, *, errors: bool = False, timeout: float = 60) -> dict[str, Any] | None:
         if not term:
             return None
-        res = self.call("get", term, errors=errors)
+        res = self.call("get", term, errors=errors, timeout=timeout)
         return res if isinstance(res, dict) else None
 
-    def get(self, term: str) -> TerminalInfo | None:
+    def get(self, term: str, *, timeout: float = 60) -> TerminalInfo | None:
         """Query a single terminal and return a typed `TerminalInfo`, or None if missing/unavailable."""
-        raw = self.get_raw(term)
+        raw = self.get_raw(term, timeout=timeout)
         if not raw or raw.get("error"):
             return None
         return TerminalInfo.from_dict(raw)
@@ -392,7 +491,7 @@ class HcHost:
             return ""
         if info.get("state") != "live":
             return "exited"
-        state = (info.get("status") or {}).get("state")
+        state = terminal_record_status(info)[0]
         return state if state in ("idle", "done", "blocked", "error") else ""
 
     def run(
@@ -408,6 +507,7 @@ class HcHost:
         no_parent: bool = False,
         env: Any = None,
         on: str = "",
+        errors: bool = False,
     ) -> dict[str, Any] | None:
         args: list[str] = ["run"]
         if on:
@@ -427,7 +527,11 @@ class HcHost:
             args.extend(("--cwd", str(cwd)))
         args.append("--")
         args.extend(argv)
-        kwargs = {"env": env} if env is not None else {}
+        kwargs: dict[str, Any] = {}
+        if env is not None:
+            kwargs["env"] = env
+        if errors:
+            kwargs["errors"] = True
         res = self.call(*args, **kwargs)
         return res if isinstance(res, dict) else None
 
@@ -443,9 +547,20 @@ class HcHost:
     ) -> str | None:
         """Start an agent in a herdr-core terminal (`hc run --bg`) and return its address (`<machine>/t7` with
         `on`)."""
+        self.last_start_error = None
         kw: dict[str, Any] = {"on": on} if on else {}
-        res = self.run(argv, name=name, cwd=cwd, labels=labels, bg=True, placement=placement, env=env, **kw)
-        return res.get("address") if isinstance(res, dict) else None
+        res = self.run(argv, name=name, cwd=cwd, labels=labels, bg=True, placement=placement, env=env, errors=True, **kw)
+        if isinstance(res, dict):
+            if res.get("error"):
+                err = res["error"]
+                self.last_start_error = dict(err) if isinstance(err, Mapping) else {"message": str(err)}
+                return None
+            addr = res.get("address")
+            if addr:
+                return str(addr)
+        if self._last_call_error is not None:
+            self.last_start_error = dict(self._last_call_error)
+        return None
 
     def send(
         self,
@@ -507,7 +622,7 @@ class HcHost:
                 kw = {"width": width}
                 res = self._screen_line_fn(term, **kw)
             return str(res or "")
-        raw = self.read(term)
+        raw = osutil.strip_screen_env_anchors(self.read(term))
         lines = [s.strip() for s in raw.splitlines() if s.strip().strip("─━│╭╮╰╯ ")]
         return osutil.clip(" / ".join(lines[:3]), width) or "(empty screen)"
 
@@ -741,10 +856,8 @@ class HcHost:
         return events_mod.ChangeWaiter(paths, hc_args, files=files, hc=self.bin(), **more)
 
 
-def hc_bin():
-    """The herdr-core CLI: config.json's "hc" (its path, for a machine where hc is on an interactive shell's PATH
-    only, so a hook or a script started from elsewhere does not find it), else `hc` from PATH."""
-    return str(config_mod.config().get("hc") or "hc")
+def hc_bin(env=None):
+    return osutil.resolve_hc_bin(config_mod.config().get("hc"), env)
 
 
 def hc(*args, errors=False, env=None, timeout=60):
@@ -755,7 +868,7 @@ def hc(*args, errors=False, env=None, timeout=60):
     try:
         # --json goes before a "--": what follows that belongs to the program being started.
         cut = args.index("--") if "--" in args else len(args)
-        out = subprocess.run([_exec_bin(hc_bin(), env=env), *args[:cut], "--json", *args[cut:]], capture_output=True, text=True,
+        out = subprocess.run([_exec_bin(hc_bin(env), env=env), *args[:cut], "--json", *args[cut:]], capture_output=True, text=True,
                              timeout=timeout, env=env)
         if out.returncode != 0:
             return json.loads(out.stderr or "null") if errors else None
@@ -782,32 +895,6 @@ def hc_rpc(method, params):
     return None
 
 
-def start_hc_terminal(name, cwd, argv, placement, labels=(), env=None):
-    """Start an agent in a herdr-core terminal (`hc run --bg`). Shared by dispatch and helper start."""
-    label_args = [x for kv in labels for x in ("--label", kv)]
-    kwargs = {"env": env} if env is not None else {}
-    return (hc("run", "--bg", *placement, *label_args, "--name", name, "--cwd", str(cwd), "--", *argv, **kwargs)
-            or {}).get("address")
-
-
-def all_hc_rows():
-    """Every herdr-core terminal on this computer (`hc ls --all`), ({live}, {ended}) by address,
-    or (None, None) when hc cannot say."""
-    listing = hc("ls", "--all")
-    if not isinstance(listing, dict) or not isinstance(listing.get("terminals"), list):
-        return None, None
-    live, ended = {}, {}
-    for t in listing["terminals"]:
-        addr = t.get("address")
-        if not addr:
-            continue
-        if t.get("state", "live") == "live":
-            live[addr] = t
-        else:
-            ended[addr] = t
-    return live, ended
-
-
 def live_hc_rows():
     """The live herdr-core terminals on this computer, {address: its `hc ls` row}, or None when hc cannot say."""
     listing = hc("ls")
@@ -820,9 +907,6 @@ def live_hc_terminals():
     """Addresses of the live herdr-core terminals on this computer, or None when hc cannot say."""
     rows = live_hc_rows()
     return None if rows is None else set(rows)
-
-
-_DEFAULT_LIVE_HC_TERMINALS = live_hc_terminals
 
 
 def worker_state(term):

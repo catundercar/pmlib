@@ -568,6 +568,7 @@ class TestPrivacyBoundaryAndMergeAndInterrupt(_SelfHostedBase):
         }), encoding="utf-8")
 
         _joined, _st, agent = self._enroll_and_join("priv-node")
+        self.brief_file.write_text("# Task\nImplement feature X.\nIt touches the alpha architecture.\n", encoding="utf-8")
         res = Workers(self.ctx).dispatch(DispatchRequest(
             title="Check privacy", repo=str(self.repo), branch="dev/priv",
             brief=str(self.brief_file), on="priv-node",
@@ -592,7 +593,9 @@ class TestPrivacyBoundaryAndMergeAndInterrupt(_SelfHostedBase):
         self.assertNotIn(str(self.repo), dumped)
 
         # Brief also omits private personal memories.
-        brief_text = self_hosted_brief(self.ctx, Ledger(self.ctx).load(res.task_id).raw, "Do work.", "pm.py")
+        # The brief lists the entries related to its task (≤10, ≤2000 characters), so the task is about alpha.
+        brief_text = self_hosted_brief(self.ctx, Ledger(self.ctx).load(res.task_id).raw,
+                                       "Do work on the alpha architecture.", "pm.py")
         self.assertIn("alpha-arch", brief_text)
         self.assertNotIn("priv-pref", brief_text)
         self.assertNotIn("priv-user", brief_text)

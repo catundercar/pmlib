@@ -267,6 +267,7 @@ class RpcServerTests(unittest.TestCase):
                         "timeout": 10,
                     })
                     self.assertEqual(seat_resp["result"]["code"], 0, seat_resp)
+                    self.assertEqual(seat_resp["result"]["stdout"], "hello-seat\n")
 
                     deliver_resp = call(4, "cli", {"args": ["deliver", "nonexistent-project"], "timeout": 10})
                     self.assertNotEqual(deliver_resp["result"]["code"], 0)

@@ -28,7 +28,7 @@ from ..messaging.nodes import NodeRegistry, body_digest
 from ..messaging.principal import Principal
 from ..messaging.transport import DeliverOutcome
 from ..messaging.typist import drain_endpoint, enqueue_for_endpoint
-from .brief import report_section_for
+from .brief import brief_query, report_section_for
 from .remote import DEFAULT_REMOTE_PM, RemoteWorkspace, is_remote_task, refresh_remote_context
 
 
@@ -147,17 +147,6 @@ def context_version(context: Mapping[str, Any]) -> str:
     return body_digest(dict(context))[:24]
 
 
-def project_memory_block(ctx: Context, repo: str, pm_command: str, *, slug: str = "") -> str:
-    rows = shared_memories(ctx, repo, slug=slug)
-    if not rows:
-        return ""
-    tr = ctx.config.tr if ctx.config is not None else (lambda en, zh: en)
-    head = tr("## Memory\nThis project's (full text: the `memories` of `$PM_WORKER_STATE/context.json`):",
-              "## Memory\n本项目的（全文见 `$PM_WORKER_STATE/context.json` 的 `memories`）：")
-    lines = [f"- [{m.get('name')}]({m.get('name')}.md) — {m.get('description') or ''} ({m.get('type')})" for m in rows]
-    return "\n" + head + "\n" + "\n".join(lines) + "\n"
-
-
 def self_hosted_brief(ctx: Context, task: Mapping[str, Any], brief: str, pm_command: str) -> str:
     """The brief as the node's worker gets it: the PM's brief, the report section (naming the node's pm.py), this
     project's memories. Not the personal memory block of a local brief (§6.5)."""
@@ -167,7 +156,16 @@ def self_hosted_brief(ctx: Context, task: Mapping[str, Any], brief: str, pm_comm
     if local_cmd:
         section = section.replace(local_cmd, pm_command)
     pslug = ctx.store.task_project_slug(task)
-    return brief + section + project_memory_block(ctx, str(task.get("repo") or ""), pm_command, slug=pslug)
+    repo = str(task.get("repo") or "")
+    if not (repo or pslug):
+        return brief + section
+    # The same ≤10 related entries in ≤2000 characters as a local brief; only the personal ones the user shares
+    # with nodes, so everything listed is in the node's context.json for `recall` there.
+    cfg = ctx.config.get("self_hosted") if ctx.config is not None else None
+    allowed = [str(n) for n in ((cfg or {}).get("share_personal_memories") or [])] if isinstance(cfg, Mapping) else []
+    mem = MemoryLayer(ctx, repo or None, slug=pslug or None).memory_part(
+        brief_query(str(task.get("title") or ""), brief), personal=allowed or False, cmd=pm_command)
+    return brief + section + mem
 
 
 # --- the task's record ------------------------------------------------------------------------------------------
@@ -197,11 +195,6 @@ def record_self_hosted_worker(ctx: Context, task_id: str, *, node: Mapping[str, 
 
     changed = Ledger(ctx).change(task_id, _rec)
     return changed.raw if changed is not None else {}
-
-
-def resolve_node(ctx: Context, ref: str) -> dict[str, Any] | None:
-    """An active enrolled node named `ref` (id or alias), or None."""
-    return NodeRegistry(ctx.home.tokens, clock=ctx.clock).find(ref, active_only=True)
 
 
 # --- messages to the node -------------------------------------------------------------------------------------
@@ -326,7 +319,3 @@ def refresh_offsite_context(ctx: Context, task: Mapping[str, Any]) -> str:
     if is_self_hosted_task(task):
         return ""
     return refresh_remote_context(ctx, task)
-
-
-def bundle_note(task_id: str, node_id: str, branch: str, sha: str) -> str:
-    return json.dumps({"task_id": task_id, "node": node_id, "branch": branch, "head": sha})

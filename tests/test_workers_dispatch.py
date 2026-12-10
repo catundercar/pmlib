@@ -3,6 +3,7 @@ migrated from `test_pm.py` onto per-test `make_ctx` + `fakes.py` (Stage 6b1)."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import contextlib
 import inspect
 import io
@@ -27,6 +28,7 @@ if str(TESTS_DIR) not in sys.path:
 from fakes import FakeClock, FakeHc, FakeProcs, FakeTui, make_ctx  # noqa: E402
 from pmlib import cli, hooks as hooks_mod  # noqa: E402
 from pmlib.agents import base as agents_base, profiles as profiles_mod, reads as reads_mod  # noqa: E402
+from pmlib.agents.pm_shell import shell_reason  # noqa: E402
 from pmlib.agents.registry import AgentRegistry  # noqa: E402
 from pmlib.commands import dispatch as dispatch_cmd, ledger as ledger_cmd, review as review_cmd, workers as workers_cmd  # noqa: E402
 from pmlib.context import StdOutput  # noqa: E402
@@ -749,6 +751,8 @@ class SendBrief(unittest.TestCase):
             dispatch_cmd.dispatch_hc(args, str(repo), "brief", ctx=ctx)
         task_id = output.getvalue().split()[0]
         task = ctx.store.task(task_id)
+        self.assertLessEqual(task["worker"]["started_at"], ctx.clock.time())
+        self.assertEqual(task["worker"]["prompt_sha256"], hashlib.sha256(b"brief").hexdigest())
         self.assertEqual(task["status"], "blocked")
         self.assertIn("Review hooks", task["log"][-1]["text"])
         self.assertEqual(seen, [])
@@ -787,7 +791,9 @@ class SendBrief(unittest.TestCase):
         task_id = out.getvalue().split()[0]
         self.assertIn("New MCP server found", str(stop.exception.code))
         from pmlib import osutil as _osutil
-        self.assertIn(f"hc send t9 {_osutil.file_text(ctx.home.root / 'sent' / f'{task_id}.md')}", str(stop.exception.code))
+        resend = str(stop.exception.code).rsplit("by hand: ", 1)[-1]
+        self.assertEqual(resend, f"hc send t9 {_osutil.file_text(ctx.home.sent(task_id))}")
+        self.assertIsNone(shell_reason(resend, sent_dir=ctx.home.sent_dir))
         self.assertIn("New MCP server found", Ledger(ctx).load(task_id)["log"][-1]["text"])
 
 
@@ -1311,7 +1317,15 @@ class Profiles(unittest.TestCase):
         ledger = Ledger(ctx)
         task_id = dispatch(profile="standard").split()[0]
         task = ledger.load(task_id).raw
+        # The brief went out with a memory section: the escalation quotes it and must not add a second one.
+        # (A personal one: a project memory folder would change the worker's argv with native memory settings.)
+        mem_dir = ctx.home.memory_dir(None)
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "one-line-rule.md").write_text(
+            "---\nname: one-line-rule\ndescription: write one line only\nmetadata:\n  type: feedback\n---\n\nBody\n")
+        Workers(ctx).keep_sent(task_id, "Write one line.")
         first = (ctx.home.root / "sent" / f"{task_id}.md").read_text()
+        self.assertEqual(first.count("## 记忆"), 1)
         ledger.save({
             "id": f"{task_id}-review", "title": "审查：做一件事", "project": task["project"], "repo": task["repo"],
             "status": "done", "owner": "pm", "base": "main", "review_of": task_id, "created": ctx.clock.now(),
@@ -1355,8 +1369,37 @@ class Profiles(unittest.TestCase):
         ):
             self.assertIn(part, sent)
         self.assertEqual(sent.count(f"update {task_id} --status review"), 1)  # the report section, once
+        self.assertEqual(sent.count("## 记忆"), 1)  # and the memory section, once
         self.assertEqual((ctx.home.root / "sent" / f"{task_id}.escalated.md").read_text(), sent)
         self.assertEqual((ctx.home.root / "sent" / f"{task_id}.md").read_text(), first)  # what reattach sends: the first
+
+    def test_codex_escalation_uses_terminal_start_even_when_delivery_is_slow(self):
+        self.config(profiles={"profile-a": {"kind": "codex"}})
+        dispatch, _, _, ctx, _ = self.dispatching()
+        tid = dispatch(profile="standard").split()[0]
+        ctx.clock.advance(1800)
+        launched = ctx.clock.time()
+
+        def delayed_send(ctx, term, text, **kwargs):
+            task = Ledger(ctx).load(tid)
+            path = ctx.codex_sessions / "rollout-session-a.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"type": "session_meta", "timestamp": launched, "payload": {"id": "session-a", "cwd": task["worktree"]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text}},
+            ]
+            path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+            os.utime(path, (launched, launched))
+            ctx.clock.advance(6)
+            return True
+
+        with mock.patch.object(workers_escalate, "send_when_ready_for", side_effect=delayed_send):
+            self.assertNotIn("exit:", self.escalate(ctx, tid, profile="profile-a"))
+        task = Ledger(ctx).load(tid).raw
+        session = workers_sessions.find_session_for(ctx, task)
+        self.assertIsNotNone(session)
+        self.assertEqual(session["id"], "session-a")
+        self.assertEqual(task["session_since"], launched)
 
     def test_dispatch_hands_the_brief_over_and_the_round_counts_from_then(self):
         saved = []
@@ -2428,7 +2471,7 @@ class ThinDispatchAskTests(unittest.TestCase):
             self.assertIn("backend", sent_text)
             self.assertIn("specs", sent_text)
 
-            # 5) 0-folder project `--here` runs in `projects/<slug>/` without requiring a repo folder.
+            # 5) A folderless dry run previews the task workspace without allocating it.
             ctx.home.registration("empty-proj").write_text(json.dumps({
                 "name": "pm-empty-proj", "slug": "empty-proj", "project": "Empty",
                 "folders": [], "repo": "",
@@ -2443,7 +2486,8 @@ class ThinDispatchAskTests(unittest.TestCase):
             ).dry_run_plan
             assert plan0 is not None
             self.assertEqual(plan0["project_slug"], "empty-proj")
-            self.assertEqual(Path(plan0["cwd"]), ctx.home.project("empty-proj").root)
+            self.assertEqual(Path(plan0["cwd"]).parent, ctx.home.root.resolve() / "scratchpads")
+            self.assertFalse(Path(plan0["cwd"]).exists())
 
             # 6) `verify.<alias>` takes precedence over `verify`.
             pdir = ctx.home.project("two-git").root
@@ -2458,6 +2502,128 @@ class ThinDispatchAskTests(unittest.TestCase):
                 verify_commands_for(ctx, repo_a, project_slug_val="two-git", folder_alias="backend"),
                 ["pytest default"],
             )
+
+
+def _agy_menu_at_width(directory: str, width: int, *, cursor_on_yes: bool = True, status: str = "") -> str:
+    """Agy 1.5.24+'s workspace trust menu as a pane `width` columns wide shows it (hc read rows)."""
+    path_rows = [directory[i:i + width] for i in range(0, len(directory), width)]
+    words, rows, row = "Antigravity CLI requires permission to read, edit, and execute files here.".split(), [], ""
+    for word in words:
+        if row and len(row) + 1 + len(word) > width:
+            rows.append(row)
+            row = word
+        else:
+            row = f"{row} {word}" if row else word
+    rows.append(row)
+    yes, no = ("> ", "  ") if cursor_on_yes else ("  ", "> ")
+    return "\n".join(["Accessing workspace:", *path_rows, "Do you trust the contents of this project?", *rows,
+                      f"{yes}Yes, I trust this folder", f"{no}No, exit", "  ↑/↓ Navigate · enter Confirm",
+                      status.rjust(width) if status else ""])
+
+
+class AgyManagedWorktreeTrust(unittest.TestCase):
+    """dispatch confirms Agy's own trust menu for the worktree it just made (one repository or a --folder one),
+    even wrapped in a narrow pane and seen half-drawn first, and holds every other menu for a person."""
+
+    branch = "fix/agy-auto-trust-for-a-long-branch-name"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pm-agy-trust-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo_a = init_empty_repo(self.root / "repos" / "repo-a")
+        self.repo_b = init_empty_repo(self.root / "repos" / "repo-b")
+        self.trees = self.root / "worktrees"
+
+    def _dispatch(self, frames_for, **given):
+        """frames_for(cwd) -> frames shown until a key is pressed; after Enter the worker is an idle Agy."""
+        test = self
+
+        class _AgyHc(_ScriptedDispatchHc):
+            looks = 0
+            pressed: list = []
+
+            def _dispatch_raw(self, *args):
+                if args[0] == "read" and not self.pressed:
+                    frames = frames_for(test.cwd)
+                    _AgyHc.looks += 1
+                    return {"text": frames[min(_AgyHc.looks - 1, len(frames) - 1)]}
+                if args[0] == "read":
+                    return {"text": "> "}
+                return super()._dispatch_raw(*args)
+
+            def run(self, argv, *, cwd="", **kw):
+                test.cwd = str(cwd)
+                return super().run(argv, cwd=cwd, **kw)
+
+            def keys(self, term, *keys, errors=False):
+                self.pressed.append(list(keys))
+                return {"ok": True}
+
+        hc = _AgyHc(clock=FakeClock())
+        hc.pressed = []
+        git = GitRepo(worktree_base=self.trees, worktree_home_fn=lambda r: self.trees / Path(r).name)
+        ctx = make_ctx(self.root / "ledger", pane="hc:t48", hc=hc, tui=FakeTui(server_ok=False), git=git,
+                       clock=FakeClock(), out=StdOutput())
+        ctx.agents.outside_reads = lambda *a, **kw: []
+        ctx.home.registrations.mkdir(parents=True, exist_ok=True)
+        ctx.home.project("project-a").root.mkdir(parents=True, exist_ok=True)
+        ctx.home.registration("project-a").write_text(json.dumps({
+            "name": "pm-project-a", "slug": "project-a", "project": "project-a", "repo": str(self.repo_a),
+            "folders": [{"path": str(self.repo_a), "alias": "repo-a", "git": True},
+                        {"path": str(self.repo_b), "alias": "repo-b", "git": True}],
+        }), encoding="utf-8")
+        brief = self.root / "brief.md"
+        brief.write_text("Write one line.")
+        a = argparse.Namespace(**{
+            "repo": "project-a", "brief": str(brief), "branch": self.branch, "base": None, "prep": None,
+            "name": "w", "title": "agy trust", "label": "p", "kind": "agy", "model": None, "effort": None,
+            "profile": None, "advisor": None, "confirmed": False, **given,
+        })
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                dispatch_cmd.cmd_dispatch(a, ctx=ctx)
+            except SystemExit as stop:
+                out.write(f"\nexit: {stop.code}")
+        sent = [c for c in hc.raw_calls if c[0] == "send"]
+        task = next(iter(Ledger(ctx).all_tasks()))
+        return out.getvalue(), hc.pressed, sent, task
+
+    def test_new_worktree_in_either_folder_is_confirmed_through_wrapping_and_a_half_drawn_frame(self):
+        for folder, width in (("repo-a", 120), ("repo-b", 60), ("repo-b", 44)):
+            with self.subTest(folder=folder, width=width):
+                self.setUp()
+
+                def frames(cwd, width=width):
+                    full = _agy_menu_at_width(cwd, width, status="Gemini 4 Neon · medium")
+                    return ["Accessing workspace:\n" + cwd[:width], full, full]
+
+                out, pressed, sent, task = self._dispatch(frames, folder=folder)
+                expected = self.trees / folder / self.branch.replace("/", "-")
+                self.assertEqual(task["worktree"], str(expected), out)
+                self.assertEqual(pressed, [["enter"]], out)
+                self.assertEqual(len(sent), 1, out)
+                self.assertEqual(task["status"], "in_progress", out)
+
+    def test_in_place_other_folder_no_cursor_and_permission_menus_are_held(self):
+        own = lambda folder: str(self.trees / folder / self.branch.replace("/", "-"))  # noqa: E731
+        cases = (
+            ("--here in a linked folder", {"folder": "repo-b", "here": True}, lambda cwd: _agy_menu_at_width(cwd, 60)),
+            ("the other folder's worktree", {"folder": "repo-b"}, lambda cwd: _agy_menu_at_width(own("repo-a"), 60)),
+            ("cursor moved to No", {"folder": "repo-b"}, lambda cwd: _agy_menu_at_width(cwd, 60, cursor_on_yes=False)),
+            ("a permission menu", {"folder": "repo-b"},
+             lambda cwd: _agy_menu_at_width(cwd, 60).replace("> Yes, I trust this folder", "> Allow this command")),
+            ("never finishes drawing", {"folder": "repo-b"}, lambda cwd: "Accessing workspace:\n" + cwd[:60]),
+        )
+        for name, given, screen in cases:
+            with self.subTest(name):
+                self.setUp()
+                out, pressed, sent, task = self._dispatch(lambda cwd: [screen(cwd)], **given)
+                self.assertEqual(pressed, [], out)
+                self.assertEqual(sent, [], out)
+                self.assertEqual(task["status"], "blocked", out)
+                self.assertIn("Agy", out)
 
 
 if __name__ == "__main__":

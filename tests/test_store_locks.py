@@ -32,7 +32,7 @@ if "pmlib.context" not in sys.modules:
     os.environ.pop("HERDR_PANE_ID", None)
     os.environ.pop("HC_TERMINAL_ID", None)
 
-from fakes import FakeHc, StubGit, make_ctx  # noqa: E402
+from fakes import with_ready_migration, FakeHc, StubGit, make_ctx  # noqa: E402
 from pmlib import osutil  # noqa: E402
 from pmlib import store as store_mod  # noqa: E402
 from pmlib.errors import NotFound  # noqa: E402
@@ -295,6 +295,53 @@ class StoreLocksTest(unittest.TestCase):
         page_after = store.events("demo", after=o1, limit=10)
         self.assertEqual([e["text"] for e in page_after["events"]], ["收到"])
         self.assertEqual(page_after["offset"], o2)
+
+    def test_complete_event_without_newline_is_repaired_before_dedup_and_sequence_allocation(self):
+        store = self.ctx.store
+        slug = "project-a"
+        event = {"type": "user", "msg_id": "message-a", "text": "one"}
+        first = store.append_event(slug, event)
+        log = self.projects / slug / "conversation.jsonl"
+        with log.open("r+b") as writer:
+            writer.truncate(first - 1)
+        offset, row = store.append_event_receipt(slug, event, dedup_since=0, dedup_field="msg_id")
+        self.assertEqual((offset, row["seq"]), (first, 1))
+        self.assertTrue(log.read_bytes().endswith(b"\n"))
+        for _ in range(70):
+            store.append_event(slug, {"type": "notice"})
+        _, next_row = store.append_event_receipt(slug, {"type": "user", "msg_id": "message-b"})
+        self.assertEqual(next_row["seq"], 2)
+
+    def test_msg_id_lookup_across_history_uses_the_current_log(self):
+        store = self.ctx.store
+        slug = "project-a"
+        event = {"type": "user", "msg_id": "message-a"}
+        store.append_event(slug, {**event, "type": "pm"})
+        first = store.append_event(slug, {**event, "text": "old"})
+        store.append_event(slug, {"type": "notice", "text": "x" * store_mod.BLOCK_SIZE})
+        log = self.projects / slug / "conversation.jsonl"
+
+        def lookup():
+            return store.append_event_receipt(slug, event, dedup_since=0, dedup_field="msg_id")
+
+        offset, prior = lookup()
+        self.assertEqual((offset, prior["text"]), (first, "old"))
+        # A second envelope with the same msg_id still points to this user row, even
+        # after other writers appended events and the projection cache was rebuilt.
+        end = store.append_event(slug, {"type": "notice"})
+        self.assertEqual(lookup(), (first, prior))
+        self.assertEqual(end, log.stat().st_size)
+        rebuilt = self.base / "replacement.jsonl"
+        new_row = {**event, "text": "replacement", "seq": 8}
+        rebuilt.write_text(json.dumps({"padding": "x" * store_mod.BLOCK_SIZE}) + "\n" +
+                           json.dumps(new_row) + "\n")
+        rebuilt.replace(log)
+        expected = (log.stat().st_size, new_row)
+        self.assertEqual(lookup(), expected)
+        # A damaged optional index must not change the durable result.
+        cache = self.root / "cache" / "conversation-users" / f"{slug}.sqlite3"
+        cache.write_bytes(b"bad index")
+        self.assertEqual(lookup(), expected)
 
     def test_ledger_reads_through_the_context_store_and_honours_an_injected_save(self):
         ctx = self.ctx
@@ -670,6 +717,7 @@ class StoreLocksTest(unittest.TestCase):
         self.assertEqual((res.status, res.ahead, res.dirty), ("review", 1, 0))
         self.assertEqual(res.lines[2], "ahead=1 dirty=0")
 
+    @with_ready_migration
     def test_change_registration_matches_legacy_filename_without_splitting_or_crashing_archive(self):
         ctx = self.ctx
         # Project directory was renamed so project_slug(repo) is "new-name", while the existing
@@ -713,6 +761,7 @@ class StoreLocksTest(unittest.TestCase):
         # Rotating (hc path) must update `pms/old-name.json` in place without creating a second file.
         archived.pop("archived", None)
         legacy_path.write_text(json.dumps(archived, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        hc.label("t10", "pm=new-name")
         before = set(hc.terminals)
         rotated_res = ManagerSessions(ctx).rotate(str(repo), notes="handover")
         self.assertEqual(rotated_res.mode, "legacy_to_seat")

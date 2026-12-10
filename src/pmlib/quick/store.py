@@ -12,16 +12,15 @@ from typing import Any, Callable, Sequence
 from ..errors import NotFound, Refused
 from ..home import Home, QuickSessionFiles
 from ..osutil import clip
-from ..store import file_lock, write_atomic
+from ..store import _read_json_dict_cached, file_lock, update_quick_prompt_receipt, write_atomic
 from ..terminals.events import replace_task_file
 
 
 QUICK_ID_RE = re.compile(r"^q-[a-z0-9][a-z0-9-]{2,60}$")
-QUICK_STATUSES = ("working", "blocked", "idle", "archived")
 DEFAULT_IDLE_TTL_HOURS = 12.0
 SCRATCH_FILES_COUNT_CAP = 50
 SCRATCH_FILE_READ_MAX = 1_000_000
-ATTACHMENT_MAX_BYTES = 20 << 20
+ATTACHMENT_MAX_BYTES = 25 << 20
 ARCHIVED_STATE_LIMIT = 20
 QUICK_MSG_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 _SKIP_DIRS = frozenset({"__pycache__", ".git", ".venv", "node_modules"})
@@ -58,15 +57,9 @@ def derive_title(text: str, fallback: str = "New quick session") -> str:
     return clip(collapsed, 64)
 
 
-def read_session(qf: QuickSessionFiles) -> dict[str, Any] | None:
+def read_session(qf: QuickSessionFiles, *, readonly: bool = False) -> dict[str, Any] | None:
     """Read `<home>/quick/<id>/session.json` if present and valid JSON."""
-    if not qf.session.is_file():
-        return None
-    try:
-        data = json.loads(qf.session.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    return _read_json_dict_cached(qf.session, copy=not readonly)
 
 
 def write_session(qf: QuickSessionFiles, data: dict[str, Any]) -> None:
@@ -108,13 +101,15 @@ def list_session_ids(home: Home) -> list[str]:
     return out
 
 
-def load_all_sessions(home: Home) -> list[dict[str, Any]]:
+def load_all_sessions(home: Home, *, readonly: bool = False) -> list[dict[str, Any]]:
     """Load every valid `session.json` under `home.quick`."""
     rows: list[dict[str, Any]] = []
     for qid in list_session_ids(home):
-        data = read_session(home.quick_session(qid))
+        data = read_session(home.quick_session(qid), readonly=readonly)
         if data is not None:
-            data.setdefault("id", qid)
+            if not data.get("id"):
+                data = dict(data) if readonly else data
+                data["id"] = qid
             rows.append(data)
     return rows
 
@@ -145,6 +140,7 @@ def read_prompts(qf: QuickSessionFiles, *, limit: int = 200) -> list[dict[str, A
 def append_prompt(qf: QuickSessionFiles, entry: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     """Append a prompt entry to `prompts.jsonl`, deduplicating on non-empty `msg_id` under lock.
 
+    A prior entry whose `delivery_status == "failed"` never blocks retrying with the same `msg_id`.
     Returns `(created, stored_entry)`.
     """
     qf.ensure()
@@ -153,7 +149,10 @@ def append_prompt(qf: QuickSessionFiles, entry: dict[str, Any]) -> tuple[bool, d
         existing = read_prompts(qf, limit=0)
         if msg_id:
             for item in existing:
-                if str(item.get("msg_id") or "").strip() == msg_id:
+                if (
+                    str(item.get("msg_id") or "").strip() == msg_id
+                    and str(item.get("delivery_status") or "").strip() != "failed"
+                ):
                     return False, item
         row = dict(entry)
         row.setdefault("seq", len(existing) + 1)
@@ -166,14 +165,62 @@ def append_prompt(qf: QuickSessionFiles, entry: dict[str, Any]) -> tuple[bool, d
 
 
 def find_prompt_by_msg_id(qf: QuickSessionFiles, msg_id: str) -> dict[str, Any] | None:
-    """Return the committed prompt entry matching `msg_id` in `prompts.jsonl`, or None."""
+    """Return the active/delivered prompt entry matching `msg_id` in `prompts.jsonl`, or None.
+
+    Entries marked `delivery_status == "failed"` are ignored so retrying with the same `msg_id`
+    is never silently swallowed as `deduped`.
+    """
     clean = str(msg_id or "").strip()
     if not clean:
         return None
-    for item in read_prompts(qf, limit=0):
-        if str(item.get("msg_id") or "").strip() == clean:
+    for item in reversed(read_prompts(qf, limit=0)):
+        if (
+            str(item.get("msg_id") or "").strip() == clean
+            and str(item.get("delivery_status") or "").strip() != "failed"
+        ):
             return item
     return None
+
+
+def count_failed_prompts_by_msg_id(qf: QuickSessionFiles, msg_id: str) -> int:
+    """Count prior failed delivery attempts for `msg_id` in `prompts.jsonl`."""
+    clean = str(msg_id or "").strip()
+    if not clean:
+        return 0
+    return sum(
+        1
+        for item in read_prompts(qf, limit=0)
+        if (
+            str(item.get("msg_id") or "").strip() == clean
+            and str(item.get("delivery_status") or "").strip() == "failed"
+        )
+    )
+
+
+def update_prompt_delivery(
+    home: Home,
+    qid: str,
+    *,
+    msg_id: str = "",
+    delivery_id: str = "",
+    terminal: str = "",
+    status: str,
+    error: str = "",
+    blocked_reason: str = "",
+    now_ms: int = 0,
+) -> dict[str, Any] | None:
+    """Update a QuickSession prompt's delivery receipt (`delivered` / `failed`) atomically in `prompts.jsonl`."""
+    return update_quick_prompt_receipt(
+        home,
+        qid,
+        msg_id=msg_id,
+        delivery_id=delivery_id,
+        terminal=terminal,
+        status=status,
+        error=error,
+        blocked_reason=blocked_reason,
+        now_ms=now_ms,
+    )
 
 
 def find_session_by_msg_id(home: Home, msg_id: str) -> dict[str, Any] | None:
@@ -266,7 +313,41 @@ def _walk_work_files(work_dir: Path, *, limit: int) -> list[tuple[str, Path]]:
 
 def count_scratch_files(work_dir: Path, *, cap: int = SCRATCH_FILES_COUNT_CAP) -> int:
     """Count non-hidden regular files in `work_dir`, bounded by `cap`."""
-    return len(_walk_work_files(work_dir, limit=max(1, int(cap))))
+    limit = max(1, int(cap))
+    stack: list[str] = [str(work_dir)]
+    work_real: Path | None = None
+    count = 0
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    name = e.name
+                    if name.startswith(".") or name in _SKIP_DIRS:
+                        continue
+                    try:
+                        if e.is_symlink():
+                            if work_real is None:
+                                work_real = work_dir.resolve()
+                            cand_real = Path(e.path).resolve()
+                            if cand_real == work_real or work_real not in cand_real.parents:
+                                continue
+                            if cand_real.is_file():
+                                count += 1
+                                if count >= limit:
+                                    return count
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            count += 1
+                            if count >= limit:
+                                return count
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return count
 
 
 def list_scratch_files(work_dir: Path, *, limit: int = 500) -> list[dict[str, Any]]:

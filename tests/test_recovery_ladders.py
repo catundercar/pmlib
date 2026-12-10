@@ -32,7 +32,7 @@ if "pmlib.context" not in sys.modules:
         else:
             os.environ["PM_HOME"] = _saved
 
-from fakes import FakeChangeWaiter, FakeClock, FakeHc, FakeProcs, make_ctx  # noqa: E402
+from fakes import FakeChangeWaiter, FakeClock, FakeHc, FakeProcs, finish_fake_rotation, make_ctx  # noqa: E402
 from pmlib import hooks, osutil  # noqa: E402
 from pmlib.caller import Caller  # noqa: E402
 from pmlib.events.deliver import Delivery  # noqa: E402
@@ -941,12 +941,14 @@ class SeatRotateProfileTests(unittest.TestCase):
             tracker.pm_mailbox.transition(env.env_id, "typed", now_ms=1100, target_endpoint_uid=ep.uid, endpoint_epoch=1)
 
             svc = ManagerSessions(ctx)
+            write_seat_state(repo_s, {"terminal": "t7", "agent_pid": 3001, "kind": "claude"}, ctx=ctx)
             res = svc.rotate(repo_s, reason="recovery W2: overloaded", profile="fallback")
             self.assertEqual(res.mode, "seat")
 
             next_spec = json.loads((ctx.home.project_for(repo_s).root / "next-session.json").read_text(encoding="utf-8"))
             self.assertEqual(next_spec["kind"], "codex")
             self.assertIn("gpt-5-codex", " ".join(next_spec["argv"]))
+            finish_fake_rotation(ctx, repo_s)
 
             reg_after = ctx.store.registration(slug) or {}
             self.assertEqual(reg_after["epoch"], 2)
@@ -1124,7 +1126,7 @@ class CarbonReviewFixesTests(unittest.TestCase):
                 "name": f"pm-{slug}", "project": "beta", "repo": repo_s, "pane": "hc:t7",
                 "terminal": "t7", "runtime": "hc", "seat": True, "agent": "claude",
             })
-            write_seat_state(repo_s, {"terminal": "t7", "pid": 5000, "agent_pid": 5100}, ctx=ctx)
+            write_seat_state(repo_s, {"terminal": "t7", "pid": 5000, "agent_pid": 5100, "kind": "claude"}, ctx=ctx)
 
             svc = ManagerSessions(ctx)
             svc.rotate(repo_s, reason="recovery W5: frozen", force=True)
@@ -1135,6 +1137,9 @@ class CarbonReviewFixesTests(unittest.TestCase):
             # `end_session(..., force=True)` kills the frozen session PID group immediately while working, without sleeping.
             with mock.patch.object(osutil, "pid_alive", return_value=True), \
                     mock.patch.object(osutil, "stop_pid_group") as stop_pg:
+                ctx.env.update(end_spawns[0]["env"], PM_ROTATION_WORKER="1")
+                pending = ctx.home.project(slug).root / "rotation-pending.json"
+                pending.write_text(json.dumps(dict(json.loads(pending.read_text()), worker_pid=os.getpid())))
                 svc.end_session("t7", repo_arg=repo_s, agent_pid=5100, force=True)
             stop_pg.assert_called_once_with(5100)
 

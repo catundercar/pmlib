@@ -121,6 +121,11 @@
       ],
       "properties": {
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Price-weighted effective tokens normalized to uncached input token units (rate / input_rate per token bucket)."
+        },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "cache_read_tokens": { "type": "integer", "minimum": 0 },
@@ -131,6 +136,7 @@
         "tasks": { "type": "integer", "minimum": 0 },
         "sessions": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "cache_savings_usd": {
           "type": "number",
           "minimum": 0,
@@ -138,7 +144,9 @@
         },
         "cache_hit_rate": { "type": "number", "minimum": 0, "maximum": 1 },
         "pm_tokens": { "type": "integer", "minimum": 0 },
+        "pm_weighted_tokens": { "type": "integer", "minimum": 0 },
         "pm_cost_usd": { "type": "number", "minimum": 0 },
+        "pm_estimated_cost_usd": { "type": "number", "minimum": 0 },
         "pm_requests": { "type": "integer", "minimum": 0 },
         "pm_sessions": { "type": "integer", "minimum": 0 },
         "by_agent_hit_rate": {
@@ -171,6 +179,7 @@
       ],
       "properties": {
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": { "type": "integer", "minimum": 0 },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "cache_read_tokens": { "type": "integer", "minimum": 0 },
@@ -180,6 +189,7 @@
         "errors": { "type": "integer", "minimum": 0 },
         "sessions": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "cache_savings_usd": {
           "type": "number",
           "minimum": 0,
@@ -215,6 +225,7 @@
       ],
       "properties": {
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": { "type": "integer", "minimum": 0 },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "cache_read_tokens": { "type": "integer", "minimum": 0 },
@@ -224,6 +235,7 @@
         "errors": { "type": "integer", "minimum": 0 },
         "sessions": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "cache_savings_usd": {
           "type": "number",
           "minimum": 0,
@@ -263,7 +275,9 @@
         "start_epoch": { "type": "integer", "minimum": 0 },
         "end_epoch": { "type": "integer", "minimum": 0 },
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "requests": { "type": "integer", "minimum": 0 },
         "errors": { "type": "integer", "minimum": 0 },
         "by_agent_tokens": {
@@ -311,19 +325,23 @@
         "requests": { "type": "integer", "minimum": 0 },
         "errors": { "type": "integer", "minimum": 0 },
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": { "type": "integer", "minimum": 0 },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "cache_read_tokens": { "type": "integer", "minimum": 0 },
         "cache_write_tokens": { "type": "integer", "minimum": 0 },
         "cache_write_available": { "type": "boolean" },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "cache_savings_usd": {
           "type": "number",
           "minimum": 0,
           "description": "Net prompt-cache savings in USD (cache-read discount minus cache-write surcharge, clamped to >= 0 at rollup)."
         },
         "pm_tokens": { "type": "integer", "minimum": 0 },
+        "pm_weighted_tokens": { "type": "integer", "minimum": 0 },
         "pm_cost_usd": { "type": "number", "minimum": 0 },
+        "pm_estimated_cost_usd": { "type": "number", "minimum": 0 },
         "pm_requests": { "type": "integer", "minimum": 0 },
         "cache_hit_rate": { "type": "number", "minimum": 0, "maximum": 1 }
       }
@@ -388,6 +406,7 @@
         "requests": { "type": "integer", "minimum": 0 },
         "errors": { "type": "integer", "minimum": 0 },
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": { "type": "integer", "minimum": 0 },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "cache_read_tokens": { "type": "integer", "minimum": 0 },
@@ -395,6 +414,7 @@
         "work_tokens": { "type": "integer", "minimum": 0 },
         "review_tokens": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "work_cost_usd": { "type": "number", "minimum": 0 },
         "review_cost_usd": { "type": "number", "minimum": 0 },
         "cache_savings_usd": {
@@ -453,6 +473,7 @@
         "sessions": { "type": "integer", "minimum": 0 },
         "tasks": { "type": "integer", "minimum": 0 },
         "total_tokens": { "type": "integer", "minimum": 0 },
+        "weighted_tokens": { "type": "integer", "minimum": 0 },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "cache_read_tokens": { "type": "integer", "minimum": 0 },
@@ -460,13 +481,16 @@
         "cache_write_available": { "type": "boolean" },
         "cache_hit_rate": { "type": "number", "minimum": 0, "maximum": 1 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "estimated_cost_usd": { "type": "number", "minimum": 0 },
         "cache_savings_usd": {
           "type": "number",
           "minimum": 0,
           "description": "Net prompt-cache savings in USD (cache-read discount minus cache-write surcharge, clamped to >= 0 at rollup)."
         },
         "pm_tokens": { "type": "integer", "minimum": 0 },
+        "pm_weighted_tokens": { "type": "integer", "minimum": 0 },
         "pm_cost_usd": { "type": "number", "minimum": 0 },
+        "pm_estimated_cost_usd": { "type": "number", "minimum": 0 },
         "pm_requests": { "type": "integer", "minimum": 0 },
         "pm_sessions": { "type": "integer", "minimum": 0 }
       }

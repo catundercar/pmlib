@@ -56,9 +56,6 @@ class ProjectFiles:
     def receipts(self) -> Path:
         return self.root / "receipts.json"
 
-    @property
-    def receipts_lock(self) -> Path:
-        return self.root / "receipts.lock"
 
     @property
     def delivered(self) -> Path:
@@ -135,9 +132,6 @@ class ProjectFiles:
     def applied_reports_json(self) -> Path:
         return self.root / "applied-reports.json"
 
-    @property
-    def applied_reports_jsonl(self) -> Path:
-        return self.root / "applied-reports.0001.jsonl"
 
     @property
     def applied_reports_lock(self) -> Path:
@@ -202,6 +196,34 @@ class ProjectFiles:
     @property
     def helpers(self) -> Path:
         return self.root / "helpers"
+
+    @property
+    def secrets_toml(self) -> Path:
+        return self.root / "secrets.toml"
+
+    @property
+    def flywheel_db(self) -> Path:
+        return self.root / "flywheel.sqlite3"
+
+    @property
+    def flywheel_dir(self) -> Path:
+        return self.root / "flywheel"
+
+    @property
+    def flywheel_hints(self) -> Path:
+        return self.flywheel_dir / "path-hints.json"
+
+    @property
+    def flywheel_proposals(self) -> Path:
+        return self.flywheel_dir / "proposals.json"
+
+    @property
+    def flywheel_history(self) -> Path:
+        return self.flywheel_dir / ".history"
+
+    @property
+    def flywheel_state(self) -> Path:
+        return self.flywheel_dir / "state.json"
 
     def helper_dir(self, owner_dir: str) -> Path:
         return self.helpers / owner_dir
@@ -304,12 +326,38 @@ class Home:
         return self.root / "sent"
 
     @property
+    def secrets_dir(self) -> Path:
+        return self.root / "secrets"
+
+    @property
+    def secrets_index(self) -> Path:
+        return self.root / "secrets" / "index.json"
+
+    @property
+    def secrets_lock(self) -> Path:
+        return self.root / "secrets" / "index.lock"
+
+    @property
+    def secrets_audit(self) -> Path:
+        return self.root / "secrets" / "audit.jsonl"
+
+    @property
     def waits(self) -> Path:
         return self.root / "waits"
 
     @property
     def locks(self) -> Path:
         return self.root / "locks"
+
+    @property
+    def run_dir(self) -> Path:
+        """Runtime control sockets and ephemeral IPC endpoints (`<home>/run`)."""
+        return self.root / "run"
+
+    @property
+    def workbench_socket(self) -> Path:
+        """Local Unix domain control socket for WPP v1 (`<home>/run/workbench.sock`)."""
+        return self.run_dir / "workbench.sock"
 
     @property
     def tmp(self) -> Path:
@@ -455,6 +503,9 @@ class Home:
     def wait_file(self, task_id: str) -> Path:
         return self.waits / f"{task_id}.json"
 
+    def deliver_wake(self, slug: str) -> Path:
+        return self.locks / f"deliver-{slug}.wake"
+
     def lock(self, name: str) -> Path:
         return self.locks / f"{name}.lock"
 
@@ -486,16 +537,8 @@ def current() -> Home:
     return Home.from_env()
 
 
-def seat_lock_path(repo: str | Path, create: bool = False) -> Path:
-    return (project_dir(repo) / "seat.lock") if create else current().project_for(repo).seat_lock
-
-
 def seat_state_path(repo: str | Path, create: bool = False) -> Path:
     return (project_dir(repo) / "seat.json") if create else current().project_for(repo).seat_state
-
-
-def next_session_path(repo: str | Path, create: bool = False) -> Path:
-    return (project_dir(repo) / "next-session.json") if create else current().project_for(repo).next_session
 
 
 def inbox_path(name: str) -> Path:
@@ -513,7 +556,3 @@ def project_dir(repo: str | Path) -> Path:
 def memory_dir(repo: str | Path | None = None) -> Path:
     """The project's memory folder, or the personal one (repo None)."""
     return (project_dir(repo) if repo else current().root) / "memory"
-
-
-def waits_dir() -> Path:
-    return current().waits

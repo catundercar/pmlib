@@ -11,13 +11,15 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..errors import StoreError
-from ..store import file_lock, lock_file, unlock_file, write_atomic
+from ..osutil import pid_state
+from ..store import _read_json_dict_cached, file_lock, lock_file, unlock_file, write_atomic
 from ..terminals.events import replace_task_file
-from .address import LogicalAddress
+from .address import LogicalAddress, parse_legacy_endpoint
 from .envelope import (
     P1_USER,
     P4_BATCH,
@@ -200,14 +202,21 @@ class MailboxStore:
             size = f.tell()
             if size == 0:
                 return 0
-            f.seek(0)
-            data = f.read()
+            # Find the last record and any torn suffix without scanning older records.
+            window = 8192
+            while True:
+                start = max(0, size - window)
+                f.seek(start)
+                data = f.read()
+                if not start or data.count(b"\n") >= 2:
+                    break
+                window *= 2
         last_nl = data.rfind(b"\n")
         if last_nl < 0:
             with open(seg_path, "r+b") as f:
                 f.truncate(0)
             return 0
-        valid_end = last_nl + 1
+        valid_end = start + last_nl + 1
         # Verify the final complete line parses as JSON; if corrupt, roll back to previous newline.
         prev_nl = data.rfind(b"\n", 0, last_nl)
         line_start = prev_nl + 1 if prev_nl >= 0 else 0
@@ -218,7 +227,7 @@ class MailboxStore:
                 if not isinstance(obj, dict):
                     raise ValueError("non-dict line")
             except (UnicodeDecodeError, ValueError):
-                valid_end = line_start
+                valid_end = start + line_start
         if valid_end != size:
             with open(seg_path, "r+b") as f:
                 f.truncate(valid_end)
@@ -348,6 +357,7 @@ class MailboxStore:
                 "pre_status_ms": int(rec.get("pre_status_ms") or 0),
                 "pre_working": bool(rec.get("pre_working")),
                 "endpoint_uid": str(rec.get("endpoint_uid") or item.target_endpoint_uid or ""),
+                "endpoint_epoch": int(rec.get("endpoint_epoch") or item.endpoint_epoch or 0),
             }
             updated = MailboxItem(
                 seq=item.seq,
@@ -365,7 +375,7 @@ class MailboxStore:
                 consumed_ms=item.consumed_ms,
                 answered_ms=item.answered_ms,
                 endpoint_epoch=item.endpoint_epoch,
-                meta=item.meta,
+                meta={**item.meta, "user_anchor": True} if rec.get("user_anchor") else item.meta,
             )
             if updated.is_terminal():
                 snap["recent_completed"][env_id] = updated.to_dict()
@@ -479,8 +489,15 @@ class MailboxStore:
             seg_num = _segment_num(seg_path.name)
             if seg_num < cur_num:
                 continue
-            valid_end = self._truncate_partial_tail_unlocked(seg_path)
             off = start_off if seg_num == cur_num else 0
+            try:
+                seg_size = os.stat(seg_path).st_size
+            except OSError:
+                seg_size = -1
+            if seg_size == off and seg_size >= 0:
+                valid_end = seg_size
+            else:
+                valid_end = self._truncate_partial_tail_unlocked(seg_path)
             if off > valid_end:
                 off = 0
             if valid_end > off:
@@ -650,8 +667,16 @@ class MailboxStore:
         target_endpoint_uid: str = "",
         endpoint_epoch: int = 0,
         meta: Mapping[str, Any] | None = None,
+        fold: Callable[[MailboxItem], bool] | None = None,
+        folded: Callable[[Envelope, list[MailboxItem]], Envelope] | None = None,
+        fold_reason: str = "folded",
     ) -> tuple[MailboxItem, bool]:
-        """Idempotently enqueue `env` into this mailbox. Returns `(item, created)`."""
+        """Idempotently enqueue `env` into this mailbox. Returns `(item, created)`.
+
+        With `fold`, the `accepted` items it selects that no send has claimed (no `intent`) are replaced by `env`
+        in the same locked write: `folded(env, items)` gives the envelope to store (to count them), the new record
+        is appended first and only then are they `superseded` (`fold_reason`). An item a sender claimed stays as
+        it is; a failed append supersedes nothing."""
         ts = self._now_ms() if now_ms is None else int(now_ms)
         with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
             snap, _ = self._catch_up_unlocked()
@@ -662,6 +687,17 @@ class MailboxStore:
             if env.env_id in (snap.get("active") or {}) or env.env_id in (snap.get("recent_completed") or {}):
                 raw = (snap.get("active") or {}).get(env.env_id) or (snap.get("recent_completed") or {})[env.env_id]
                 return MailboxItem.from_dict(raw), False
+            replaced: list[MailboxItem] = []
+            if fold is not None:
+                for raw_item in (snap.get("active") or {}).values():
+                    if not isinstance(raw_item, Mapping) or raw_item.get("state") != "accepted":
+                        continue
+                    cand = MailboxItem.from_dict(raw_item)
+                    if cand.intent is None and fold(cand):
+                        replaced.append(cand)
+                replaced.sort(key=lambda it: it.seq)
+                if folded is not None:
+                    env = folded(env, replaced)
             rec: dict[str, Any] = {
                 "rec": "enq",
                 "at_ms": ts,
@@ -675,11 +711,19 @@ class MailboxStore:
             if meta:
                 rec["meta"] = dict(meta)
             self._append_record_unlocked(snap, rec)
+            for old in replaced:
+                self._append_record_unlocked(snap, {
+                    "rec": "st", "at_ms": ts, "env_id": old.envelope.env_id, "from": "accepted", "to": "superseded",
+                    "hold_reason": fold_reason,
+                })
             raw = (snap.get("active") or {}).get(env.env_id) or (snap.get("recent_completed") or {})[env.env_id]
             return MailboxItem.from_dict(raw), True
 
-    def transition(self, env_id: str, to_state: str, *, now_ms: int | None = None, **meta: Any) -> MailboxItem:
-        """Transition `env_id` to `to_state` under `mailbox.lock` and return the updated `MailboxItem`."""
+    def transition(self, env_id: str, to_state: str, *, now_ms: int | None = None,
+                   from_states: Sequence[str] | None = None, unclaimed: bool = False, **meta: Any) -> MailboxItem:
+        """Transition `env_id` to `to_state` under `mailbox.lock` and return the updated `MailboxItem`. With
+        `from_states` or `unclaimed` (no send has recorded an `intent` on it), an item that is not so is returned
+        unchanged: the check and the write are one locked step, so a sender cannot claim it in between."""
         ts = self._now_ms() if now_ms is None else int(now_ms)
         with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
             snap, _ = self._catch_up_unlocked()
@@ -687,6 +731,10 @@ class MailboxStore:
             if not isinstance(raw, Mapping):
                 raise KeyError(f"unknown envelope {env_id!r}")
             cur = MailboxItem.from_dict(raw)
+            if from_states is not None and cur.state not in from_states:
+                return cur
+            if unclaimed and cur.intent is not None:
+                return cur
             allowed_map = (
                 VALID_REPORT_TRANSITIONS if cur.envelope.kind.startswith("report.") else VALID_DELIVERY_TRANSITIONS
             )
@@ -745,9 +793,11 @@ class MailboxStore:
         pre_turn: int,
         pre_status_ms: int,
         pre_working: bool = False,
+        user_anchor: bool = False,
         now_ms: int | None = None,
         attempt: int | None = None,
         endpoint_uid: str = "",
+        endpoint_epoch: int | None = None,
     ) -> MailboxItem:
         """Write pre-delivery `intent` anchor before releasing `mailbox.lock` and calling `Transport` (C3)."""
         ts = self._now_ms() if now_ms is None else int(now_ms)
@@ -767,19 +817,25 @@ class MailboxStore:
                 "pre_status_ms": int(pre_status_ms or 0),
                 "pre_working": bool(pre_working),
                 "endpoint_uid": endpoint_uid or cur.target_endpoint_uid,
+                "endpoint_epoch": int(endpoint_epoch or cur.endpoint_epoch or 0),
             }
+            if user_anchor:
+                rec["user_anchor"] = True
             self._append_record_unlocked(snap, rec)
             updated = (snap.get("active") or {}).get(env_id)
             assert isinstance(updated, Mapping)
             return MailboxItem.from_dict(updated)
 
-    def clear_intent(self, env_id: str, *, now_ms: int | None = None, hold_reason: str | None = None) -> MailboxItem | None:
+    def clear_intent(self, env_id: str, *, now_ms: int | None = None, hold_reason: str | None = None,
+                     expected_intent: Mapping[str, Any] | None = None) -> MailboxItem | None:
         ts = self._now_ms() if now_ms is None else int(now_ms)
         with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
             snap, _ = self._catch_up_unlocked()
             raw = (snap.get("active") or {}).get(env_id)
             if not isinstance(raw, Mapping):
                 return None
+            if expected_intent is not None and raw.get("intent") != expected_intent:
+                return MailboxItem.from_dict(raw)
             eff_reason = str(raw.get("hold_reason") or "") if hold_reason is None else str(hold_reason)
             if raw.get("intent") is None and eff_reason == str(raw.get("hold_reason") or ""):
                 return MailboxItem.from_dict(raw)
@@ -799,39 +855,58 @@ class MailboxStore:
             raw = (snap.get("active") or {}).get(env_id) or (snap.get("recent_completed") or {}).get(env_id)
             return MailboxItem.from_dict(raw) if isinstance(raw, Mapping) else None
 
+    def _readonly_snapshot(self) -> dict[str, Any]:
+        """Return a caught-up snapshot without locking when `root` is absent or `state.json` is already
+        caught up to the latest segment; otherwise fall back to the locked `_catch_up_unlocked()` path."""
+        if not self.root.is_dir():
+            return self._default_snapshot()
+        snap = _read_json_dict_cached(self.state_path, copy=False)
+        if isinstance(snap, dict) and snap.get("version") == 1:
+            segments = self._segments()
+            if not segments:
+                return snap
+            last_seg = segments[-1]
+            cur_seg = str(snap.get("segment") or "")
+            if last_seg.name == cur_seg:
+                try:
+                    if os.stat(last_seg).st_size == int(snap.get("byte_offset") or 0):
+                        return snap
+                except OSError:
+                    pass
+        with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
+            caught, _ = self._catch_up_unlocked()
+            return caught
+
     def get_by_key(self, idempotency_key: str) -> MailboxItem | None:
         if not idempotency_key:
             return None
-        with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
-            snap, _ = self._catch_up_unlocked()
-            return self._lookup_by_key_unlocked(snap, idempotency_key)
+        snap = self._readonly_snapshot()
+        return self._lookup_by_key_unlocked(snap, idempotency_key)
 
     def active_items(self, states: Sequence[str] | None = None) -> list[MailboxItem]:
         want = set(states) if states is not None else None
-        with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
-            snap, _ = self._catch_up_unlocked()
-            items = [
-                MailboxItem.from_dict(raw)
-                for raw in (snap.get("active") or {}).values()
-                if isinstance(raw, Mapping) and (want is None or raw.get("state") in want)
-            ]
+        snap = self._readonly_snapshot()
+        items = [
+            MailboxItem.from_dict(raw)
+            for raw in (snap.get("active") or {}).values()
+            if isinstance(raw, Mapping) and (want is None or raw.get("state") in want)
+        ]
         items.sort(key=lambda it: (it.envelope.priority, it.seq))
         return items
 
     def pending_for_endpoint(self, endpoint_uid: str = "") -> list[MailboxItem]:
         """Return deliverable (`accepted` or `queued`) items ordered strictly by `(priority ASC, seq ASC)`."""
-        with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
-            snap, _ = self._catch_up_unlocked()
-            items: list[MailboxItem] = []
-            for raw in (snap.get("active") or {}).values():
-                if not isinstance(raw, Mapping):
-                    continue
-                if raw.get("state") not in ("accepted", "queued"):
-                    continue
-                tuid = str(raw.get("target_endpoint_uid") or "")
-                if endpoint_uid and tuid and tuid != endpoint_uid:
-                    continue
-                items.append(MailboxItem.from_dict(raw))
+        snap = self._readonly_snapshot()
+        items: list[MailboxItem] = []
+        for raw in (snap.get("active") or {}).values():
+            if not isinstance(raw, Mapping):
+                continue
+            if raw.get("state") not in ("accepted", "queued"):
+                continue
+            tuid = str(raw.get("target_endpoint_uid") or "")
+            if endpoint_uid and tuid and tuid != endpoint_uid:
+                continue
+            items.append(MailboxItem.from_dict(raw))
         items.sort(key=lambda it: (it.envelope.priority, it.seq))
         return items
 
@@ -1184,38 +1259,46 @@ class MailboxStore:
 
     def inbox_projection(self, *, limit: int = 32) -> list[dict[str, Any]]:
         """Project active + recent terminal items into `pm-turn.json` `inbox` format (§3.4, §3.9)."""
-        with file_lock(self.lock_path, timeout=self.lock_timeout, lock_fn=lock_file, unlock_fn=unlock_file):
-            snap, _ = self._catch_up_unlocked()
-            rows: list[tuple[int, dict[str, Any]]] = []
-            for pool_name in ("active", "recent_completed"):
-                pool = snap.get(pool_name) or {}
-                for raw in pool.values():
-                    if not isinstance(raw, Mapping):
-                        continue
-                    item = MailboxItem.from_dict(raw)
-                    env = item.envelope
-                    body = env.body if isinstance(env.body, Mapping) else {}
-                    msg_id = str(body.get("msg_id") or env.env_id)
-                    short_kind = "user" if env.kind == "chat.user" else ("batch" if env.kind == "event.batch" else env.kind)
-                    rows.append((item.seq, {
-                        "id": msg_id,
-                        "env_id": env.env_id,
-                        "seq": item.seq,
-                        "kind": short_kind,
-                        "priority": env.priority,
-                        "state": item.state,
-                        "accepted_ms": item.accepted_ms,
-                        "typed_ms": item.typed_ms,
-                        "consumed_ms": item.consumed_ms,
-                        "answered_ms": item.answered_ms,
-                        "attempts": item.attempts,
-                        "reason": item.hold_reason or item.last_error,
-                        "hold_reason": item.hold_reason,
-                        "last_error": item.last_error,
-                        # A send of it is in flight or came back uncertain (the UI says "sending", not "queued").
-                        "sending": item.state == "accepted" and isinstance(item.intent, Mapping),
-                        "alerted": bool(item.meta.get("undelivered_alerted")),
-                    }))
+        return self._inbox_rows(self._projection_items(), limit)
+
+    def _projection_items(self) -> list[MailboxItem]:
+        snap = self._readonly_snapshot()
+        return [MailboxItem.from_dict(raw) for pool in ("active", "recent_completed")
+                for raw in snap[pool].values() if isinstance(raw, Mapping)]
+
+    def turn_projection(self, now_ms: int) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int]:
+        """Read the inbox, backlog and accepted count from one mailbox snapshot."""
+        items = self._projection_items()
+        accepted = [it for it in items if it.state == "accepted"]
+        return self._inbox_rows(items, 32), self._backlog(accepted, now_ms), len(accepted)
+
+    @staticmethod
+    def _inbox_rows(items: list[MailboxItem], limit: int) -> list[dict[str, Any]]:
+        rows: list[tuple[int, dict[str, Any]]] = []
+        for item in items:
+            env = item.envelope
+            body = env.body if isinstance(env.body, Mapping) else {}
+            msg_id = str(body.get("msg_id") or env.env_id)
+            short_kind = "user" if env.kind == "chat.user" else ("batch" if env.kind == "event.batch" else env.kind)
+            rows.append((item.seq, {
+                "id": msg_id,
+                "env_id": env.env_id,
+                "seq": item.seq,
+                "kind": short_kind,
+                "priority": env.priority,
+                "state": item.state,
+                "accepted_ms": item.accepted_ms,
+                "typed_ms": item.typed_ms,
+                "consumed_ms": item.consumed_ms,
+                "answered_ms": item.answered_ms,
+                "attempts": item.attempts,
+                "reason": item.hold_reason or item.last_error,
+                "hold_reason": item.hold_reason,
+                "last_error": item.last_error,
+                # A send of it is in flight or came back uncertain (the UI says "sending", not "queued").
+                "sending": item.state == "accepted" and isinstance(item.intent, Mapping),
+                "alerted": bool(item.meta.get("undelivered_alerted")),
+            }))
         rows.sort(key=lambda pair: pair[0])
         cap = max(1, int(limit))
         if len(rows) <= cap:
@@ -1233,10 +1316,10 @@ class MailboxStore:
         kept.sort(key=lambda pair: pair[0])
         return [entry for _, entry in kept]
 
-    def undelivered_summary(self, now_ms: int | None = None) -> dict[str, Any] | None:
-        """Compute `{count, oldest_ms, oldest_seq, oldest_priority, reason, waiting_seconds}` for queued items."""
-        ts = self._now_ms() if now_ms is None else int(now_ms)
-        pending = [it for it in self.active_items(("accepted",)) if it.envelope.kind != "ctrl.interrupt"]
+
+    @staticmethod
+    def _backlog(accepted: list[MailboxItem], ts: int) -> dict[str, Any] | None:
+        pending = [it for it in accepted if it.envelope.kind != "ctrl.interrupt"]
         if not pending:
             return None
         pending.sort(key=lambda it: it.seq)
@@ -1354,6 +1437,7 @@ class MailboxStore:
                     # The old code was typing it: whether it landed is decided like any interrupted send (C3),
                     # by the terminal's turn moving past this anchor, before it is typed again.
                     "pre_turn": int(inflight.get("pre_turn") or 0),
+                    "term": inflight.get("term") or pm_raw.get("terminal"),
                 })
             for ob in pm_raw.get("outbox") or ():
                 if isinstance(ob, Mapping) and ob.get("msg_id") and ob.get("text"):
@@ -1390,7 +1474,8 @@ class MailboxStore:
                     "attempts": 0,
                     "hold_reason": item["reason"],
                 })
-                if int(item.get("pre_turn") or 0) > 0:
+                legacy_ep = parse_legacy_endpoint(item.get("term"), runtime_hint="hc")
+                if legacy_ep is not None and int(item.get("pre_turn") or 0) > 0:
                     self._append_record_unlocked(snap, {
                         "rec": "intent",
                         "at_ms": item["at_ms"],
@@ -1398,7 +1483,8 @@ class MailboxStore:
                         "attempt": 1,
                         "pre_turn": int(item["pre_turn"]),
                         "pre_status_ms": 0,
-                        "endpoint_uid": "",
+                        "endpoint_uid": legacy_ep.uid,
+                        "endpoint_epoch": legacy_ep.epoch,
                     })
                 migrated += 1
 
@@ -1453,8 +1539,17 @@ class MailboxStore:
     #
     # The lease is held by an owner *token*, not a pid: two typists in one process (the deliverer's driver and a
     # `still_running`/notify call, or a seat thread) must exclude each other too. A holder renews by acquiring again
-    # with the same token; nobody steals a lease before `lease_until_ms`, even when the holder's pid looks dead,
-    # because an orphaned `hc send` child can still be typing after its parent died (TTL is the bound).
+    # with the same token; another live holder on this host (or any holder on another host) is excluded until
+    # `lease_until_ms`. When `<endpoint>.typist.json` points to a dead PID on the same host (e.g. a background
+    # `_drain-endpoint` killed mid-send when an `hc exec` session exited), the next caller immediately detects the
+    # dead PID, cleans the orphan lease file, and takes over delivery without waiting for TTL expiry.
+
+    @staticmethod
+    def _local_lease_host() -> str:
+        try:
+            return socket.gethostname().strip().lower()
+        except OSError:
+            return ""
 
     def _typist_lease_paths(self, endpoint_uid: str) -> tuple[Path, Path]:
         safe = _sanitize_uid_filename(endpoint_uid)
@@ -1464,6 +1559,25 @@ class MailboxStore:
     def _lease_owner_token(cur: Mapping[str, Any]) -> str:
         return str(cur.get("owner") or cur.get("owner_pid") or "")
 
+    @classmethod
+    def _is_typist_lease_orphaned(cls, cur: Mapping[str, Any]) -> bool:
+        """Return True only when `cur` belongs to this host (or a legacy same-host lease without `owner_host`) and
+        its `owner_pid` is positively confirmed dead (`pid_state == 'dead'`). Unknown/error probe states return False
+        so callers fall back to TTL instead of stealing a live lease."""
+        try:
+            cur_pid = int(cur.get("owner_pid") or 0)
+        except (TypeError, ValueError):
+            return False
+        if cur_pid <= 0:
+            return False
+        cur_host = str(cur.get("owner_host") or "").strip().lower()
+        local_host = cls._local_lease_host()
+        if cur_host and cur_host != local_host:
+            return False
+        if cur_pid == os.getpid():
+            return False
+        return pid_state(cur_pid) == "dead"
+
     def acquire_typist_lease(
         self,
         endpoint_uid: str,
@@ -1472,12 +1586,15 @@ class MailboxStore:
         *,
         now_ms: int | None = None,
         owner: str = "",
+        owner_host: str | None = None,
     ) -> bool:
         """Take (or renew, for the same `owner` token) `<endpoint>.typist.lock` without blocking.
 
-        `owner` defaults to `str(owner_pid)`. Returns False while another token holds an unexpired lease."""
+        `owner` defaults to `str(owner_pid)`. Returns False while another live holder (or another host) holds an
+        unexpired lease; immediately reclaims and replaces an orphan lease whose same-host PID has exited."""
         ts = self._now_ms() if now_ms is None else int(now_ms)
         token = str(owner or owner_pid)
+        host = self._local_lease_host() if owner_host is None else str(owner_host).strip().lower()
         lock_path, meta_path = self._typist_lease_paths(endpoint_uid)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -1492,8 +1609,10 @@ class MailboxStore:
                         cur_token = self._lease_owner_token(cur)
                         lease_until = int(cur.get("lease_until_ms") or 0)
                         if cur_token and cur_token != token and ts < lease_until:
-                            return False
-                        if cur_token == token and cur.get("acquired_ms") is not None:
+                            if not self._is_typist_lease_orphaned(cur):
+                                return False
+                            meta_path.unlink(missing_ok=True)
+                        elif cur_token == token and cur.get("acquired_ms") is not None:
                             acquired_ms = int(cur["acquired_ms"])
                 write_atomic(
                     meta_path,
@@ -1501,6 +1620,7 @@ class MailboxStore:
                         "endpoint_uid": endpoint_uid,
                         "owner": token,
                         "owner_pid": int(owner_pid),
+                        "owner_host": host,
                         "acquired_ms": acquired_ms,
                         "renewed_ms": ts,
                         "lease_until_ms": ts + max(1000, int(ttl_ms)),
@@ -1508,6 +1628,32 @@ class MailboxStore:
                     replace_fn=replace_task_file,
                 )
                 return True
+        except OSError:
+            return False
+
+    def reap_orphan_typist_lease(self, endpoint_uid: str, *, now_ms: int | None = None) -> bool:
+        """Remove `<endpoint>.typist.json` if it is malformed, expired, or owned by a dead same-host PID."""
+        lock_path, meta_path = self._typist_lease_paths(endpoint_uid)
+        if not meta_path.is_file():
+            return False
+        ts = self._now_ms() if now_ms is None else int(now_ms)
+        try:
+            with file_lock(lock_path, timeout=0.05, lock_fn=lock_file, unlock_fn=unlock_file):
+                if not meta_path.is_file():
+                    return False
+                try:
+                    cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    meta_path.unlink(missing_ok=True)
+                    return True
+                if (
+                    not isinstance(cur, Mapping)
+                    or ts >= int(cur.get("lease_until_ms") or 0)
+                    or self._is_typist_lease_orphaned(cur)
+                ):
+                    meta_path.unlink(missing_ok=True)
+                    return True
+                return False
         except OSError:
             return False
 
@@ -1526,7 +1672,7 @@ class MailboxStore:
                     meta_path.unlink(missing_ok=True)
 
     def typist_lease_holder(self, endpoint_uid: str, *, now_ms: int | None = None) -> dict[str, Any] | None:
-        """The unexpired lease record on `endpoint_uid` (diagnostics/tests), or None when nobody types."""
+        """The unexpired, live lease record on `endpoint_uid` (diagnostics/tests), or None when nobody types."""
         ts = self._now_ms() if now_ms is None else int(now_ms)
         _, meta_path = self._typist_lease_paths(endpoint_uid)
         try:
@@ -1534,6 +1680,8 @@ class MailboxStore:
         except (OSError, ValueError):
             return None
         if not isinstance(cur, Mapping) or ts >= int(cur.get("lease_until_ms") or 0):
+            return None
+        if self._is_typist_lease_orphaned(cur):
             return None
         return dict(cur)
 

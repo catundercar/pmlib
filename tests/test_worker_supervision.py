@@ -30,7 +30,7 @@ from pmlib.project.turn_state import EndpointTurnStore  # noqa: E402
 AGY_TRUST_SCREEN = (
     "Workspace Trust Required\n"
     "Do you trust this workspace?\n"
-    "/Users/dev/.herdr/worktrees/dudu/dev-worker-sup-wt\n\n"
+    "{directory}\n\n"
     "  ▸ 1. Trust this workspace\n"
     "    2. Cancel\n"
 )
@@ -201,7 +201,7 @@ class WorkerSupervisionTests(unittest.TestCase):
 
     def test_worker_frozen_screen_auto_unblocks_safe_trust_dialog(self) -> None:
         wt = str(Path.home() / ".herdr" / "worktrees" / "dudu" / "dev-worker-sup-wt")
-        ctx, hc, task = self._setup_worker(screen=AGY_TRUST_SCREEN, worktree=wt)
+        ctx, hc, task = self._setup_worker(screen=AGY_TRUST_SCREEN.format(directory=wt), worktree=wt)
         watcher = StallWatcher(ctx, stall_grace=0)
         stops, bases = {}, {}
 

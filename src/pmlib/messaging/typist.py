@@ -172,7 +172,7 @@ def type_item_locked(
     pre_sms = int((pre or {}).get("status_ms") or 0)
     attempt = item.next_attempt()
     cur = mailbox.record_intent(item.envelope.env_id, pre_turn=pre_turn, pre_status_ms=pre_sms, attempt=attempt,
-                                endpoint_uid=ep.uid, now_ms=now_ms_of(ctx))
+                                endpoint_uid=ep.uid, endpoint_epoch=ep.epoch, now_ms=now_ms_of(ctx))
     kw: dict[str, Any] = {"if_idle": bool(if_idle), "timeout_s": float(timeout_s)}
     if isinstance(transport, (LocalHcTransport, RemoteHcTransport)) and pre is not None:
         kw["pre_info"] = pre
@@ -181,7 +181,7 @@ def type_item_locked(
     after = mailbox.get(cur.envelope.env_id) or cur
     if outcome.status == "typed":
         if after.state == "accepted":
-            after = mailbox.transition(cur.envelope.env_id, "typed", now_ms=done, attempts=attempt,
+            after = mailbox.transition(cur.envelope.env_id, "typed", from_states=("accepted",), now_ms=done, attempts=attempt,
                                        target_endpoint_uid=ep.uid, endpoint_epoch=int(ep.epoch or 1),
                                        hold_reason="", clear_intent=True, meta=typed_meta(cur, outcome))
             if close:
@@ -324,6 +324,7 @@ def drain_endpoint(
         if wanted and not _still_waiting(mailbox, wanted):
             return result
         if not _typable(mailbox, ep, max_age_s, now_ms_of(ctx)):
+            mailbox.reap_orphan_typist_lease(ep.uid, now_ms=now_ms_of(ctx))
             return result
         if lease.try_acquire():
             try:
@@ -425,25 +426,25 @@ def unblock_endpoint(
     ep: Endpoint,
     keys: Sequence[str],
     *,
+    expected_screen: str,
     transport: Any = None,
     lease: TypistLease | None = None,
 ) -> bool | None:
-    """Press `keys` on a known prompt of `ep` under its lease: the caller's held `lease`, or one taken here without
-    waiting. None: not tried, another typist is busy with this terminal right now (look again later; that is not a
-    stuck terminal)."""
-    if not keys:
+    """Press the selected keys only if the same screen is still visible under the typist lease.
+    None means the lease or screen changed and the caller must observe again."""
+    if not keys or not expected_screen:
         return False
     transport = transport if transport is not None else transport_for(ctx, ep)
-    if lease is not None and lease.held:
-        lease.try_acquire()
-        return bool(transport.unblock_prompt(ep, list(keys)))
-    own = TypistLease(ctx, ep, endpoint_mailbox(ctx, ep), ttl_s=15.0)
-    if not own.try_acquire():
+    guard = lease or TypistLease(ctx, ep, endpoint_mailbox(ctx, ep), ttl_s=15.0)
+    if not guard.try_acquire():
         return None
     try:
+        if ctx.hc.read(ep.hc_target) != expected_screen:
+            return None
         return bool(transport.unblock_prompt(ep, list(keys)))
     finally:
-        own.release()
+        if lease is None:
+            guard.release()
 
 
 def interrupt_endpoint(

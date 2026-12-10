@@ -7,10 +7,16 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 
+from ..project import task_diff
+from ..agents.foreground import POLICY, READ_ONLY, TURN_SECONDS, selected_policy, set_policy
+from ..project.operations import (PROJECT_CONCURRENCY, QUEUE_LIMIT, Operations, allowed_target, claims_paused,
+                                  set_claims_paused, submitted_intent)
+from ..messaging.principal import resolve_local_principal
 from ..context import Context
-from ..errors import IdentityError, NotFound, Refused
+from ..errors import IdentityError, NotFound, Refused, SecretDetected
 from ..events.deliver import Delivery
 from ..events.supervisor import read_pm_turn_view
 from ..homemove import (
@@ -57,6 +63,8 @@ from ..store import (
     version_of,
 )
 from ..views import project as views_project
+from ..workers.send import try_direct_thread_steer
+from ._spec import add_args, add_subcommands
 
 
 def cmd_project_edit(a, slug, ctx=None):
@@ -397,7 +405,8 @@ def cmd_project(a, ctx=None):
     ctx = Context.from_env() if ctx is None else ctx
     if a.project_cmd == "session":
         return views_project.cmd_project_session(a, ctx=ctx)
-    projects = Projects(ctx.store)
+    v1 = getattr(a, "format", None) == "task-diff-v1"
+    projects = Projects(ctx.store, sessions=ctx.agents.sessions_reader()) if v1 else Projects(ctx.store)
     reg = ProjectRegistry(ctx)
     ledger = Ledger(ctx)
     try:
@@ -436,14 +445,52 @@ def cmd_project(a, ctx=None):
                     out["turn"] = turn_view["turn"]
                     out["turn2"] = turn_view["turn2"]
                     out["supervised"] = turn_view["supervised"]
+        elif a.project_cmd in ("operation-claims", "foreground-policy"):
+            if a.mode != "status":
+                if ctx.pane or ctx.hc_terminal or resolve_local_principal(ctx).role != "user":
+                    raise Refused("scope_denied")
+                if a.project_cmd == "foreground-policy":
+                    set_policy(ctx.home, a.mode)
+                else:
+                    set_claims_paused(ctx.home, a.mode == "pause")
+            out = {"operation_claims": "paused" if claims_paused(ctx.home) else "enabled",
+                   "launch_policy": selected_policy(ctx.home), "turn_seconds": TURN_SECONDS,
+                   "project_concurrency": PROJECT_CONCURRENCY, "queue_limit": QUEUE_LIMIT}
+        elif a.project_cmd == "submit":
+            slug = reg.resolve_project_slug(a.slug)
+            if ctx.pane or ctx.hc_terminal or resolve_local_principal(ctx, slug).role != "user":
+                raise Refused("scope_denied")
+            received_ms = int(ctx.clock.time() * 1000)
+            intent = submitted_intent(json.loads(a.intent), a.msg_id)
+            if intent["operation"] not in ("pm.set_agent", "operation.cancel"):
+                raise Refused("invalid_action")
+            out = {}
+
+            def admit(record):
+                if not allowed_target(record, slug, intent["target"]) or record.get("machine"):
+                    raise Refused("scope_denied")
+                queue = Operations(ctx, slug)
+                queue.record_ingress(a.msg_id, record.get("agent"), "ui-submit", received_ms)
+                log = ctx.home.project(slug).conversation
+                out.update(queue.accept(a.msg_id, 0, intent, log.stat().st_size if log.exists() else 0))
+                queue.mark_message(a.msg_id, "t1")
+
+            try:
+                ctx.store.change_registration(slug, admit, timeout=0.45)
+            except sqlite3.Error as error:
+                raise Refused("store_unavailable") from error
+            # Acceptance is durable. Publish now; the existing outbox retries an interrupted publication.
+            queue = Operations(ctx, slug)
+            with contextlib.suppress(StoreError, OSError, sqlite3.Error):
+                queue.publish(queue.row(out["operation_id"]), receipt=True)
+            record = ctx.store.registration(slug) or {}
+            unfailing(Delivery(ctx, record.get("repo") or "", slug=slug).ensure_running)
         elif a.project_cmd == "send":
             slug = reg.resolve_project_slug(a.slug)
             pm_reg = ctx.store.registration(slug)
             if pm_reg is None:
                 raise NotFoundError(f"no project {a.slug}")
             repo = str(pm_reg.get("repo") or "")
-            if repo:
-                unfailing(Delivery(ctx, repo).ensure_running)
             pos = list(a.words or ())
             expected_target = ""
             if a.from_file is not None:
@@ -460,12 +507,22 @@ def cmd_project(a, ctx=None):
                 send_text = pos[0]
             else:
                 raise ValueError("give the message text positionally or with --text / --from")
-            out = TurnTracker(ctx, slug).send_user_message(
+            out = try_direct_thread_steer(
+                ctx,
+                slug,
                 msg_id=a.msg_id,
                 text=send_text,
                 question=a.question or "",
-                expected_target=expected_target,
             )
+            if out is None:
+                if repo:
+                    unfailing(Delivery(ctx, repo, slug=slug).ensure_running)
+                out = TurnTracker(ctx, slug).send_user_message(
+                    msg_id=a.msg_id,
+                    text=send_text,
+                    question=a.question or "",
+                    expected_target=expected_target,
+                )
         elif a.project_cmd == "interrupt":
             slug = reg.resolve_project_slug(a.slug)
             out = TurnTracker(ctx, slug).interrupt_pm()
@@ -521,8 +578,9 @@ def cmd_project(a, ctx=None):
                 commit=a.commit,
                 file=a.file,
                 offset=a.offset,
-                limit=a.limit,
+                limit=a.limit if a.limit is not None else (200 if v1 else 400),
                 commits_limit=a.commits_limit,
+                **({"format": a.format, **task_diff.selectors(a)} if v1 else {}),
             )
         elif a.project_cmd == "file":
             root, rel = split_context_path(a.path, a.root)
@@ -536,14 +594,22 @@ def cmd_project(a, ctx=None):
             if not SLUG_RE.match(slug) or not projects._project_known(slug):
                 raise NotFoundError(f"no project {a.slug}")
             out = cmd_project_edit(a, slug, ctx=ctx)
+    except SecretDetected as e:
+        ctx.out.line(json.dumps(e.payload, ensure_ascii=False))
+        sys.exit(e.code)
     except VersionConflict as e:
         ctx.out.line(json.dumps({"error": "conflict", "message": str(e), "current": e.current}, ensure_ascii=False))
         sys.exit(4)
     except (StoreError, IdentityError):
         raise
     except (NotFound, Refused, NotFoundError, ValueError, MemoryRefused, FileNotFoundError) as e:
+        if v1:
+            ctx.out.json(task_diff.error(getattr(e, "code", "not_found") if isinstance(e, ValueError) else "not_found"))
+            raise SystemExit(1)
         sys.exit(str(e).strip("'\""))
-    if a.project_cmd == "files":
+    if v1:
+        ctx.out.line(json.dumps(out, ensure_ascii=True, separators=(",", ":")))
+    elif a.project_cmd == "files":
         ctx.out.line(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
     else:
         ctx.out.line(json.dumps(out, ensure_ascii=False))
@@ -552,130 +618,86 @@ def cmd_project(a, ctx=None):
 def register_project_command(sub):
     pr = sub.add_parser("project", help="read project conversation, thread, session and context records as JSON")
     within = pr.add_subparsers(dest="project_cmd", required=True)
-    pe = within.add_parser("events", help="a window of a project's conversation log as JSON")
-    pe.add_argument("slug", help="project slug, PM name or folder")
-    pe.add_argument("--before", type=int, help="byte offset the window ends at (a previous window's `from`)")
-    pe.add_argument("--after", type=int, help="byte offset to read new events after (a previous answer's `offset`)")
-    pe.add_argument("--limit", type=int, default=200, help="at most this many events (default 200)")
-    pl = within.add_parser("log", help="a page of a thread's ledger log as JSON")
-    pl.add_argument("id", help="task id")
-    pl.add_argument("--before", type=int, help="entry index `n` the page ends before (a previous page's `earlier`)")
-    pl.add_argument("--limit", type=int, default=50, help="at most this many entries (default 50)")
-    pt = within.add_parser("tasks", help="paginated and searchable list of a project's tasks as JSON")
-    pt.add_argument("slug", help="project slug, PM name or folder")
-    pt.add_argument("--status", choices=["finished", "open", "all"], default="finished",
-                    help="which tasks to list: finished (default), open, or all")
-    pt.add_argument("--q", default="", help="filter by #number, task id, title or branch (case-insensitive)")
-    pt.add_argument("--offset", type=int, default=0, help="0-based result offset (default 0)")
-    pt.add_argument("--limit", type=int, default=30, help="max tasks per page (default 30, max 100)")
+    _slug = ("slug", "project slug, PM name or folder")
+    add_args(within.add_parser("events", help="a window of a project's conversation log as JSON"), [
+        _slug, ("--before", "byte offset before", {"type": int}), ("--after", "byte offset after", {"type": int}),
+        ("--limit", "max events", {"type": int, "default": 200}),
+    ])
+    add_args(within.add_parser("log", help="a page of a thread's ledger log as JSON"), [
+        ("id", "task id"), ("--before", "entry index before", {"type": int}), ("--limit", "max entries", {"type": int, "default": 50}),
+    ])
+    add_args(within.add_parser("tasks", help="paginated and searchable list of a project's tasks as JSON"), [
+        _slug, ("--status", "which tasks to list", {"choices": ["finished", "open", "all"], "default": "finished"}),
+        ("--q", "filter query", {"default": ""}), ("--offset", "0-based offset", {"type": int, "default": 0}),
+        ("--limit", "max tasks per page", {"type": int, "default": 30}),
+    ])
     views_project.register_project_session_view(within)
     pch = within.add_parser("change", help="branch commits, changed files and paginated single-file diff as JSON")
-    pch.add_argument("slug", help="project slug, PM name or folder")
-    pch.add_argument("task", help="task id")
-    pch.add_argument("--commit", help="inspect one commit (files or single-file diff)")
-    pch.add_argument("--file", help="inspect one changed file's diff (paginated)")
-    pch.add_argument("--offset", type=int, default=0, help="0-based diff line offset (default 0)")
-    pch.add_argument("--limit", type=int, default=400, help="max diff lines per page (default 400)")
-    pch.add_argument("--commits-limit", type=int, default=200, help="max branch commits listed (default 200)")
-    pc = within.add_parser("context", help="(the old Context panel) a project's decisions, docs, memories and research "
-                                           "as JSON")
-    pc.add_argument("slug", help="project slug, PM name or folder")
-    pf = within.add_parser("file", help="one text document from a project's context as JSON")
-    pf.add_argument("slug", help="project slug, PM name or folder")
-    pf.add_argument("path", help="path as <root>/<path> (project/decisions.md, user/foo.md, research/topic/README.md) "
-                                 "or relative to --root")
-    pf.add_argument("--root", choices=list(DOCUMENT_ROOTS), help="document root: docs, repo_docs, research, "
-                                                                  "instructions, memory, personal (Library and Memory "
-                                                                  "pages), repo (repository file preview), or project, "
-                                                                  "user (the old Context panel)")
-    pfi = within.add_parser("files", help="a project's repository files (from git ls-files) as JSON")
-    pfi.add_argument("slug", help="project slug, PM name or folder")
-    pfi.add_argument("--limit", type=int, default=20000, help="at most this many files (default 20000)")
-    pli = within.add_parser("library", help="a project's Library as JSON: docs (editable), repo_docs, research and "
-                                            "instructions (read-only)")
-    pli.add_argument("slug", help="project slug, PM name or folder")
-    prd = within.add_parser("repo-docs", help="inspect or configure which repository docs appear in Library")
-    prd.add_argument("slug", help="project slug, PM name or folder")
-    prd.add_argument("--include", action="append", help="repository-relative dir or file to scan (replaces defaults; repeat for more)")
-    prd.add_argument("--exclude", action="append", help="repository-relative path prefix to exclude (repeat for more)")
-    prd.add_argument("--on", action="store_true", help="enable repository docs scanning for this project")
-    prd.add_argument("--off", action="store_true", help="disable repository docs scanning for this project")
-    prd.add_argument("--reset", action="store_true", help="clear custom repo_docs settings and restore defaults")
-    pme = within.add_parser("memory", help="a project's Memory page as JSON: topics, types, both layers' memories "
-                                           "and candidates")
-    pme.add_argument("slug", help="project slug, PM name or folder")
-    for verb, about in (("save", "create or replace a document (docs) or a memory (memory, personal)"),
-                        ("delete", "delete a document or a memory (kept in .history: `restore` brings it back)"),
-                        ("restore", "bring back a deleted or replaced document or memory from .history"),
-                        ("history", "list what .history keeps for a root (or one path in it)")):
-        pw = within.add_parser(verb, help=about)
-        pw.add_argument("slug", help="project slug, PM name or folder")
-        pw.add_argument("path", nargs="?" if verb == "history" else None,
-                        help="<root>/<path> (docs/notes.md, memory/<name>.md, personal/<name>.md) or relative to --root")
-        pw.add_argument("--root", choices=list(WRITABLE_ROOTS), default="docs" if verb == "history" else None)
-        if verb == "save":
-            pw.add_argument("--text", help="the new text (a memory: the whole file, or only its body)")
-            pw.add_argument("--from", dest="from_file", help="a file with the new text (- for stdin)")
-        if verb in ("save", "delete"):
-            pw.add_argument("--if-version", help="the version it was read at (`new`: must not exist); exit 4 if it "
-                                                 "changed")
-        if verb == "delete":
-            pw.add_argument("--why", help="why (kept with a forgotten memory)")
-        if verb == "restore":
-            pw.add_argument("--version", help="which kept version (default: the newest)")
-    pad = within.add_parser("add", help="copy a file dropped into the Library into the project's docs")
-    pad.add_argument("slug", help="project slug, PM name or folder")
-    pad.add_argument("source", help="the file to copy (text, Markdown, PDF or an image, at most 20 MB)")
-    pad.add_argument("--folder", help="a folder under docs to put it in")
-    pad.add_argument("--name", help="the name to give it (default: the file's)")
-    pad.add_argument("--replace", action="store_true", help="replace a document of that name (default: name-2.ext)")
-    prt = within.add_parser("retopic", help="move a memory to another topic (and/or type)")
-    prt.add_argument("slug", help="project slug, PM name or folder")
-    prt.add_argument("name", help="the memory's name")
-    prt.add_argument("--topic", choices=TOPICS)
-    prt.add_argument("--type", choices=MEMORY_TYPES)
-    prt.add_argument("--personal", action="store_true")
-    pad2 = within.add_parser("archive-decisions", help="hide decisions.md from the Library's list once its decisions "
-                                                       "are in memory (--show: list it again)")
-    pad2.add_argument("slug", help="project slug, PM name or folder")
-    pad2.add_argument("--show", action="store_true")
-    prm = within.add_parser("research-migrate", help="copy evidence/<topic>/README.md reports to the project's own "
-                                                     "docs/research in the ledger (dry run unless --apply)")
-    prm.add_argument("slug", help="project slug, PM name or folder")
-    prm.add_argument("--topic", action="append", help="only this topic (repeat for more)")
-    prm.add_argument("--apply", action="store_true", help="copy them (default: print what would be done)")
-    psend = within.add_parser("send", help="idempotently deliver a UI user message to the project's PM and log it")
-    psend.add_argument("slug", help="project slug, PM name or folder")
-    psend.add_argument("--msg-id", required=True, help="client-generated unique message id for idempotency")
-    psend.add_argument("--question", default="", help="question key this message answers, if any")
-    psend.add_argument("--text", help="message text")
-    psend.add_argument("--from", dest="from_file", help="file containing message text (- for stdin)")
-    psend.add_argument("words", nargs="*", help="[target_terminal] text")
-    pint = within.add_parser("interrupt", help="interrupt the PM terminal's current foreground step without killing it")
-    pint.add_argument("slug", help="project slug, PM name or folder")
-    prn = within.add_parser("rename", help="rename a project's display name without changing its slug, tasks or history")
-    prn.add_argument("slug", help="project slug, PM name, current project name or folder")
-    prn.add_argument("name", help="new project display name")
-    psp = within.add_parser("set-space", help="bind a dedicated Herdr space id to a project registration")
-    psp.add_argument("slug", help="project slug, PM name, current project name or folder")
-    psp.add_argument("space_id", help="space id on the project's machine (without machine/ prefix)")
-    psp.add_argument("--space-name", help="optional space display name to persist")
+    add_args(pch, [_slug, ("task", "task id")])
+    task_diff.options(pch)
+    add_args(pch, [
+        ("--format", {"choices": ("task-diff-v1",)}), ("--commit", "inspect one commit"),
+        ("--file", "inspect one changed file's diff"), ("--offset", "0-based offset", {"type": int, "default": 0}),
+        ("--limit", "max diff lines per page", {"type": int, "default": None}),
+        ("--commits-limit", "max branch commits listed", {"type": int, "default": 200}),
+    ])
+    for name, about, specs in [
+        ("context", "a project's decisions, docs, memories and research as JSON", [_slug]),
+        ("file", "one text document from a project's context as JSON", [
+            _slug, ("path", "<root>/<path> or relative to --root"), ("--root", "document root", {"choices": list(DOCUMENT_ROOTS)}),
+        ]),
+        ("files", "a project's repository files as JSON", [_slug, ("--limit", "max files", {"type": int, "default": 20000})]),
+        ("library", "a project's Library as JSON", [_slug]),
+        ("repo-docs", "inspect or configure which repository docs appear in Library", [
+            _slug, ("--include", "dir/file to scan", {"action": "append"}), ("--exclude", "prefix to exclude", {"action": "append"}),
+            ("--on", True, "enable"), ("--off", True, "disable"), ("--reset", True, "restore defaults"),
+        ]),
+        ("memory", "a project's Memory page as JSON", [_slug]),
+        ("save", "create or replace a document or memory", [
+            _slug, ("path", "<root>/<path>"), ("--root", {"choices": list(WRITABLE_ROOTS), "default": None}),
+            ("--text", "new text"), ("--from", "file (- for stdin)", {"dest": "from_file"}), ("--if-version", "expected version"),
+        ]),
+        ("delete", "delete a document or memory (kept in .history)", [
+            _slug, ("path", "<root>/<path>"), ("--root", {"choices": list(WRITABLE_ROOTS), "default": None}),
+            ("--if-version", "expected version"), ("--why", "reason"),
+        ]),
+        ("restore", "bring back a deleted or replaced document or memory from .history", [
+            _slug, ("path", "<root>/<path>"), ("--root", {"choices": list(WRITABLE_ROOTS), "default": None}), ("--version", "version"),
+        ]),
+        ("history", "list what .history keeps for a root (or one path in it)", [
+            _slug, ("path", "<root>/<path>", {"nargs": "?"}), ("--root", {"choices": list(WRITABLE_ROOTS), "default": "docs"}),
+        ]),
+        ("add", "copy a file dropped into the Library into the project's docs", [
+            _slug, ("source", "file to copy"), ("--folder", "target folder"), ("--name", "target name"), ("--replace", True, "replace existing"),
+        ]),
+        ("retopic", "move a memory to another topic (and/or type)", [
+            _slug, ("name", "memory name"), ("--topic", {"choices": TOPICS}), ("--type", {"choices": MEMORY_TYPES}), ("--personal", True),
+        ]),
+        ("archive-decisions", "hide decisions.md from Library", [_slug, ("--show", True)]),
+        ("research-migrate", "copy evidence/<topic>/README.md reports to docs/research", [
+            _slug, ("--topic", "topic filter", {"action": "append"}), ("--apply", True, "copy them"),
+        ]),
+        ("foreground-policy", "select the restricted foreground policy for this ledger", [("mode", {"choices": ("status", POLICY, READ_ONLY)})]),
+        ("operation-claims", "read or change new operation claims across this ledger", [("mode", {"choices": ("status", "pause", "resume")})]),
+        ("submit", "submit an explicit UI switch or cancellation to the project journal", [
+            "slug", ("--msg-id", {"required": True}), ("--intent", "typed submit action as JSON", {"required": True}),
+        ]),
+        ("send", "idempotently deliver a UI user message to the project's PM and log it", [
+            _slug, ("--msg-id", "unique message id", {"required": True}), ("--question", "question key", {"default": ""}),
+            ("--text", "message text"), ("--from", "file (- for stdin)", {"dest": "from_file"}), ("words", "[target_terminal] text", {"nargs": "*"}),
+        ]),
+        ("interrupt", "interrupt the PM terminal's current foreground step without killing it", [_slug]),
+        ("rename", "rename a project's display name", [_slug, ("name", "new display name")]),
+        ("set-space", "bind a dedicated Herdr space id to a project registration", [_slug, ("space_id", "space id"), ("--space-name", "optional display name")]),
+    ]:
+        add_args(within.add_parser(name, help=about), specs)
     pfo = within.add_parser("folders", help="list, add, remove, or rename equal-status workspace folders of a project")
-    fsub = pfo.add_subparsers(dest="folders_cmd", required=True)
-    fls = fsub.add_parser("ls", help="list linked workspace folders for a project as JSON")
-    fls.add_argument("slug", help="project slug, PM name, project name or folder")
-    fad = fsub.add_parser("add", help="link an equal-status workspace folder to a project")
-    fad.add_argument("slug", help="project slug, PM name, project name or folder")
-    fad.add_argument("path", help="directory path to link")
-    fad.add_argument("--alias", help="optional folder alias (default: directory name, auto-disambiguated)")
-    frm = fsub.add_parser("remove", help="unlink a workspace folder from a project (never deletes files on disk)")
-    frm.add_argument("slug", help="project slug, PM name, project name or folder")
-    frm.add_argument("target", help="folder alias or path to unlink")
-    frm.add_argument("--force", action="store_true", help="unlink even when active threads still run under this folder")
-    fra = fsub.add_parser("rename-alias", help="rename a linked workspace folder's alias")
-    fra.add_argument("slug", help="project slug, PM name, project name or folder")
-    fra.add_argument("target", help="current folder alias or path")
-    fra.add_argument("new_alias", help="new folder alias")
+    add_subcommands(pfo, "folders_cmd", [
+        ("ls", "list linked workspace folders for a project as JSON", [_slug]),
+        ("add", "link an equal-status workspace folder to a project", [_slug, ("path", "directory path"), ("--alias", "optional alias")]),
+        ("remove", "unlink a workspace folder from a project", [_slug, ("target", "alias or path"), ("--force", True, "unlink even if active")]),
+        ("rename-alias", "rename a linked workspace folder's alias", [_slug, ("target", "alias or path"), ("new_alias", "new alias")]),
+    ])
 
 
 def register_home_command(sub):
@@ -778,6 +800,10 @@ def cmd_turns(a, ctx=None):
         now_ms = int(ctx.clock.time() * 1000)
         since_raw = a.since if a.since is not None else "24h"
         since_ms = _parse_since_ms(since_raw, now_ms)
+        if getattr(a, "foreground", False):
+            groups = Operations(ctx, slug).latency_report(since_ms)
+            ctx.out.line(json.dumps({"groups": groups}, ensure_ascii=False, indent=2))
+            return
         tracker = TurnTracker(ctx, slug)
         raw_entries = tracker.read_journal_entries(since_ms=since_ms, limit=10_000)
         sanitized = sanitize_journal_entries(
@@ -833,4 +859,5 @@ def register_turns_command(sub):
     t = sub.add_parser("turns", help="show coordinator turn duration distribution and top time-consuming actions")
     t.add_argument("slug", help="project slug, PM name or folder")
     t.add_argument("--since", default="24h", help="window duration (e.g. 24h, 7d, 30m), ISO timestamp, or epoch ms (default: 24h)")
+    t.add_argument("--foreground", action="store_true", help="report grouped foreground message latencies as JSON")
     t.add_argument("--json", action="store_true", help="print turn metrics summary as JSON")

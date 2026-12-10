@@ -37,7 +37,7 @@ from pmlib.commands import manager as manager_cmds, memory as memory_cmds  # noq
 from pmlib.home import project_slug  # noqa: E402
 from pmlib.ledger.ledger import Ledger  # noqa: E402
 from pmlib.manager.handover import handover_compact_text  # noqa: E402
-from pmlib.manager.launch import pm_argv  # noqa: E402
+from pmlib.manager.launch import lean_pm  # noqa: E402
 from pmlib.manager.service import ManagerSessions  # noqa: E402
 from pmlib.memory import layer as layer_mod  # noqa: E402
 from pmlib.memory.candidates import CANDIDATE_GRACE, MemoryCandidates  # noqa: E402
@@ -304,10 +304,10 @@ class MemoryTest(unittest.TestCase):
         plain = self.keep_sent(task_id, "Do the thing.").read_text()
         self.assertNotIn("## Memory", plain)
         self.remember("合并前要跑渲染检查", name="render-check-before-merge", verified="verify 文件里有这一步")
-        text = self.keep_sent(task_id, "Do the thing.").read_text()
+        text = self.keep_sent(task_id, "修一下合并前的渲染检查。").read_text()
         self.assertLess(text.index("Reporting (task"), text.index("## Memory"))
-        self.assertIn("- [render-check-before-merge](render-check-before-merge.md) — 合并前要跑渲染检查 (project)", text)
-        self.assertIn("recall <name>", text)
+        self.assertIn("- render-check-before-merge — 合并前要跑渲染检查 (project)", text)
+        self.assertIn("recall <keyword>", text)
         self.assertIn('remember "<one sentence>" --name <short-english-slug> --type pitfall --verified', text)
 
     def test_recall_says_where_a_memory_comes_from_and_how_old_it_is(self):
@@ -351,7 +351,7 @@ class MemoryTest(unittest.TestCase):
 
     def test_claude_code_is_started_with_its_own_memory_pointed_at_the_project(self):
         self.assertEqual(self.layer().native_memory("claude", "pm"), {})  # a project without memory: as before
-        self.assertEqual(pm_argv("claude", ["claude", "--", "p"], self.repo, ctx=self.ctx)[-4:-2],
+        self.assertEqual(lean_pm("claude", ["claude", "--", "p"], self.repo, ctx=self.ctx)[-4:-2],
                          ["--settings", str(self.ctx.home.root / "pm-settings.json")])
         self.remember("发版分支叫 release", name="release-branch", kind="reference")
         home = self.memory_dir()
@@ -360,13 +360,13 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(self.layer().native_memory("claude", "worker", "Fix Wires"),
                          {"autoMemoryEnabled": True, "autoMemoryDirectory": str(home / "candidates" / "fix-wires")})
         self.assertEqual(self.layer().native_memory("codex", "pm"), {})  # no memory of its own to point: the brief
-        argv = pm_argv("claude", ["claude", "--", "p"], self.repo, ctx=self.ctx)
+        argv = lean_pm("claude", ["claude", "--", "p"], self.repo, ctx=self.ctx)
         own = str(self.project_dir() / "pm-settings.json")
         self.assertEqual(argv[argv.index("--settings") + 1], own)
         settings = json.loads(Path(own).read_text())
         self.assertEqual(settings["autoMemoryDirectory"], str(home))
         self.assertIn("enabledPlugins", settings)  # with the lean settings, in the one file Claude Code reads
-        again = pm_argv("claude", argv, self.repo, ctx=self.ctx)  # a rotation carries the flags over: still one --settings
+        again = lean_pm("claude", argv, self.repo, ctx=self.ctx)  # a rotation carries the flags over: still one --settings
         self.assertEqual(again.count("--settings"), 1)
         a = argparse.Namespace(kind="claude", model=None, effort=None, name="fix-wires", branch="dev/fix-wires")
         worker = Workers(self.ctx).worker_argv(a, [], self.repo)

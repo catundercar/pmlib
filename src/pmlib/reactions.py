@@ -24,10 +24,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .project.task_repos import merge_entries, registrations
 from .caller import Caller
 from .context import Context
 from .errors import PmError, Refused
-from .events.deliver import PASSED, Delivery
+from .events.deliver import Delivery, review_verdict
 from .events.deps_watch import DependencyWatcher
 from .messaging.nodes import NodeRegistry
 from .messaging.router import wake_fields_for
@@ -38,7 +39,7 @@ from .ledger.ledger import Change, Ledger
 from .ledger.plan import plan_progress, sync_plan_for_status
 from .ledger.question import quick_answers
 from .ledger.task import ACTIVE, CLOSED, Task, hc_terminal_of
-from .ledger.transition import Transition, TransitionHooks, TransitionPlan, UpdateRequest, plan_input, record_applied_key
+from .ledger.transition import Transition, TransitionHooks, TransitionPlan, UpdateRequest, plan_input, record_applied_key, repo_binding
 from .memory.candidates import MemoryCandidates, candidate_names_of
 from .project.project import ProjectRegistry
 from .project.readmodel import answered_tasks, asked_at
@@ -93,7 +94,12 @@ class Updates:
             pm_target = self.ctx.store.task_project_slug(task) or task.get("repo")
             return wake_fields_for(task, status, reported, caller, bool(self._projects.app_pm(pm_target)))
 
+        def register_repos(task, values):
+            reg = self.ctx.store.registration(self.ctx.store.task_project_slug(task))
+            merge_entries(task, registrations(task, reg, values, "report"))
+
         return TransitionHooks(
+            register_repos=register_repos,
             blocked_by_worker=caller.blocked_by_worker,
             is_pm_caller=lambda task: caller.is_pm_caller(task),
             wake_fields=wake_fields,
@@ -167,10 +173,12 @@ class Updates:
             plan = TransitionPlan(request=req, fields=req.field_values(), idem_key=idem_key, env_id=env_id)
         else:
             plan = self.prepare(req, snapshot)
+            if req.repo_entry:
+                plan.repo_binding = repo_binding(snapshot)
             plan.idem_key = idem_key
             plan.env_id = env_id
         has_field_change = any(v is not None for v in plan.fields.values()) or plan.deps_val is not None
-        quiet = (not req.no_review and not req.note and not plan.options and not req.send and not has_field_change)
+        quiet = (not req.repo_entry and not req.no_review and not req.note and not plan.options and not req.send and not has_field_change)
         def remember(cur: dict[str, Any]) -> None:
             remember_session_for(self.ctx, cur)
             if idem_key:  # the fast paths keep the report's key in the task too (C6a): a replay never re-applies
@@ -312,7 +320,14 @@ def after(ctx: Context, tr: Transition, say: Say = _quiet) -> None:
             Ledger(ctx).change(tid, lambda cur, ch: _noted(cur, ch, ended))
     if task.get("review_of") and "status=done" in changes:
         rev_note = (req.note or "").strip()
-        Reviews(ctx).sync_on_done(task["review_of"], tid, rev_note, passed=bool(rev_note and PASSED.match(rev_note)))
+        verdict = review_verdict(rev_note)
+        Reviews(ctx).sync_on_done(
+            task["review_of"],
+            tid,
+            rev_note,
+            passed=(verdict == "passed"),
+            soft_pass=(verdict == "soft_pass"),
+        )
     if tr.plan.deps_val and task.get("status") == "proposed":
         ledger = Ledger(ctx)
         by_id = {t["id"]: t for t in ledger.raw_tasks() if isinstance(t, dict) and t.get("id")}

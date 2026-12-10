@@ -30,11 +30,6 @@ def codex_args(model, effort, rec=None, *, cfg=None):
     return [*settings.get("args", []), "-m", model, "-c", f'model_reasoning_effort="{effort}"']
 
 
-def codex_cfg():
-    cfg = config().get("codex")
-    return cfg if isinstance(cfg, dict) else {}
-
-
 def codex_profile_of(argv):
     """The codex profile a command line runs on: -p/--profile, else its -c model_provider=, else "default"."""
     for i, x in enumerate(argv):
@@ -55,25 +50,7 @@ def claude_defaults(a):
         a.effort = (config().get("claude") or {}).get("effort") or ""
 
 
-def pool_fallback(role):
-    """What a worker runs on instead when every codex profile is full: config.json codex.fallback.<role>, else
-    the built-in standard profile (Claude Opus) for a worker, and for a reviewer the review table's standard entry
-    (Fable; Sonnet with "fable": false)."""
-    entry = (codex_cfg().get("fallback") or {}).get(role)
-    if isinstance(entry, dict) and (entry.get("kind") or entry.get("model")):
-        return {"kind": "claude", **entry}
-    if role == "reviewer":
-        table = review_models().get("standard")
-        return {"kind": "claude", **(table if isinstance(table, dict) else {"model": table})}
-    return dict(PROFILES["standard"])
-
-
 CODEX_STATUS = re.compile(r"·\s*Context\b")  # codex's status line: "<model> high fast · Context 21% used · …"
-
-
-def codex_status_line(term):
-    lines = [s.strip() for s in screen_of(term).splitlines() if CODEX_STATUS.search(s)]
-    return lines[-1] if lines else ""
 
 
 def shows_fast(line):

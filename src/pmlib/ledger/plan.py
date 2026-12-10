@@ -7,7 +7,6 @@ from typing import Any, Mapping
 
 from ..config import config
 
-PLAN_STATES = ("todo", "doing", "done")
 PLAN_ANCHORS = ("work", "review", "merge", "custom")
 AUTO_REVIEW_MAX_ROUNDS = 2
 

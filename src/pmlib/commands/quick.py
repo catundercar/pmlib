@@ -7,8 +7,10 @@ import sys
 
 from ..agents.sessions import pm_sessions
 from ..context import Context
-from ..errors import IdentityError, PmError, StoreError
+from ..errors import IdentityError, PmError, SecretDetected, StoreError
 from ..quick.service import QuickSessions
+from ._spec import add_subcommands
+from ..store import VersionConflict, local_tz_offset
 from .emit import exit_with
 
 
@@ -44,6 +46,7 @@ def cmd_quick(a, ctx=None):
                 effort=a.effort or "",
                 advisor=a.advisor or "",
                 machine=a.machine or "",
+                project=a.project or "",
                 attachments=a.attachment or (),
                 msg_id=a.msg_id or "",
                 async_send=bool(a.async_send),
@@ -52,7 +55,8 @@ def cmd_quick(a, ctx=None):
                 ctx.out.line(json.dumps(out, ensure_ascii=False))
             else:
                 tag = " (deduped)" if out.get("deduped") else ""
-                ctx.out.line(f"{out['id']}{tag}  pane={out.get('pane') or '-'}  cwd={out.get('cwd') or ''}")
+                proj_part = f"  project={out['project_slug']}" if out.get("project_slug") else ""
+                ctx.out.line(f"{out['id']}{tag}{proj_part}  pane={out.get('pane') or '-'}  cwd={out.get('cwd') or ''}")
             return
 
         if cmd == "send":
@@ -73,13 +77,25 @@ def cmd_quick(a, ctx=None):
             return
 
         if cmd == "ls":
-            rows = svc.ls(include_archived=bool(a.all), archived_only=bool(a.archived))
+            rows = svc.ls(
+                include_archived=bool(a.all),
+                archived_only=bool(a.archived),
+                project=a.project or "",
+                unlinked=bool(a.unlinked),
+                with_summary=bool(a.summary),
+            )
             if a.json:
-                ctx.out.line(json.dumps({"quick_sessions": rows}, ensure_ascii=False))
+                ctx.out.line(json.dumps({
+                    "quick_sessions": rows,
+                    "server_now_ms": int(float(ctx.clock.time()) * 1000),
+                    "server_tz": local_tz_offset(ctx.clock.datetime_now()),
+                }, ensure_ascii=False))
             else:
                 for row in rows:
                     where = f"@{row['machine']}" if row.get("machine") else "local"
-                    ctx.out.line(f"{row['id']}  [{row['status']}]  {where}  {row.get('kind') or '-'}  {row['title']}")
+                    proj = f"  project={row['project_slug']}" if row.get("project_slug") else ""
+                    summ = f"  — {row['recent_summary']}" if row.get("recent_summary") else ""
+                    ctx.out.line(f"{row['id']}  [{row['status']}]  {where}{proj}  {row.get('kind') or '-'}  {row['title']}{summ}")
                 if not rows:
                     ctx.out.line("no quick sessions")
             return
@@ -89,8 +105,62 @@ def cmd_quick(a, ctx=None):
             if a.json:
                 ctx.out.line(json.dumps(out, ensure_ascii=False))
             else:
-                ctx.out.line(f"{out['id']}  [{out['status']}]  {out['title']}")
+                proj = f"  project={out['project_slug']}" if out.get("project_slug") else ""
+                ctx.out.line(f"{out['id']}  [{out['status']}]{proj}  {out['title']}")
                 ctx.out.line(f"  cwd={out['cwd']}  pane={out.get('pane') or '-'}  files={out.get('scratch_files_count', 0)}")
+                if out.get("recent_summary"):
+                    ctx.out.line(f"  summary={out['recent_summary']}")
+            return
+
+        if cmd == "summary":
+            out = svc.summary(a.id, limit=a.limit)
+            if a.json:
+                ctx.out.line(json.dumps(out, ensure_ascii=False))
+            else:
+                proj = f"  project={out['project_slug']}" if out.get("project_slug") else ""
+                ctx.out.line(f"{out['id']}  [{out['status']}]{proj}  {out['title']}")
+                if out.get("recent_summary"):
+                    ctx.out.line(f"  {out['recent_summary']}")
+                for t in out.get("recent_turns") or ():
+                    ctx.out.line(f"  [{t['role']}] {t['text']}")
+            return
+
+        if cmd == "link":
+            out = svc.link(a.id, a.project)
+            if a.json:
+                ctx.out.line(json.dumps(out, ensure_ascii=False))
+            else:
+                ctx.out.line(f"{out['id']} linked -> {out['project_slug']} ({out['project_name']})")
+            return
+
+        if cmd == "unlink":
+            out = svc.unlink(a.id)
+            if a.json:
+                ctx.out.line(json.dumps(out, ensure_ascii=False))
+            else:
+                ctx.out.line(f"{out['id']} unlinked")
+            return
+
+        if cmd in ("handoff", "send-to-pm"):
+            text = _read_text_input(a, allow_empty=True)
+            to_target = "pm" if cmd == "send-to-pm" else (a.to or "pm")
+            out = svc.handoff(
+                a.id,
+                to=to_target,
+                project=a.project or "",
+                text=text,
+                doc_path=getattr(a, "doc_path", None) or "",
+                if_version=getattr(a, "if_version", None),
+                msg_id=a.msg_id or "",
+            )
+            if a.json:
+                ctx.out.line(json.dumps(out, ensure_ascii=False))
+            elif out.get("target") == "library":
+                doc = out.get("doc") or {}
+                ctx.out.line(f"{out['id']} -> {out['project_slug']} docs/{doc.get('path', '')} (v={doc.get('version', '')})")
+            else:
+                deliv = out.get("delivery") or {}
+                ctx.out.line(f"{out['id']} -> pm:{out['project_slug']} ({deliv.get('status') or 'sent'}, msg_id={out.get('msg_id') or ''})")
             return
 
         if cmd == "session":
@@ -173,6 +243,14 @@ def cmd_quick(a, ctx=None):
             return
 
         raise ValueError(f"unknown quick command: {cmd}")
+    except SecretDetected as exc:
+        if getattr(a, "json", False):
+            ctx.out.line(json.dumps(exc.payload, ensure_ascii=False))
+            sys.exit(exc.code)
+        exit_with(ctx, exc)
+    except VersionConflict as exc:
+        ctx.out.line(json.dumps({"error": "conflict", "message": str(exc), "current": exc.current}, ensure_ascii=False))
+        sys.exit(4)
     except (StoreError, IdentityError):
         raise
     except PmError as exc:
@@ -185,94 +263,75 @@ def cmd_quick(a, ctx=None):
 
 def register_quick_command(sub):
     qk = sub.add_parser("quick", help="manage independent No Workspace / Quick Agent sessions")
-    within = qk.add_subparsers(dest="quick_cmd", required=True)
-
-    for verb, about in (
-        ("new", "create a quick session sandbox (and optionally send the opening prompt)"),
-        ("start", "create a quick session sandbox, launch the agent, and send the opening prompt"),
-    ):
-        p = within.add_parser(verb, help=about)
-        p.add_argument("--text", help="opening prompt text")
-        p.add_argument("--from", dest="from_file", help="file containing opening prompt (- for stdin)")
-        p.add_argument("--title", help="explicit session title")
-        p.add_argument("--profile", help="worker profile (e.g. light, standard, hard, neon-medium, carbon)")
-        p.add_argument("--kind", help="agent kind (claude, agy, codex, pi)")
-        p.add_argument("--model", help="explicit model override")
-        p.add_argument("--effort", help="reasoning effort override")
-        p.add_argument("--advisor", help="advisor override")
-        p.add_argument("--on", dest="machine", help="run on a connected remote hc machine")
-        p.add_argument("--attachment", action="append", help="attachment file path (repeatable)")
-        p.add_argument("--msg-id", help="client-generated unique message id for idempotency")
-        p.add_argument("--async", dest="async_send", action="store_true", help="deliver opening prompt asynchronously")
-        p.add_argument("--json", action="store_true", help="output JSON")
-        p.add_argument("words", nargs="*", help="opening prompt text")
-
-    ps = within.add_parser("send", help="send a follow-up message or question answer to a quick session")
-    ps.add_argument("id", help="quick session id")
-    ps.add_argument("--text", help="message text")
-    ps.add_argument("--from", dest="from_file", help="file containing message text (- for stdin)")
-    ps.add_argument("--question", default="", help="question key this message answers, if any")
-    ps.add_argument("--attachment", action="append", help="attachment file path (repeatable)")
-    ps.add_argument("--msg-id", help="client-generated unique message id for idempotency")
-    ps.add_argument("--async", dest="async_send", action="store_true", help="deliver asynchronously via endpoint drain")
-    ps.add_argument("--json", action="store_true", help="output JSON")
-    ps.add_argument("words", nargs="*", help="message text")
-
-    pls = within.add_parser("ls", help="list quick sessions")
-    pls.add_argument("--all", action="store_true", help="include archived sessions")
-    pls.add_argument("--archived", action="store_true", help="show only archived sessions")
-    pls.add_argument("--json", action="store_true", help="output JSON")
-
-    psh = within.add_parser("show", help="show one quick session's metadata and scratch files")
-    psh.add_argument("id", help="quick session id")
-    psh.add_argument("--json", action="store_true", help="output JSON")
-
-    pse = within.add_parser("session", help="read paginated conversation transcript for a quick session as JSON")
-    pse.add_argument("id", help="quick session id")
-    pse.add_argument("--before", type=int, help="byte offset to read before")
-    pse.add_argument("--after", type=int, help="byte offset to read after")
-    pse.add_argument("--limit", type=int, default=120, help="max items in one window (default 120)")
-
-    pf = within.add_parser("files", help="list or safely read files in a quick session's work/ sandbox")
-    pf.add_argument("id", help="quick session id")
-    pf.add_argument("path", nargs="?", help="relative path inside work/ to read")
-    pf.add_argument("--read", dest="read_path", help="relative path inside work/ to read")
-    pf.add_argument("--limit", type=int, default=500, help="max files to list (default 500)")
-    pf.add_argument("--json", action="store_true", help="output JSON")
-
-    prn = within.add_parser("rename", help="rename a quick session")
-    prn.add_argument("id", help="quick session id")
-    prn.add_argument("title", help="new session title")
-    prn.add_argument("--json", action="store_true", help="output JSON")
-
-    pst = within.add_parser("stop", help="interrupt the active turn or close the backing PTY")
-    pst.add_argument("id", help="quick session id")
-    pst.add_argument("--close", action="store_true", help="kill the backing PTY (preserving session for --resume)")
-    pst.add_argument("--json", action="store_true", help="output JSON")
-
-    par = within.add_parser("archive", help="archive a quick session (stops live PTY, preserves files)")
-    par.add_argument("id", help="quick session id")
-    par.add_argument("--json", action="store_true", help="output JSON")
-
-    for verb, about in (
-        ("restore", "restore an archived quick session"),
-        ("unarchive", "restore an archived quick session"),
-    ):
-        pre = within.add_parser(verb, help=about)
-        pre.add_argument("id", help="quick session id")
-        pre.add_argument("--json", action="store_true", help="output JSON")
-
-    pdl = within.add_parser("delete", help="permanently delete a quick session and its sandbox files")
-    pdl.add_argument("id", help="quick session id")
-    pdl.add_argument("--json", action="store_true", help="output JSON")
-
-    ppr = within.add_parser("promote", help="promote a quick session to a formal Project")
-    ppr.add_argument("id", help="quick session id")
-    ppr.add_argument("--name", help="new project display name (default: session title)")
-    ppr.add_argument("--folder", dest="folders", action="append", help="workspace folder path (repeatable)")
-    ppr.add_argument("--kind", help="PM agent kind override")
-    ppr.add_argument("--model", help="PM model override")
-    ppr.add_argument("--git-init", action="store_true", help="run git init when initializing a new folder")
-    ppr.add_argument("--keep-quick", action="store_true", help="do not archive the quick session after promotion")
-    ppr.add_argument("--no-app-space", action="store_true", help="skip creating a Herdr desktop space")
-    ppr.add_argument("--json", action="store_true", help="output JSON")
+    _j = ("--json", True, "output JSON")
+    _from = ("--from", "file containing text (- for stdin)", {"dest": "from_file"})
+    _async = ("--async", "deliver asynchronously", {"dest": "async_send", "action": "store_true"})
+    _start_args = [
+        ("--text", "opening prompt text"), _from, ("--title", "explicit session title"),
+        ("--profile", "worker profile"), ("--kind", "agent kind (claude, agy, codex, pi)"),
+        ("--model", "explicit model override"), ("--effort", "reasoning effort override"),
+        ("--advisor", "advisor override"), ("--on", "run on a connected remote hc machine", {"dest": "machine"}),
+        ("--project", "optional registered project slug to link"),
+        ("--attachment", "attachment file path (repeatable)", {"action": "append"}),
+        ("--msg-id", "client-generated unique message id for idempotency"), _async, _j,
+        ("words", "opening prompt text", {"nargs": "*"}),
+    ]
+    _id_json = [("id", "quick session id"), _j]
+    add_subcommands(qk, "quick_cmd", [
+        ("new", "create a quick session sandbox (and optionally send the opening prompt)", _start_args),
+        ("start", "create a quick session sandbox, launch the agent, and send the opening prompt", _start_args),
+        ("send", "send a follow-up message or question answer to a quick session", [
+            ("id", "quick session id"), ("--text", "message text"), _from,
+            ("--question", "question key this message answers", {"default": ""}),
+            ("--attachment", "attachment file path", {"action": "append"}),
+            ("--msg-id", "unique message id"), _async, _j, ("words", "message text", {"nargs": "*"}),
+        ]),
+        ("ls", "list quick sessions", [
+            ("--all", True, "include archived"), ("--archived", True, "only archived"),
+            ("--project", "filter by project slug"), ("--unlinked", True, "only unlinked"),
+            ("--summary", True, "include recent read-only summary"), _j,
+        ]),
+        ("show", "show one quick session's metadata and scratch files", _id_json),
+        ("summary", "read-only metadata and recent conversation summary of a quick session", [
+            ("id", "quick session id"), ("--limit", "max recent turns", {"type": int, "default": 8}), _j,
+        ]),
+        ("link", "link or switch a quick session to an existing registered project", [
+            ("id", "quick session id"), ("--project", "target project slug/name/folder", {"required": True}), _j,
+        ]),
+        ("unlink", "unlink a quick session from its project", _id_json),
+        ("handoff", "send a quick session summary/note to the linked project PM or Library docs", [
+            ("id", "quick session id"), ("--to", "destination: pm or library", {"choices": ("pm", "library"), "default": "pm"}),
+            ("--project", "override target project slug"), ("--text", "explicit summary/note"), _from,
+            ("--path", "relative docs/ path", {"dest": "doc_path"}), ("--if-version", "expected version", {"dest": "if_version"}),
+            ("--msg-id", "idempotent message id"), _j, ("words", "explicit summary/note", {"nargs": "*"}),
+        ]),
+        ("send-to-pm", "send a quick session summary or note to the linked project PM", [
+            ("id", "quick session id"), ("--project", "override target project slug"),
+            ("--text", "explicit summary/note"), _from, ("--msg-id", "idempotent message id"),
+            _j, ("words", "explicit summary/note", {"nargs": "*"}),
+        ]),
+        ("session", "read paginated conversation transcript for a quick session as JSON", [
+            ("id", "quick session id"), ("--before", "byte offset before", {"type": int}),
+            ("--after", "byte offset after", {"type": int}), ("--limit", "max items", {"type": int, "default": 120}),
+        ]),
+        ("files", "list or safely read files in a quick session's work/ sandbox", [
+            ("id", "quick session id"), ("path", "relative path inside work/", {"nargs": "?"}),
+            ("--read", "relative path inside work/", {"dest": "read_path"}),
+            ("--limit", "max files", {"type": int, "default": 500}), _j,
+        ]),
+        ("rename", "rename a quick session", [("id", "quick session id"), ("title", "new session title"), _j]),
+        ("stop", "interrupt the active turn or close the backing PTY", [
+            ("id", "quick session id"), ("--close", True, "kill backing PTY"), _j,
+        ]),
+        ("archive", "archive a quick session (stops live PTY, preserves files)", _id_json),
+        ("restore", "restore an archived quick session", _id_json),
+        ("unarchive", "restore an archived quick session", _id_json),
+        ("delete", "permanently delete a quick session and its sandbox files", _id_json),
+        ("promote", "promote a quick session to a formal Project", [
+            ("id", "quick session id"), ("--name", "new project display name"),
+            ("--folder", "workspace folder path (repeatable)", {"dest": "folders", "action": "append"}),
+            ("--kind", "PM agent kind override"), ("--model", "PM model override"),
+            ("--git-init", True, "run git init"), ("--keep-quick", True, "do not archive quick session"),
+            ("--no-app-space", True, "skip creating Herdr space"), _j,
+        ]),
+    ])

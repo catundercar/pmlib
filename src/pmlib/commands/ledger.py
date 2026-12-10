@@ -23,6 +23,7 @@ from ..ledger.ledger import Ledger
 from ..ledger.plan import sync_plan_for_status
 from ..ledger.question import quick_answers
 from ..ledger.task import ACTIVE, CLOSED
+from ._spec import add_args
 from ..ledger.transition import FIELDS, UpdateRequest, plan_input
 from ..osutil import clip
 from ..project.conversation import Conversation
@@ -271,53 +272,34 @@ class Why(argparse.Action):
 
 
 def register_task_commands(sub):
-    n = sub.add_parser("new")
-    n.add_argument("title")
-    n.add_argument("--repo", default=".")
-    n.add_argument("--status", default="in_progress", choices=ACTIVE + CLOSED)
-    for f in ("owner", "workspace", "pane", "agent", "branch", "worktree", "base", "brief", "slug", "note"):
-        n.add_argument(f"--{f}")
-    n.add_argument("--parent", help="the id of the task this one was split from")
-    n.add_argument("--depends-on", dest="depends_on", action="append", metavar="TASK_IDS",
-                   help="prerequisite task IDs before this task is ready (comma-separated or repeated)")
-    n.add_argument("--option", action="append", metavar="TEXT",
-                   help="an answer the user can pick in the project view (repeat for more; with --status blocked)")
-    n.add_argument("--why", action=Why, metavar="TEXT", help="one line that explains the --option right before it")
-    n.add_argument("--recommend", action="store_true", help="the first --option is the one you recommend")
-    n.add_argument("--plan", action="append", metavar="STEPS",
-                   help="task plan steps separated by ';', '；' or newline (prefix [x]/[>]/[ ], optional @work/@review/@merge/@custom)")
-    n.add_argument("--step", action="append", metavar="TEXT", help="one plan step (repeat for more)")
-    n.add_argument("--outer-plan", action="append", metavar="STEPS", help="explicitly set outer task plan steps")
-    n.add_argument("--subplan", action="append", metavar="STEPS", help="explicitly set worker subplan steps")
-    n.add_argument("--no-review", action="store_true", help="skip plan-driven automatic review on --status review --commit")
-    u = sub.add_parser("update")
-    u.add_argument("id")
-    for f in FIELDS + ["note"]:
-        u.add_argument(f"--{f}", choices=ACTIVE + CLOSED if f == "status" else None)
-    u.add_argument("--depends-on", dest="depends_on", action="append", metavar="TASK_IDS",
-                   help="replace prerequisites (`a,b`), clear (`\"\"`), or incrementally add/remove (`+c`, `--depends-on=-a`)")
-    u.add_argument("--option", action="append", metavar="TEXT",
-                   help="an answer the user can pick in the project view (repeat for more; with --status blocked)")
-    u.add_argument("--why", action=Why, metavar="TEXT", help="one line that explains the --option right before it")
-    u.add_argument("--recommend", action="store_true", help="the first --option is the one you recommend")
-    u.add_argument("--keep", action="store_true",
-                   help="with --status merged: keep the worker, worktree and branch (no automatic retire); with "
-                        "another closed status: keep the worker's terminal")
-    u.add_argument("--send", action="store_true",
-                   help="also deliver --note to the task's worker terminal ([from <your pane>] <note>); async by "
-                        "default from a PM terminal so PM never blocks (pass --wait to block)")
-    u.add_argument("--wait", action="store_true",
-                   help="with --send: wait synchronously for hc send instead of queuing in the background")
-    u.add_argument("--ask", action="store_true",
-                   help="with --status blocked on a task the user has answered: ask a follow-up (a new question)")
-    u.add_argument("--plan", action="append", metavar="STEPS",
-                   help="update outer plan (PM) or inner subplan (task's worker) steps; pure worker subplan writes silently")
-    u.add_argument("--step", action="append", metavar="TEXT", help="one plan/subplan step (repeat for more)")
-    u.add_argument("--step-done", action="store_true",
-                   help="check off the current active outer plan step and activate the next todo step (silent unless --note/--status given)")
-    u.add_argument("--outer-plan", action="append", metavar="STEPS", help="explicitly replace outer task plan steps")
-    u.add_argument("--subplan", action="append", metavar="STEPS", help="explicitly replace worker subplan steps")
-    u.add_argument("--no-review", action="store_true", help="disable plan-driven automatic review on this task")
+    _shared_plan = [
+        ("--plan", "plan steps", {"action": "append", "metavar": "STEPS"}),
+        ("--step", "one plan step", {"action": "append", "metavar": "TEXT"}),
+    ]
+    _shared_tail = [
+        ("--outer-plan", "explicit outer plan steps", {"action": "append", "metavar": "STEPS"}),
+        ("--subplan", "explicit worker subplan steps", {"action": "append", "metavar": "STEPS"}),
+        ("--no-review", True, "skip auto review"),
+    ]
+    _shared_q = [
+        ("--depends-on", "prerequisite task IDs", {"dest": "depends_on", "action": "append", "metavar": "TASK_IDS"}),
+        ("--option", "user answer option", {"action": "append", "metavar": "TEXT"}),
+        ("--why", "explains previous --option", {"action": Why, "metavar": "TEXT"}),
+        ("--recommend", True, "first --option is recommended"),
+    ]
+    add_args(sub.add_parser("new"), [
+        "title", ("--repo", {"default": "."}), ("--status", {"default": "in_progress", "choices": ACTIVE + CLOSED}),
+        *(f"--{f}" for f in ("owner", "workspace", "pane", "agent", "branch", "worktree", "base", "brief", "slug", "note")),
+        ("--parent", "parent task id"), *_shared_q, *_shared_plan, *_shared_tail,
+    ])
+    add_args(sub.add_parser("update"), [
+        "id", ("--repo-entry", {"action": "append", "metavar": "JSON"}),
+        *((f"--{f}", {"choices": ACTIVE + CLOSED}) if f == "status" else f"--{f}" for f in FIELDS + ["note"]),
+        *_shared_q,
+        ("--keep", True, "keep worker/worktree/branch"), ("--send", True, "deliver --note to worker"),
+        ("--wait", True, "wait synchronously with --send"), ("--ask", True, "ask follow-up on answered blocked task"),
+        *_shared_plan, ("--step-done", True, "check off current active outer step"), *_shared_tail,
+    ])
 
 
 def cmd_remote_sync(a, ctx=None):

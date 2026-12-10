@@ -33,6 +33,20 @@ At every rollup boundary (`kpi`, `pm`, `pm.by_agent`, `by_model`, `by_task`, `by
 cache_savings_usd = round(max(0.0, total_raw_savings_usd), 4)
 ```
 
+## Price-Weighted Effective Tokens (`weighted_tokens`) & `estimated_cost_usd`
+
+To avoid raw `cache_read_tokens` dominating headline comparisons, every rollup (`kpi`, `pm`, `pm.by_agent`, `buckets`, `by_model`, `by_task`, `by_agent`) also reports additive `weighted_tokens` (normalized to uncached input token units) and `estimated_cost_usd` (matching `cost_usd`):
+
+```text
+weighted_tokens = round(
+    input_tokens * (rates["input"] / base)
+  + output_tokens * (rates["output"] / base)
+  + cache_read_tokens * (rates["cache_read"] / base)
+  + cache_write_5m_tokens * (rates["cache_write_5m"] / base)
+  + cache_write_1h_tokens * (rates["cache_write_1h"] / base)
+)   # where base = rates["input"] (or FALLBACK_PRICING["input"] if <= 0)
+```
+
 ## `remote-states.json` Single-Writer & Concurrency Protocol
 
 1. **Single canonical writer**: In `dudu`, `mods/pm-nav` (`WRITE_REMOTE_CACHE`) is the only component permitted to write `<ledger_home>/cache/remote-states.json`. All other mods (`pm-list`, `pm-dash`) are read-only consumers. (`dudu-app` / `dudu-daemon` must either invoke `pmlib` or write its own separate cache file rather than racing on `remote-states.json`.)

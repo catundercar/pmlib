@@ -18,7 +18,7 @@ from ..context import Context
 from ..errors import Refused
 from ..ledger.ledger import Ledger
 from ..ledger.task import ACTIVE
-from ..osutil import process_name
+from ..osutil import process_name, unfailing
 from ..store import lock_file, unlock_file
 from ..terminals.events import RECONCILE
 
@@ -32,6 +32,7 @@ WATCH_START = ("start it with your agent's own background tool, which tells you 
 ADOPTERS = {"launchd", "systemd", "init", "tini", "dumb-init", "docker-init"}
 LIVENESS = 5  # seconds between looks at whether the watcher's starter is still there (one syscall)
 FIRST_WATCH_LINES = 20  # a first watch delivers at most these unread lines
+WORKER_REAP_INTERVAL_S = 300.0  # throttle interval for periodic finished-worker auto-reap housekeeping
 
 
 @dataclass(frozen=True)
@@ -258,7 +259,7 @@ class InboxWatcher:
                     prev = None
             except (OSError, ValueError):
                 prev = None
-            woke, look_at = True, 0.0
+            woke, look_at, next_reap = True, 0.0, 0.0
             while self.ctx.clock.monotonic() < deadline:
                 if os.name != "nt" and os.getppid() != starter:
                     # The agent that started this watcher (or the shell of a `&`) is gone: leave the inbox unread
@@ -266,8 +267,14 @@ class InboxWatcher:
                     raise Refused(
                         f"watch: what started it has gone; stopping without reading the inbox. {WATCH_START}."
                     )
-                if woke or self.ctx.clock.monotonic() >= look_at:
-                    look_at = self.ctx.clock.monotonic() + every
+                now_m = self.ctx.clock.monotonic()
+                if woke or now_m >= look_at:
+                    look_at = now_m + every
+                    if now_m >= next_reap:
+                        next_reap = now_m + WORKER_REAP_INTERVAL_S
+                        reaper = getattr(self.ctx, "finished_worker_reaper", None)
+                        if callable(reaper):
+                            unfailing(reaper, rec.get("slug") or rec.get("repo") or "")
                     new_offset, text = read_inbox(inbox, offset)
                     if text:
                         note = (f"(first watch for {name}: {skipped} earlier lines are not shown; they are in {inbox})\n"

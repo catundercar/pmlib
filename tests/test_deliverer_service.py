@@ -24,6 +24,7 @@ from pmlib.events.deps_watch import DependencyWatcher  # noqa: E402
 from pmlib.events.inbox import InboxWatcher, WatchResult  # noqa: E402
 from pmlib.events.notify import Notifier  # noqa: E402
 from pmlib.events.stalls import StallWatcher  # noqa: E402
+from pmlib.helpers.watch import HelperWatcher
 from pmlib.home import project_slug  # noqa: E402
 from pmlib.project.conversation import Conversation  # noqa: E402
 
@@ -58,9 +59,39 @@ class DelivererServiceTests(unittest.TestCase):
         self.repo_path.mkdir()
         self.repo = str(self.repo_path.resolve())
 
+    def test_enqueue_wakes_the_native_waiter_inside_the_delivery_gap(self):
+        from pmlib.context import SystemClock
+        from pmlib.project.turn_state import TurnTracker
+        from pmlib.terminals.events import ChangeWaiter
+
+        ctx = make_ctx(self.tmp.name, clock=SystemClock())
+        _register_hc_pm(ctx, self.repo)
+        ctx.hc.terminals["t7"] = {"state": "live", "labels": {"pm": project_slug(self.repo)},
+                                  "status": {"state": "idle"}}
+        tracker = TurnTracker(ctx, self.repo)
+        acks = []
+        case = self
+
+        class DuringGap(ChangeWaiter):
+            def wait_urgent(self, timeout):
+                if timeout > 0:
+                    case.assertFalse(acks, "the previous look did not drive the accepted envelope")
+                    acks.append(tracker.send_user_message(msg_id="message-a", text="hello"))
+                    case.assertTrue(self.urgent.wait(3), "enqueue failed to interrupt the normal gap")
+                super().wait_urgent(0)
+
+        class UntilSent(Deliverer):
+            def look(self, *args):
+                super().look(*args)
+                return None if ctx.hc.sent else 0
+
+        ctx.hc.change_waiter = lambda paths, args, **kw: DuringGap(paths, None, **kw)
+        self.assertFalse(UntilSent(ctx, self.repo, gap=60, gone=0).run())
+        self.assertEqual(ctx.hc.sent, [("t7", f"#{acks[0]['env_id']}\nhello")])
+
     def test_injected_watchers_and_holds_are_instance_scoped(self):
         clk = FakeClock()
-        hc = FakeHc(terminals={"t7": {"state": "live", "status": {"state": "idle"}}}, clock=clk)
+        hc = FakeHc(terminals={"t7": {"state": "live", "status": {"state": "idle"}, "labels": {"pm": "demo"}}}, clock=clk)
         ctx = make_ctx(self.tmp.name, hc=hc, clock=clk)
         _register_hc_pm(ctx, self.repo, "t7")
         Conversation(ctx, self.repo).record("event", by="ci", text="build broke", source="external:ci", wake=True)
@@ -105,6 +136,33 @@ class DelivererServiceTests(unittest.TestCase):
         end = ctx.home.project_for(self.repo).conversation.stat().st_size
         self.assertEqual(d_held.delivered_offset(), end)
         self.assertEqual(d_held.received_ranges(), [])
+
+    def test_managed_mailbox_tick_reaps_expired_helpers_and_detects_ready_dependencies(self):
+        slug, term = "project-a", "seat-a"
+        repo = str(Path(self.tmp.name) / slug)
+        Path(repo).mkdir()
+        hc = FakeHc(terminals={term: {"state": "live", "labels": {"pm": slug}},
+                               "helper-a": {"state": "live", "screen": "partial result"}})
+        ctx = make_ctx(self.tmp.name, hc=hc)
+        _register_hc_pm(ctx, repo, term)
+        files = ctx.home.project(slug)
+        files.ensure()
+        files.seat_state.write_text(json.dumps({"foreground_host": True, "terminal": term}))
+        ctx.store.change_registration(slug, lambda reg: dict(reg, agent="agy", helpers=[{
+            "name": "slow", "terminal": "helper-a", "status": "running", "timeout": 10,
+            "started_ts": ctx.clock.time() - 60, "result": str(files.root / "result.md")}]))
+        _write_task(ctx, {"id": "task-a", "project": slug, "repo": repo, "status": "merged", "title": "first"})
+        _write_task(ctx, {"id": "task-b", "project": slug, "repo": repo, "status": "proposed",
+                          "title": "second", "depends_on": ["task-a"]})
+        watchers = (DeliverWatcher("helpers", look=HelperWatcher(ctx).look),
+                    DeliverWatcher("dependencies", look=DependencyWatcher(ctx).look))
+        deliverer = Deliverer(ctx, repo, watchers=watchers, settle=0)
+        deliverer.look(FakeChangeWaiter(), {}, {})
+        self.assertEqual(ctx.store.registration(slug)["helpers"][0]["status"], "timeout")
+        self.assertEqual(hc.terminals["helper-a"]["state"], "exited")
+        self.assertTrue(ctx.store.task("task-b")["deps_notified"])
+        self.assertTrue(any(e.get("source") == "deps" for e in ctx.store.all_events(slug)))
+        self.assertEqual(hc.sent, [])
 
     def test_took_delivery_and_bring_pending_return_values_without_printing(self):
         clk = FakeClock()

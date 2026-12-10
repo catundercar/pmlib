@@ -60,20 +60,30 @@ class GitRepo:
     def run(self, path: str | Path, *args: str, timeout: float | None = 30) -> str | None:
         """Run `git -C <path> *args` and return stripped stdout on success, else None."""
         if self._runner is not None:
+            if timeout != 30:
+                try:
+                    return self._runner(path, *args, timeout=timeout)
+                except TypeError:
+                    return self._runner(path, *args)
             return self._runner(path, *args)
         res = self.run_raw(path, *args, timeout=timeout)
         return res.stdout.strip() if res is not None and res.ok else None
 
-    def main_root(self, path: str | Path) -> str | None:
+    def main_root(self, path: str | Path, *, timeout: float | None = 30) -> str | None:
         """The main checkout of the repository containing path, so worktrees map to one project."""
-        common = self.run(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        common = self.run(path, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=timeout)
         return str(Path(common).parent) if common else None
 
-    def project_root(self, path: str | Path) -> str | None:
+    def project_root(self, path: str | Path, *, timeout: float | None = 30) -> str | None:
         """Main checkout of the repository containing path, or the directory itself when it is not under git."""
         if self._project_root_fn is not None:
+            if timeout != 30:
+                try:
+                    return self._project_root_fn(path, timeout=timeout)
+                except TypeError:
+                    return self._project_root_fn(path)
             return self._project_root_fn(path)
-        root = self.main_root(path)
+        root = self.main_root(path, timeout=timeout)
         if root:
             return root
         d = Path(path).resolve()

@@ -7,8 +7,11 @@ import heapq
 import json
 from pathlib import Path
 import re
+import sqlite3
+from typing import Any, Mapping
 
-from ..agents.profiles import profile_summaries
+from ..agents.base import is_seat_argv
+from ..agents.profiles import profile_summaries, provider_catalog
 from ..agents.sessions import sessions_reader
 from ..context import Context
 from ..contracts import STATE_CONTRACT_VERSION
@@ -23,14 +26,19 @@ from ..ledger.deps import evaluate_depends_on
 from ..ledger.ledger import Ledger
 from ..ledger.task import ACTIVE, CLOSED, needs_cleanup, task_number
 from ..manager.launch import pm_compact_tokens
+from ..manager.seat import inspect_seat_health, live_source_sha
 from ..osutil import stale_lock, unfailing
+from ..project.approval_policy import project_approval_policy
 from ..project.conversation import conversation_events
+from ..project import dormancy as dormancy_mod
+from ..project.operations import claims_paused, foreground_report, operation_snapshot, seat_snapshot
 from ..project.project import ProjectRegistry, backfill_space_id, project_display_name
 from ..project.turn_state import TurnTracker
 from ..quick.service import QuickSessions
 from ..quick.store import load_all_sessions
 from ..project.readmodel import (
     LiveSnapshot,
+    OwnerIndex,
     Projects,
     answered_tasks,
     asked_at,
@@ -40,17 +48,76 @@ from ..project.readmodel import (
     task_offline,
 )
 from ..store import local_tz_offset, project_folders, registration_slug
+from ..terminals.hc import is_shell_terminal
 from ..workers.lifecycle import term_status
 from ..workers.sessions import ATTACHED, pm_session_info_for, task_session_info_for
 
 
 TURN_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d) \[([^\]]+)\] (UserPromptSubmit|Stop): turn")
+_LOG_STATUS_RE = re.compile(r"\bstatus=(\w+)")
 
 
 # How many ended threads off the board per PM get their worker's label in the state: a few more than the project
 # view lists (pm-project's FINISHED_LIMIT), as it orders them by the conversation log, not by the ledger.
 ENDED_ENGINES = 10
 ARCHIVED_TASK_LIMIT = 50
+
+
+def _status_from_turn_view(turn_view: Mapping[str, Any] | None) -> str:
+    """Map a valid `turn_view` phase to a canonical PM status (`working`/`idle`/`blocked`), or `""`."""
+    if not isinstance(turn_view, Mapping):
+        return ""
+    turn = turn_view.get("turn")
+    phase = str(turn.get("phase") or "").strip().lower() if isinstance(turn, Mapping) else ""
+    if not phase:
+        turn2 = turn_view.get("turn2")
+        t2_turn = turn2.get("turn") if isinstance(turn2, Mapping) else None
+        phase = str(t2_turn.get("phase") or "").strip().lower() if isinstance(t2_turn, Mapping) else ""
+    if phase == "idle":
+        return "idle"
+    if phase in ("working", "stalled", "submitted", "generating", "tool", "waiting_upstream", "recovering"):
+        return "working"
+    if phase == "blocked":
+        return "blocked"
+    return ""
+
+
+def _backfill_pm_status_from_turn_view(
+    *,
+    alive: bool,
+    status: Any,
+    turn_view: Mapping[str, Any] | None,
+    term_row: Mapping[str, Any] | None,
+) -> str:
+    """Backfill an empty live PM status from `turn_view` (e.g. shell-hosted hc PM with `status=null`).
+
+    Only runs when the PM terminal is alive/live and the raw status is empty. Never backfills when the
+    terminal's foreground is a plain shell (`is_shell_terminal`), even if `supervised=True` (e.g. agent exited
+    back to `-zsh` while the deliverer heartbeat is still fresh). When foreground/argv info is absent from
+    `term_row`, `supervised=True` acts as the fallback; explicit statuses are never overwritten.
+    """
+    if not alive or str(status or "").strip():
+        return ""
+    if not isinstance(turn_view, Mapping):
+        return ""
+    has_non_shell_prog = False
+    if isinstance(term_row, Mapping):
+        term_state = str(term_row.get("state") or "").strip().lower()
+        if term_state and term_state != "live":
+            return ""
+        shell_probe = term_row if term_state else {**term_row, "state": "live"}
+        if is_shell_terminal(shell_probe):
+            return ""
+        fg = term_row.get("foreground")
+        fg_argv = fg.get("argv") if isinstance(fg, Mapping) else None
+        argv = term_row.get("argv")
+        has_non_shell_prog = bool(
+            (isinstance(fg_argv, (list, tuple)) and fg_argv)
+            or (isinstance(argv, (list, tuple)) and argv and not is_seat_argv(argv))
+        )
+    if not (has_non_shell_prog or bool(turn_view.get("supervised"))):
+        return ""
+    return _status_from_turn_view(turn_view)
 
 
 def _archive_order(row):
@@ -148,13 +215,13 @@ def _turn_wire_events(ctx, pms, home):
         pm_name = p.get("name") or ""
         if not repo or not pane:
             continue
-        pf = home.project_for(repo)
+        slug = registration_slug(p) or project_slug(repo)
+        pf = home.project(slug)
         if not pf.pm_turn_journal.is_file() and not pf.pm_turn_journal_prev.is_file():
             continue
         journal_covered_panes.add(pane)
-        slug = project_slug(repo)
         saw_reply = True
-        for row in TurnTracker(ctx, repo).read_journal_entries(limit=200):
+        for row in TurnTracker(ctx, repo, slug=slug).read_journal_entries(limit=200):
             kind = row.get("kind")
             if kind not in ("hook_prompt", "hook_stop", "turn_summary"):
                 continue
@@ -211,11 +278,12 @@ def _turn_wire_events(ctx, pms, home):
     return wire
 
 
-def dash_state(ctx=None):
+def dash_state(ctx=None, *, operations=False):
     """Everything the dashboard draws: PMs, tasks, live agents and recent events."""
     ctx = Context.from_env() if ctx is None else ctx
     cfg = ctx.config.read()
-    tr = ctx.config.tr
+    is_zh = cfg.get("lang") == "zh"
+    tr = (lambda en, zh: zh) if is_zh else (lambda en, zh: en)
     home = ctx.home
     projects_reg = ProjectRegistry(ctx)
     ledger = Ledger(ctx)
@@ -234,8 +302,8 @@ def dash_state(ctx=None):
     )
     pms = []
     pm_sources = []
-    for path in sorted(home.registrations.glob("*.json")) if home.registrations.exists() else []:
-        rec = json.loads(path.read_text())
+    paused = operations and claims_paused(home)
+    for _stem, rec in ctx.store._registrations_with_stem(copy=False):
         pane_val = rec.get("pane", "")
         is_hc_pm = rec.get("runtime") == "hc" or str(pane_val).startswith("hc:")
         slug = registration_slug(rec)
@@ -244,8 +312,19 @@ def dash_state(ctx=None):
         repo = rec.get("repo", "") or (folders[0]["path"] if folders else "")
         live = by_pane.get(pane_val or "", {})
         if is_hc_pm:
-            live = projects_reg.hc_pm(repo or slug) or {}
+            live = projects_reg.hc_pm(slug or repo) or {}
         alive = live.get("name") == rec.get("name")
+        status = live.get("agent_status") if alive else "offline"
+        if alive and not rec.get("machine") and status in (None, "", "unknown"):
+            report = foreground_report(ctx, slug, rec, seat_snapshot(ctx, slug, rec))
+            if report.get("state") == "working":
+                status = "working"
+            elif report.get("state") == "ready":
+                status = "error" if report.get("inference_failed") else "idle"
+        dorm = dormancy_mod.for_registration(ctx, slug, rec) if slug else None
+        dorm_view = dorm.snapshot() if dorm is not None and dorm.path.exists() else None
+        if alive and dorm_view and dorm_view["state"] != "awake":
+            status = "idle"  # P4: asleep in its seat, woken by the next message: still always-on to the user
         ctx_tokens = sessions.context_tokens(pm_session_info_for(ctx, rec)) if sessions else 0
         runtime = rec.get("runtime") or ("tui" if pane_val and not pane_val.startswith("hc:") else "")
         if has_explicit_project and not folders:
@@ -256,7 +335,7 @@ def dash_state(ctx=None):
             repo_ok = bool(repo and Path(repo).is_dir())
         pm_agent = rec.get("agent", "")
         receipts_target = repo or (str(home.project(slug).root) if (has_explicit_project and slug and home.project(slug).root.is_dir()) else "")
-        receipts = TurnTracker(ctx, receipts_target).receipts_projection(limit=20) if receipts_target else []
+        receipts = TurnTracker(ctx, receipts_target, slug=slug or None).receipts_projection(limit=20) if receipts_target else []
         display_name = project_display_name(rec, repo)
         space_name = str(rec.get("space_name") or "").strip()
         space_id = str(rec.get("space_id") or "").strip()
@@ -272,28 +351,38 @@ def dash_state(ctx=None):
                     "repo": repo,
                     "folders": folders,
                     "pane": pane_val, "runtime": runtime, "repo_ok": repo_ok,
-                    "status": live.get("agent_status") if alive else "offline",
+                    "status": status,
                     "title": live.get("terminal_title_stripped", "") if alive else "",
                     "agent": pm_agent, "archived": rec.get("archived"),
                     "task_archive": archive_policy(cfg, rec),
                     "advisor": pm_advisor_state(ctx, rec, cfg=cfg),
+                    "approval_policy": project_approval_policy(rec),
                     "compact_tokens": pm_compact_tokens(pm_agent, ctx=ctx),
                     # The project's conversation log; read-only here, so its folder is not created.
                     "conversation": conv_path,
                     # Sessions under either folder work in this project (the project view lists them).
                     "worktrees": str(ctx.git.worktree_home(repo)) if repo else ""} | (
                         {"context_tokens": ctx_tokens} if ctx_tokens > 0 else {}) | (
-                        {"receipts": receipts} if receipts else {})
+                        {"receipts": receipts} if receipts else {}) | (
+                        {"dormancy": dorm_view} if dorm_view else {})
+        if operations:
+            pm_entry["operation_claims"] = "paused" if paused else "enabled"
+            try:
+                pm_entry["operations"] = operation_snapshot(ctx, slug, rec)
+            except (sqlite3.Error, OSError, ValueError, KeyError):
+                pass  # A temporarily unreadable journal must not hide the project.
         pms.append(pm_entry)
         pm_sources.append((rec, pm_entry, alive, repo_ok))
 
+    owner_idx = OwnerIndex(pms)
+
     def owner_pm(t):
-        hit = owner_of(t, pms)
+        hit = owner_idx.owner_of(t)
         return hit["name"] if hit else ""
 
     # The blocked tasks the user has answered, from each project's conversation log (read only when one of
     # its tasks is blocked): the project view says Answered, and they are not counted as waiting.
-    every = ledger.raw_tasks()
+    every = ledger.raw_tasks(readonly=True)
     blocked, asked = {}, {}
     for t in every:
         if t["status"] == "blocked":
@@ -306,7 +395,7 @@ def dash_state(ctx=None):
 
     day_ago = (ctx.clock.datetime_now() - datetime.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M")
     tasks, events = [], []
-    raw_quick = load_all_sessions(home)
+    raw_quick = load_all_sessions(home, readonly=True)
     # Whose terminal is gone or did not come back: one `hc ls --all` look when an open hc task, non-archived hc PM,
     # running helper, or active local QuickSession terminal exists.
     needs_hc = (
@@ -314,7 +403,7 @@ def dash_state(ctx=None):
         or any(t["status"] in ATTACHED and (t.get("pane") or "").startswith("hc:") for t in every)
         or any(h.get("status") == "running" and h.get("terminal") for t in every for h in helper_entries(t))
         or any(h.get("status") == "running" and h.get("terminal") for rec, _, _, _ in pm_sources for h in helper_entries(rec))
-        or any(not q.get("archived_at") and q.get("status") != "archived" and q.get("terminal") and not q.get("machine") for q in raw_quick)
+        or any(not q.get("archived_at") and q.get("status") != "archived" and not q.get("machine") for q in raw_quick)
     )
     live_rows = None
     if needs_hc:
@@ -325,8 +414,18 @@ def dash_state(ctx=None):
     else:
         hc_live, hc_ended = None, None
     quick_svc = QuickSessions(ctx)
+    reaped_quick: list[str] = []
     if live_rows is not None and raw_quick:
-        unfailing(lambda: quick_svc.reap_idle_terminals(live_rows=live_rows))
+        def _do_reap() -> None:
+            reaped_quick.extend(quick_svc.reap_idle_terminals(live_rows=live_rows, sessions_list=raw_quick))
+        unfailing(_do_reap)
+    disk_source_sha_box: list[str | None] = [None]
+
+    def _lazy_disk_sha() -> str:
+        if disk_source_sha_box[0] is None:
+            disk_source_sha_box[0] = live_source_sha(ctx)
+        return disk_source_sha_box[0]
+
     for rec, p, alive, _ in pm_sources:
         pm_helpers = state_helpers(rec, hc_live, live_rows, hc_ended)
         if pm_helpers:
@@ -338,13 +437,21 @@ def dash_state(ctx=None):
             term_addr = str(rec.get("terminal") or (p["pane"][3:] if str(p.get("pane") or "").startswith("hc:") else ""))
             term_row = (live_rows or {}).get(term_addr) if term_addr and isinstance(live_rows, dict) else None
             if term_addr and is_hc:
-                raw_info = ctx.hc.get_raw(term_addr, errors=True)
+                raw_info = projects_reg.last_hc_raw.get(term_addr)
+                if raw_info is None and (live_rows is None or term_addr in live_rows):
+                    raw_info = ctx.hc.get_raw(term_addr, errors=True)
                 if isinstance(raw_info, dict) and not raw_info.get("error") and raw_info.get("state") == "live":
                     term_row = raw_info
                     if slug and not p.get("space_id") and not rec.get("archived"):
                         sp_id = backfill_space_id(ctx, slug, rec, raw_info)
                         if sp_id:
                             p["space_id"] = sp_id
+            if alive and is_hc and not rec.get("archived") and not rec.get("machine"):
+                seat_health = inspect_seat_health(
+                    ctx, repo, rec, slug=slug, term_info=term_row, disk_sha=_lazy_disk_sha,
+                )
+                if seat_health is not None:
+                    p["seat_health"] = seat_health
             turn_target = repo or str(home.project(slug).root)
             turn_view = read_pm_turn_view(
                 ctx,
@@ -357,19 +464,29 @@ def dash_state(ctx=None):
             p["turn"] = turn_view["turn"]
             p["turn2"] = turn_view["turn2"]
             p["supervised"] = turn_view["supervised"]
+            inferred_status = _backfill_pm_status_from_turn_view(
+                alive=alive,
+                status=p.get("status"),
+                turn_view=turn_view,
+                term_row=term_row,
+            )
+            if inferred_status:
+                p["status"] = inferred_status
             if is_hc and not rec.get("archived"):
                 undel = Delivery(ctx, repo, slug=slug or None).undelivered_status(
                     live_state=str((p.get("status") if alive else "offline") or ""),
+                    rec=rec,
                 )
                 if undel:
                     p["undelivered"] = undel
     tui_panes = set(by_pane) if listing else None
     by_id_all = {t["id"]: t for t in every if isinstance(t, dict) and t.get("id")}
     left = []
+    pm_pane_by_name = {p["name"]: p["pane"] for p in pms}
     for t in every:
         # Keep the archive index compact, including retired tasks outside the board's time window.
         if t.get("archived_at"):
-            owner = owner_of(t, pms)
+            owner = owner_idx.owner_of(t)
             if owner is not None:
                 row = {k: t.get(k) or "" for k in ("id", "title", "status", "archived_at")}
                 if task_number(t):
@@ -380,7 +497,7 @@ def dash_state(ctx=None):
             left.append(t)
             continue
         pm = owner_pm(t)
-        pm_pane = next((p["pane"] for p in pms if p["name"] == pm), "")
+        pm_pane = pm_pane_by_name.get(pm, "")
         log = t.get("log") or []
         ctx_tokens = sessions.context_tokens(task_session_info_for(ctx, t, sessions, every)) if sessions else 0
         is_offline = task_offline(t, hc_live, tui_panes)
@@ -431,7 +548,7 @@ def dash_state(ctx=None):
                         if t.get("pane") and t["pane"] != pm_pane else ""})
         for i, e in enumerate(log):
             by = e.get("by", "")
-            status = re.search(r"\bstatus=(\w+)", e.get("text", ""))
+            status = _LOG_STATUS_RE.search(e.get("text", ""))
             events.append({"key": f"{t['id']}#{i}", "at": e.get("at", ""), "by": by, "task": t["id"], "pm": pm,
                            "kind": "dispatch" if by in ("user", pm_pane) else "report",
                            "status": status.group(1) if status else "", "text": e.get("text", "")})
@@ -464,7 +581,7 @@ def dash_state(ctx=None):
         tui_panes=frozenset(tui_panes) if tui_panes is not None else None,
     )
     counted = Projects(ctx.store, sessions=sessions, live=live_snap).counts(
-        today=today, pms=pms, tasks=every, answered=answered, shown=shown
+        today=today, pms=pms, tasks=every, answered=answered, shown=shown, owner_index=owner_idx
     )
     for p in pms:
         archived = p.get("archived_tasks", [])
@@ -489,15 +606,27 @@ def dash_state(ctx=None):
                 ended=hc_ended,
                 repo_exists=repo_ok,
                 reattaching=reattaching,
+                owner_index=owner_idx,
             )
             if lost:
                 p["lost"] = lost
-    quick_sessions = quick_svc.state_entries(live_rows=live_rows, sessions=sessions)
+    pm_project_names = {
+        str(p["slug"]): str(p.get("display_name") or p.get("project") or p["slug"])
+        for p in pms
+        if p.get("slug")
+    }
+    quick_sessions = quick_svc.state_entries(
+        live_rows=live_rows,
+        sessions=sessions,
+        project_names=pm_project_names,
+        sessions_list=(None if reaped_quick else raw_quick),
+    )
     if sessions:
         sessions.flush()
     events = sorted(events, key=lambda e: e["at"])[-120:]
     task_numbers = {t["id"]: task_number(t) for t in every if task_number(t)}
     default_compact = pm_compact_tokens("claude", ctx=ctx)
+    catalog = provider_catalog(cfg)
     return {"contract_version": STATE_CONTRACT_VERSION, **runtime_identity(),
             "now": ctx.clock.now_sec(),
             "server_now_ms": int(ctx.clock.time() * 1000),
@@ -505,6 +634,7 @@ def dash_state(ctx=None):
             "task_archive": archive_policy(cfg),
             "advisor": global_advisor_config(ctx, cfg=cfg),
             "profiles": profile_summaries(cfg),
+            **({"provider_catalog": catalog} if catalog is not None else {}),
             "pms": pms, "tasks": tasks,
             "quick_sessions": quick_sessions,
             "ready_tasks": [t["id"] for t in tasks if t["status"] == "proposed" and t.get("ready")],
@@ -518,9 +648,10 @@ def dash_state(ctx=None):
 
 def cmd_state(a, ctx=None):
     ctx = Context.from_env() if ctx is None else ctx
-    ctx.out.line(json.dumps(dash_state(ctx=ctx), ensure_ascii=False))
+    ctx.out.line(json.dumps(dash_state(ctx=ctx, operations=getattr(a, "operations", False)), ensure_ascii=False))
 
 
 def register_state_view(sub):
     state = sub.add_parser("state", help="print dashboard state as JSON")
     state.add_argument("--json", action="store_true", help="explicitly select the default JSON output")
+    state.add_argument("--operations", action="store_true", help="include the optional operation-state extension")

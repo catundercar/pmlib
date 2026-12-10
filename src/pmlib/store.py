@@ -9,13 +9,16 @@ from __future__ import annotations
 import contextlib
 import datetime
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
 
@@ -23,8 +26,9 @@ LINE_MAX = 16 << 20        # 16 MiB bound on one JSONL line; longer lines are sk
 BLOCK_SIZE = 64 << 10      # 64 KiB read chunk for forward and reverse line scans
 
 from . import context, home as home_mod  # noqa: E402 - after LINE_MAX/BLOCK_SIZE so transcripts can import them during cycles
-from .errors import StoreError, VersionConflict
+from .errors import SecretDetected, StoreError, VersionConflict
 from .home import project_slug
+from .secrets.scan import scan_text
 from .terminals.events import replace_task_file
 
 try:
@@ -60,7 +64,6 @@ RESEARCH_FILENAME = "README.md"
 RESEARCH_TITLE_MAX = 200
 RESEARCH_SUMMARY_MAX = 280
 RENDER_CHECK_MARKER = ".render-check"
-ATTACHMENTS_FOLDER = "attachments"
 DOCS_FOLDER = "docs"               # projects/<slug>/docs: the project's own documents, editable from the Library
 DOCS_RESEARCH = "research"         # projects/<slug>/docs/research: reports' new home (research-reports-home)
 PUBLISHED_PREFIX = "published"     # research/published/<rel>: <repo>/docs/research/<rel>, the redacted public copies
@@ -69,36 +72,10 @@ DECISIONS_FILE = "decisions.md"    # the decisions log, shown last in the Librar
 LIBRARY_STATE_FILE = "library.json"            # {"decisions": {"hidden": true, ...}, "repo_docs": {...}}
 RESEARCH_SOURCES_FILE = "research-sources.json"  # {"evidence/<topic>/README.md": "<task id>"}, by collect_research
 TASK_SEQ_FILE = "task-seq.json"                  # {"last": N}: per-project monotonic task number counter
-INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md",
-                     ".claude/CLAUDE.md", ".claude/coordination.md")
-INSTRUCTION_RULES = (".claude", "rules")       # .claude/rules/*.md
 ADD_MAX = 20 << 20                 # 20 MiB bound on one file dropped into the Library
 RESEARCH_DEPTH = 4                 # how deep docs/research is listed
-REPO_DOCS_DEPTH = 4                # max relative depth under each repo_docs entry directory
-REPO_DOCS_MAX = 200                # hard cap on repo_docs files returned in Library
-REPO_DOC_EXTENSIONS = frozenset({".md", ".markdown", ".mdx", ".rst", ".adoc"})
-REPO_DOCS_DEFAULT_ROOT_DIRS = ("design", "specs", "adr", "rfcs", "architecture")
-REPO_DOCS_DEFAULT_ROOT_FILES = frozenset({"architecture.md", "design.md"})
 REPO_DOCS_DESIGN_SEGMENTS = frozenset({
     "design", "specs", "spec", "adr", "decisions", "rfcs", "rfc", "architecture",
-})
-REPO_DOCS_SKIP_DIRS = frozenset({
-    "node_modules", "vendor", "dist", "build", "out", "target",
-    "public", "static", "assets", "images", "img", "media", "videos", "fonts",
-    "styles", "stylesheets", "scripts", "theme", "themes",
-    "versioned_docs", "versioned_sidebars", "i18n", "locales", "translations",
-    "fixtures", "testdata",
-})
-REPO_DOCS_SKIP_FILES = frozenset({
-    "changelog.md", "history.md", "releases.md", "contributing.md",
-    "code_of_conduct.md", "license.md", "security.md",
-    "pull_request_template.md", "issue_template.md",
-})
-DRAFT_PREFIX_RE = re.compile(r"^(?:draft|wip|rfc|proposal)[-_]+", re.I)
-DRAFT_SUFFIX_RE = re.compile(r"[-_]+(?:draft|wip|rfc|proposal|old|bak|v\d+)$", re.I)
-GENERIC_DOC_STEMS = frozenset({
-    "readme", "index", "notes", "todo", "changelog", "history", "license",
-    "contributing", "security",
 })
 INTERNAL_PROJECT_FILES = frozenset({
     "conversation.jsonl", "receipts.json", "receipts.lock", "delivered.json", "delivered.lock", "deliver.lock",
@@ -106,6 +83,7 @@ INTERNAL_PROJECT_FILES = frozenset({
     "schedules.json", "dudu-attachments.json", LIBRARY_STATE_FILE, RESEARCH_SOURCES_FILE,
     TASK_SEQ_FILE, "seat.json", "seat.lock", "next-session.json", "agy-transcript.json",
     "pm-turn.json", "pm-turn.lock", "pm-turn-journal.jsonl", "pm-turn-journal.1.jsonl", "pm-turn.beat",
+    "pm-tool-turn.json",
     "applied-reports.json", "applied-reports.lock", "applied-reports.jsonl", "applied-reports.0001.jsonl",
     "mailboxes",
 })
@@ -242,7 +220,7 @@ def _sync_dir(folder: Path) -> None:
         os.close(dfd)
 
 
-def write_atomic(path: Path, data: bytes, *, replace_fn=None) -> None:
+def write_atomic(path: Path, data: bytes, *, replace_fn=None, mode: int | None = None) -> None:
     """Write `data` to a unique per-process hidden temp file in `path.parent`, fsync, and replace `path`."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,12 +238,15 @@ def write_atomic(path: Path, data: bytes, *, replace_fn=None) -> None:
             f.flush()
             os.fsync(f.fileno())
         if os.name != "nt":
-            try:
-                mode = stat.S_IMODE(os.stat(path).st_mode)
-            except OSError:
-                mode = 0o644
+            if mode is not None:
+                target_mode = mode
+            else:
+                try:
+                    target_mode = stat.S_IMODE(os.stat(path).st_mode)
+                except OSError:
+                    target_mode = 0o644
             with contextlib.suppress(OSError):
-                os.chmod(tmp_path, mode)
+                os.chmod(tmp_path, target_mode)
         (replace_fn or _replace_file)(tmp_path, path)
         tmp_path = None
     finally:
@@ -273,6 +254,7 @@ def write_atomic(path: Path, data: bytes, *, replace_fn=None) -> None:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
     _sync_dir(path.parent)
+    _invalidate_path_caches(path)
 
 
 def valid_slug(slug: object) -> bool:
@@ -484,6 +466,80 @@ def _task_created_sort_key(task: dict, path: Path | None = None) -> str:
     return ""
 
 
+_CACHE_LOCK = threading.RLock()
+_JSON_DIR_CACHE_MAX = 64
+_JSON_FILE_CACHE_MAX = 4096
+_HEAD_META_CACHE_MAX = 4096
+_JSONL_EVENTS_CACHE_MAX = 64
+
+# {dir_str: {"entries": {name: (sig, dict)}, "sorted_by_name": [(stem, dict)], "sorted_by_updated": [dict]}}
+_JSON_DIR_CACHE: dict[str, dict[str, Any]] = {}
+# {path_str: (sig, dict)}
+_JSON_FILE_CACHE: dict[str, tuple[tuple[int, int, int, int], dict]] = {}
+# {(kind, path_str): (sig, value)}
+_HEAD_META_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int], Any]] = {}
+# {path_str: (ino, size, mtime_ns, ctime_ns, is_clean, events, array_bytes_or_none)}
+_JSONL_EVENTS_CACHE: dict[str, tuple[int, int, int, int, bool, list[dict], bytes | None]] = {}
+# {path_str: (ino, size, mtime_ns, ctime_ns, is_clean, req_offset, end_pos, items)}
+_EVENTS_AFTER_CACHE: dict[str, tuple[int, int, int, int, bool, int, int, list[tuple[int, dict]]]] = {}
+_EVENTS_AFTER_CACHE_MAX = 64
+_RACY_STAT_WINDOW_NS = 50_000_000  # 50 ms classic racy-git safety margin for sub-second filesystems
+_RACY_STAT_WINDOW_SEC_NS = 1_050_000_000  # 1.05 s margin for whole-second timestamps (e.g. HFS+)
+
+
+def _racy_stat_window_ns(mtime_ns: int, ctime_ns: int) -> int:
+    """Return racy-git safety window adapted to observable timestamp granularity."""
+    if max(mtime_ns, ctime_ns) % 1_000_000_000 == 0:
+        return _RACY_STAT_WINDOW_SEC_NS
+    return _RACY_STAT_WINDOW_NS
+
+
+def _clone_json(obj: Any) -> Any:
+    """Fast deep copy for parsed JSON values (dicts, lists, and immutable primitives)."""
+    if isinstance(obj, dict):
+        return {k: (_clone_json(v) if isinstance(v, (dict, list)) else v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [(_clone_json(v) if isinstance(v, (dict, list)) else v) for v in obj]
+    return obj
+
+
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _invalidate_path_caches(path: Path) -> None:
+    p_str = str(path)
+    parent_str = str(path.parent)
+    name = path.name
+    with _CACHE_LOCK:
+        _JSON_FILE_CACHE.pop(p_str, None)
+        _HEAD_META_CACHE.pop(("mem", p_str), None)
+        _HEAD_META_CACHE.pop(("doc", p_str), None)
+        _JSONL_EVENTS_CACHE.pop(p_str, None)
+        _EVENTS_AFTER_CACHE.pop(p_str, None)
+        bucket = _JSON_DIR_CACHE.get(parent_str)
+        if bucket is not None:
+            entries = dict(bucket["entries"])
+            entries.pop(name, None)
+            bucket["entries"] = entries
+            bucket["sorted_by_name"] = None
+            bucket["sorted_by_updated"] = None
+            bucket["by_number"] = None
+            bucket["reg_index"] = None
+            bucket["reg_folder_index"] = None
+            bucket["reg_folder_index_full"] = None
+
+
+def clear_read_caches() -> None:
+    """Drop all in-process stat-keyed store caches (useful in tests or explicit cache resets)."""
+    with _CACHE_LOCK:
+        _JSON_DIR_CACHE.clear()
+        _JSON_FILE_CACHE.clear()
+        _HEAD_META_CACHE.clear()
+        _JSONL_EVENTS_CACHE.clear()
+        _EVENTS_AFTER_CACHE.clear()
+
+
 def _read_json_dict(path: Path) -> dict | None:
     try:
         with open(path, "rb") as f:
@@ -500,6 +556,191 @@ def _read_json_dict(path: Path) -> dict | None:
     except (UnicodeDecodeError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _read_json_dict_cached(path: Path, *, copy: bool = True) -> dict | None:
+    p_str = str(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _CACHE_LOCK:
+            _JSON_FILE_CACHE.pop(p_str, None)
+        return None
+    if st.st_size > JSON_FILE_MAX:
+        with _CACHE_LOCK:
+            _JSON_FILE_CACHE.pop(p_str, None)
+        return None
+    sig = _stat_sig(st)
+    with _CACHE_LOCK:
+        hit = _JSON_FILE_CACHE.get(p_str)
+        if hit is not None and hit[0] == sig:
+            return _clone_json(hit[1]) if copy else hit[1]
+    val = _read_json_dict(path)
+    if val is None:
+        with _CACHE_LOCK:
+            _JSON_FILE_CACHE.pop(p_str, None)
+        return None
+    with _CACHE_LOCK:
+        if len(_JSON_FILE_CACHE) >= _JSON_FILE_CACHE_MAX:
+            _JSON_FILE_CACHE.pop(next(iter(_JSON_FILE_CACHE)))
+        _JSON_FILE_CACHE[p_str] = (sig, val)
+    return _clone_json(val) if copy else val
+
+
+def _read_json_dir_bucket(folder: Path) -> dict[str, Any] | None:
+    """Stat-validated incremental bucket loader for a directory of `.json` dicts.
+
+    Zero-allocation fast path when no file's `(ino, mtime_ns, ctime_ns, size)` changed and
+    entry count is unchanged; falls back to incremental parse of only modified/added files.
+    """
+    dir_key = str(folder)
+    with _CACHE_LOCK:
+        bucket = _JSON_DIR_CACHE.get(dir_key)
+        prev_entries: dict[str, tuple[tuple[int, int, int, int], dict]] | None = (
+            bucket["entries"] if bucket is not None else None
+        )
+
+    is_reg = stat.S_ISREG
+    max_size = JSON_FILE_MAX
+    dirty = prev_entries is None
+    scanned: list[tuple[str, str, tuple[int, int, int, int]]] | None = [] if dirty else None
+    seen_count = 0
+
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                name = e.name
+                if name.startswith(".") or not name.endswith(".json"):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                if not is_reg(st.st_mode) or st.st_size > max_size:
+                    continue
+                sig = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                seen_count += 1
+                if not dirty:
+                    assert prev_entries is not None
+                    prev = prev_entries.get(name)
+                    if prev is not None and prev[0] == sig:
+                        continue
+                    # First mismatch: switch to full scan rebuild (preserving already-validated entries)
+                    dirty = True
+                    scanned = [(name, e.path, sig)]
+                else:
+                    assert scanned is not None
+                    scanned.append((name, e.path, sig))
+    except OSError:
+        with _CACHE_LOCK:
+            _JSON_DIR_CACHE.pop(dir_key, None)
+        return None
+
+    if not dirty and prev_entries is not None and seen_count == len(prev_entries):
+        return bucket
+
+    # If a file was deleted (seen_count < len(prev_entries)) or modified mid-scan, do one clean scandir pass
+    if not dirty or (prev_entries is not None and seen_count != len(prev_entries)):
+        scanned = []
+        try:
+            with os.scandir(folder) as it:
+                for e in it:
+                    name = e.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    if not is_reg(st.st_mode) or st.st_size > max_size:
+                        continue
+                    scanned.append((name, e.path, (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)))
+        except OSError:
+            with _CACHE_LOCK:
+                _JSON_DIR_CACHE.pop(dir_key, None)
+            return None
+
+    assert scanned is not None
+    base_prev = prev_entries if prev_entries is not None else {}
+    new_entries: dict[str, tuple[tuple[int, int, int, int], dict]] = {}
+    if len(scanned) < seen_count and base_prev:
+        # Partial delta after mid-scan mismatch: re-scan cleanly so new_entries has all files
+        try:
+            with os.scandir(folder) as it:
+                scanned = []
+                for e in it:
+                    name = e.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        continue
+                    if not is_reg(st.st_mode) or st.st_size > max_size:
+                        continue
+                    scanned.append((name, e.path, (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)))
+        except OSError:
+            with _CACHE_LOCK:
+                _JSON_DIR_CACHE.pop(dir_key, None)
+            return None
+
+    for name, path_str, sig in scanned:
+        prev = base_prev.get(name)
+        if prev is not None and prev[0] == sig:
+            new_entries[name] = prev
+            continue
+        parsed = _read_json_dict(Path(path_str))
+        if parsed is not None:
+            new_entries[name] = (sig, parsed)
+
+    with _CACHE_LOCK:
+        if dir_key not in _JSON_DIR_CACHE and len(_JSON_DIR_CACHE) >= _JSON_DIR_CACHE_MAX:
+            _JSON_DIR_CACHE.pop(next(iter(_JSON_DIR_CACHE)))
+        bucket = {
+            "entries": new_entries,
+            "sorted_by_name": None,
+            "sorted_by_updated": None,
+            "by_number": None,
+            "reg_index": None,
+            "reg_folder_index": None,
+            "reg_folder_index_full": None,
+        }
+        _JSON_DIR_CACHE[dir_key] = bucket
+        return bucket
+
+
+def _read_json_dir_cached(
+    folder: Path,
+    *,
+    sort_by: str = "name",
+) -> list[Any]:
+    """Stat-validated incremental reader for a directory of `.json` dicts.
+
+    Only opens and parses files whose `(ino, mtime_ns, ctime_ns, size)` changed since the last scan.
+    Returns cached read-only tuples `(stem, dict)` when `sort_by == "name"` or `list[dict]` sorted by
+    `updated` descending when `sort_by == "updated"`. Callers returning external dicts must clone them.
+    """
+    bucket = _read_json_dir_bucket(folder)
+    if bucket is None:
+        return []
+    with _CACHE_LOCK:
+        if sort_by == "updated":
+            cached_list = bucket.get("sorted_by_updated")
+            if cached_list is None:
+                items = [v[1] for _, v in sorted(bucket["entries"].items(), key=lambda kv: kv[0])]
+                items.sort(key=lambda t: str(t.get("updated") or ""), reverse=True)
+                bucket["sorted_by_updated"] = items
+                cached_list = items
+            return cached_list
+
+        cached_named = bucket.get("sorted_by_name")
+        if cached_named is None:
+            cached_named = [
+                (name[:-5], v[1])
+                for name, v in sorted(bucket["entries"].items(), key=lambda kv: kv[0])
+            ]
+            bucket["sorted_by_name"] = cached_named
+        return cached_named
 
 
 def _read_json_strict(path: Path) -> dict | None:
@@ -689,6 +930,23 @@ def _memory_from_bytes(data: bytes) -> dict | None:
 
 
 def _read_memory_head(path: Path) -> dict | None:
+    p_str = str(path)
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        with _CACHE_LOCK:
+            _HEAD_META_CACHE.pop(("mem", p_str), None)
+        return None
+    if not stat.S_ISREG(lst.st_mode):
+        with _CACHE_LOCK:
+            _HEAD_META_CACHE.pop(("mem", p_str), None)
+        return None
+    sig = _stat_sig(lst)
+    cache_key = ("mem", p_str)
+    with _CACHE_LOCK:
+        hit = _HEAD_META_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return dict(hit[1]) if isinstance(hit[1], dict) else hit[1]
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(path, flags)
@@ -701,41 +959,12 @@ def _read_memory_head(path: Path) -> dict | None:
             data = f.read(MEMORY_HEAD_MAX)
     except OSError:
         return None
-    return _memory_from_bytes(data)
-
-
-def _research_heading_from_bytes(data: bytes) -> str:
-    if b"\x00" in data:
-        return ""
-    text = data.decode("utf-8", errors="replace").lstrip("\ufeff").replace("\r\n", "\n")
-    fm_title = ""
-    if text.startswith("---\n"):
-        head, closed, rest = text[4:].partition("\n---")
-        if closed and (not rest or rest.startswith("\n")):
-            for line in head.split("\n"):
-                key, colon, value = line.strip().partition(":")
-                if colon and line[:1] not in (" ", "\t") and key in ("title", "description") and not fm_title:
-                    fm_title = _scalar(value)
-            text = rest[1:] if rest.startswith("\n") else ""
-    fence = ""
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if fence:
-            if stripped.startswith(fence):
-                fence = ""
-            continue
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            ch = stripped[0]
-            n = len(stripped) - len(stripped.lstrip(ch))
-            if n >= 3:
-                fence = ch * n
-            continue
-        m = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", stripped)
-        if m:
-            cleaned = " ".join(m.group(1).split())
-            if cleaned:
-                return cleaned[:RESEARCH_TITLE_MAX]
-    return " ".join(fm_title.split())[:RESEARCH_TITLE_MAX] if fm_title else ""
+    parsed = _memory_from_bytes(data)
+    with _CACHE_LOCK:
+        if len(_HEAD_META_CACHE) >= _HEAD_META_CACHE_MAX:
+            _HEAD_META_CACHE.pop(next(iter(_HEAD_META_CACHE)))
+        _HEAD_META_CACHE[cache_key] = (sig, parsed)
+    return dict(parsed) if isinstance(parsed, dict) else parsed
 
 
 def _read_research_heading(path: Path) -> str:
@@ -758,7 +987,29 @@ def _read_head(path: Path) -> bytes:
 
 
 def _read_doc_meta(path: Path) -> dict:
-    return _doc_meta_from_bytes(_read_head(path))
+    p_str = str(path)
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        with _CACHE_LOCK:
+            _HEAD_META_CACHE.pop(("doc", p_str), None)
+        return {}
+    if not stat.S_ISREG(lst.st_mode):
+        with _CACHE_LOCK:
+            _HEAD_META_CACHE.pop(("doc", p_str), None)
+        return {}
+    sig = _stat_sig(lst)
+    cache_key = ("doc", p_str)
+    with _CACHE_LOCK:
+        hit = _HEAD_META_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return dict(hit[1])
+    parsed = _doc_meta_from_bytes(_read_head(path))
+    with _CACHE_LOCK:
+        if len(_HEAD_META_CACHE) >= _HEAD_META_CACHE_MAX:
+            _HEAD_META_CACHE.pop(next(iter(_HEAD_META_CACHE)))
+        _HEAD_META_CACHE[cache_key] = (sig, parsed)
+    return dict(parsed)
 
 
 _LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
@@ -860,39 +1111,6 @@ def _doc_meta_from_bytes(data: bytes) -> dict:
     return out
 
 
-def _normalize_doc_stem(name: str) -> str:
-    """Lowercase filename stem with one draft/wip/rfc/proposal/old/bak/vN affix stripped."""
-    stem = Path(name).stem.lower()
-    stem = DRAFT_PREFIX_RE.sub("", stem, count=1)
-    stem = DRAFT_SUFFIX_RE.sub("", stem, count=1)
-    return stem
-
-
-def _clean_repo_rel_list(items: object) -> list[str]:
-    """Normalize a list of repository-relative paths/prefixes from library.json."""
-    if not isinstance(items, list):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in items:
-        if not isinstance(raw, str):
-            continue
-        rel = raw.strip().replace("\\", "/")
-        while rel.startswith("./"):
-            rel = rel[2:]
-        rel = rel.strip("/")
-        if not rel or "\x00" in rel:
-            continue
-        parts = tuple(p for p in rel.split("/") if p)
-        if not parts or any(p in (".", "..") for p in parts):
-            continue
-        norm = "/".join(parts)
-        if norm not in seen:
-            seen.add(norm)
-            out.append(norm)
-    return out
-
-
 def _version_of(st) -> str:
     """A file's version for optimistic writes: its modification time (ns) and size."""
     return f"{st.st_mtime_ns:x}-{st.st_size:x}"
@@ -946,24 +1164,6 @@ def _has_marker(folder: Path, marker: str) -> bool:
         return False
 
 
-HELPERS_FOLDER = "helpers"
-MAILBOXES_FOLDER = "mailboxes"
-
-
-def _is_internal_project_rel(parts: tuple[str, ...]) -> bool:
-    if not parts:
-        return True
-    if parts[-1].lower() == "conversation.jsonl":
-        return True
-    if parts[0].lower() in (ATTACHMENTS_FOLDER, LEDGER_RESEARCH_FOLDER, HELPERS_FOLDER, MAILBOXES_FOLDER):
-        return True
-    if len(parts) == 1:
-        low = parts[0].lower()
-        if low in INTERNAL_PROJECT_FILES or low.startswith("applied-reports.") or low.startswith("pm-turn-journal."):
-            return True
-    return False
-
-
 class Store(Protocol):
     def registrations(self) -> list[dict]: ...
     def registration(self, slug: str) -> dict | None: ...
@@ -983,7 +1183,10 @@ class Store(Protocol):
         *,
         timeout: float | None = None,
     ) -> dict | None: ...
-    def append_event(self, slug: str, event: dict, *, timeout: float | None = None) -> int: ...
+    def append_event(self, slug: str, event: dict, *, timeout: float | None = None,
+                     dedup_since: int | None = None) -> int: ...
+    def append_event_receipt(self, slug: str, event: dict, *, timeout: float | None = None, dedup_since: int | None = None,
+                             dedup_field: str = "event_key", lookup_only: bool = False) -> tuple[int, dict]: ...
     def events(self, slug: str, before: int | None = None, after: int | None = None, limit: int = 200) -> dict: ...
     def all_events(self, slug: str) -> list[dict]: ...
     def receipts(self, slug: str) -> list[dict]: ...
@@ -1037,18 +1240,19 @@ class FileStore:
         state, pms, tasks, projects = self._paths()
         return Path(state), Path(pms), Path(tasks), Path(projects)
 
+    def diff_cache_dir(self) -> Path:
+        return self._dirs()[0] / "cache" / "task-diff"
+
     def _locks_dir(self) -> Path:
         state, _, _, _ = self._dirs()
         return state / "locks"
 
-    def _registrations_with_stem(self) -> list[tuple[str, dict]]:
+    def _registrations_with_stem(self, *, copy: bool = True) -> list[tuple[str, dict]]:
         _, pms_dir, _, _ = self._dirs()
-        out: list[tuple[str, dict]] = []
-        for path in _matching_json_files(pms_dir):
-            rec = _read_json_dict(path)
-            if rec is not None:
-                out.append((path.stem, rec))
-        return out
+        rows = _read_json_dir_cached(pms_dir, sort_by="name")
+        if copy:
+            return [(stem, _clone_json(rec)) for stem, rec in rows]
+        return list(rows)
 
     def _registration_path(self, slug: str) -> tuple[str, Path]:
         """Resolve `(stem, path)` for `slug`, matching `pms/<slug>.json` first or a legacy file by repo/name."""
@@ -1061,7 +1265,7 @@ class FileStore:
             pass
         except OSError:
             return slug, direct
-        for stem, rec in self._registrations_with_stem():
+        for stem, rec in self._registrations_with_stem(copy=False):
             repo = rec.get("repo")
             if (stem == slug or rec.get("slug") == slug or rec.get("name") == f"pm-{slug}"
                     or (isinstance(repo, str) and repo and project_slug(repo) == slug)):
@@ -1075,7 +1279,7 @@ class FileStore:
         if not valid_slug(slug):
             return None
         _, path = self._registration_path(slug)
-        return _read_json_dict(path)
+        return _read_json_dict_cached(path, copy=True)
 
     def change_registration(
         self,
@@ -1122,7 +1326,7 @@ class FileStore:
             return None
         _, _, tasks_dir, _ = self._dirs()
         path = tasks_dir / f"{task_id}.json"
-        return _read_json_strict(path) if strict else _read_json_dict(path)
+        return _read_json_strict(path) if strict else _read_json_dict_cached(path, copy=True)
 
     def change_task(
         self,
@@ -1157,97 +1361,292 @@ class FileStore:
             return updated
 
     @staticmethod
-    def _next_event_seq(log_path: Path) -> int:
-        """Scan up to 64 trailing JSONL lines for the newest `seq` under the project's event lock and return `last_seq + 1`."""
+    def _prepare_event_tail(log) -> int:
+        """Repair interrupted appends while holding the event lock, before lookup or sequence allocation."""
+        end = log.seek(0, os.SEEK_END)
+        if not end:
+            return 0
+        log.seek(end - 1)
+        if log.read(1) == b"\n":
+            return end
+        whole = _last_whole_end(log, end)
+        log.seek(whole)
         try:
-            with open(log_path, "rb") as rf:
-                size = os.fstat(rf.fileno()).st_size
-                if size <= 0:
-                    return 1
-                end = _last_whole_end(rf, size)
-                if end <= 0:
-                    return 1
-                scanned = 0
-                for raw, _start, nxt in _each_line_back(rf, end):
-                    if raw is None:
-                        continue
-                    parsed = _parse_event_line(raw, nxt)
-                    if parsed is None:
-                        continue
-                    prev_seq = valid_task_number(parsed.get("seq"))
-                    if prev_seq is not None:
-                        return prev_seq + 1
-                    scanned += 1
-                    if scanned >= 64:
-                        break
-        except OSError:
-            return 1
+            complete = isinstance(json.loads(log.read()), dict)
+        except (ValueError, UnicodeError):
+            complete = False
+        if complete:
+            log.seek(end)
+            log.write(b"\n")
+            log.flush()
+            whole = end + 1
+        else:
+            log.truncate(whole)
+        os.fsync(log.fileno())
+        return whole
+
+    @staticmethod
+    def _next_event_seq(log, end: int) -> int:
+        """Find the last sequenced row; an arbitrary number of unsequenced events may follow it."""
+        for raw, start, nxt in _each_line_back(log, end):
+            if raw is None:  # Oversized rows are omitted from UI windows but still own their seq.
+                log.seek(start)
+                raw = log.read(nxt - start)
+            parsed = _parse_event_line(raw, nxt)
+            if parsed is not None:
+                seq = valid_task_number(parsed.get("seq"))
+                if seq is not None:
+                    return seq + 1
         return 1
 
-    def append_event(self, slug: str, event: dict, *, timeout: float | None = None) -> int:
+    @staticmethod
+    def _user_event_offset(log, end: int, msg_id: str, cache: Path) -> int:
+        """Seek by msg_id across the whole project history without rescanning it on every send.
+
+        The event lock serializes catch-up with appends. The index contains only complete user
+        rows and always lags or matches the JSONL. Losing the index just requires another scan.
+        """
+        def boundary(at: int) -> bytes:
+            length = min(at, 128)
+            log.seek(at - length)
+            return hashlib.sha256(log.read(length)).digest()
+
+        st = os.fstat(log.fileno())
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(cache, timeout=0)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, start INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS cursor (dev TEXT, ino TEXT, end INTEGER, stamp INTEGER, tail BLOB)")
+            cur = db.execute("SELECT dev, ino, end, stamp, tail FROM cursor").fetchone()
+            pos = 0
+            if cur and cur[:2] == (str(st.st_dev), str(st.st_ino)) and 0 <= cur[2] <= end:
+                # Detect replacement/truncation, including regrowth across an earlier checkpoint.
+                if boundary(cur[2]) == cur[4] and (cur[2] < end or cur[3] == st.st_mtime_ns):
+                    pos = cur[2]
+            if pos == 0 and cur:
+                db.execute("DELETE FROM users")
+            if cur is None or pos != end:
+                log.seek(pos)
+                for line in log:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        row = None
+                    if isinstance(row, dict) and row.get("type") == "user" and isinstance(row.get("msg_id"), str):
+                        db.execute("INSERT OR IGNORE INTO users VALUES (?, ?)", (row["msg_id"], pos))
+                    pos += len(line)
+                db.execute("DELETE FROM cursor")
+                db.execute("INSERT INTO cursor VALUES (?, ?, ?, ?, ?)",
+                           (str(st.st_dev), str(st.st_ino), end, st.st_mtime_ns, boundary(end)))
+            hit = db.execute("SELECT start FROM users WHERE id = ?", (msg_id,)).fetchone()
+            return hit[0] if hit else end
+
+    def append_event(self, slug: str, event: dict, *, timeout: float | None = None,
+                     dedup_since: int | None = None) -> int:
         """Append one event to projects/<slug>/conversation.jsonl under a per-project lock; return end byte offset."""
+        offset, _ = self.append_event_receipt(slug, event, timeout=timeout, dedup_since=dedup_since)
+        return offset
+
+    def append_event_receipt(self, slug: str, event: dict, *, timeout: float | None = None,
+                             dedup_since: int | None = None, dedup_field: str = "event_key",
+                             lookup_only: bool = False) -> tuple[int, dict]:
+        """Return the end offset and stored fields from the same locked append or matching prior row."""
         if not valid_slug(slug):
             raise ValueError(f"invalid project slug: {slug!r}")
         if not isinstance(event, dict):
             raise TypeError(f"event must be a dict, got {type(event).__name__}")
+        enrich_chat = event.get("type") in ("user", "pm", "agent")
+        if not lookup_only and enrich_chat:
+            scope = f"project:{slug}"
+            findings = scan_text(str(event.get("text") or ""), scope=scope)
+            if not findings and event.get("question"):
+                findings = scan_text(str(event.get("question") or ""), scope=scope)
+            if findings:
+                refs = ", ".join(dict.fromkeys(str(f["suggested_ref"]) for f in findings))
+                raise SecretDetected(
+                    findings,
+                    f"suspected secret detected ({len(findings)} match(es); suggested: {refs}). "
+                    "Use `pm.py secret set` or the app secret form instead.",
+                    stream="stdout",
+                )
         state_dir, _, _, projects_dir = self._dirs()
         folder = projects_dir / slug
         folder.mkdir(parents=True, exist_ok=True)
         log_path = folder / "conversation.jsonl"
         lock_path = state_dir / "locks" / f"events-{slug}.lock"
         wait = self.lock_timeout if timeout is None else timeout
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-        enrich_chat = event.get("type") in ("user", "pm", "agent")
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
         now_ms = self._now_ms() if enrich_chat else 0
         tz_str = local_tz_offset(self._now_dt()) if enrich_chat else ""
         with file_lock(lock_path, wait, lock_fn=self._lock_fn, unlock_fn=self._unlock_fn):
-            if enrich_chat:
-                stored = dict(event)
-                if valid_task_number(stored.get("seq")) is None:
-                    stored["seq"] = self._next_event_seq(log_path)
-                raw_ms = stored.get("at_ms")
-                if not (isinstance(raw_ms, int) and not isinstance(raw_ms, bool) and raw_ms > 0):
-                    stored["at_ms"] = _stamp_to_ms(stored.get("at"), now_ms)
-                if not isinstance(stored.get("tz"), str) or not stored["tz"]:
-                    stored["tz"] = tz_str
-            else:
-                stored = event
-            payload = (json.dumps(stored, ensure_ascii=False) + "\n").encode("utf-8")
-            fd = os.open(log_path, flags, 0o644)
-            try:
+            if lookup_only and not log_path.exists():
+                return 0, {}
+            created_log = not log_path.exists()
+            fd = os.open(log_path, flags, 0o600)
+            if created_log and os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "r+b") as log:
+                end = self._prepare_event_tail(log)
+                if dedup_since is not None:
+                    key = event[dedup_field]
+                    start = dedup_since if dedup_since <= end else 0
+                    if dedup_field == "msg_id" and event.get("type") == "user":
+                        # Small logs fit in one block. For large logs resume a disposable offset index.
+                        start = 0
+                        if end > BLOCK_SIZE:
+                            cache = state_dir / "cache" / "conversation-users" / f"{slug}.sqlite3"
+                            with contextlib.suppress(OSError, sqlite3.Error, UnicodeError):
+                                start = self._user_event_offset(log, end, key, cache)
+                    log.seek(start)
+                    for line in log:
+                        try:
+                            prior = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(prior, dict) and prior.get(dedup_field) == key:
+                            if dedup_field == "event_key" or prior.get("type") == event.get("type"):
+                                return log.tell(), prior
+                if lookup_only:
+                    return 0, {}
+                if enrich_chat:
+                    stored = dict(event)
+                    if valid_task_number(stored.get("seq")) is None:
+                        stored["seq"] = self._next_event_seq(log, end)
+                    raw_ms = stored.get("at_ms")
+                    if not (isinstance(raw_ms, int) and not isinstance(raw_ms, bool) and raw_ms > 0):
+                        stored["at_ms"] = _stamp_to_ms(stored.get("at"), now_ms)
+                    if not isinstance(stored.get("tz"), str) or not stored["tz"]:
+                        stored["tz"] = tz_str
+                else:
+                    stored = event
+                payload = (json.dumps(stored, ensure_ascii=False) + "\n").encode("utf-8")
                 view = memoryview(payload)
                 written = 0
                 while written < len(view):
-                    n = os.write(fd, view[written:])
+                    n = os.write(log.fileno(), view[written:])
                     if n <= 0:
                         raise OSError("short write appending conversation event")
                     written += n
-                return os.fstat(fd).st_size
-            finally:
-                os.close(fd)
+                if dedup_since is not None:
+                    os.fsync(log.fileno())
+                return os.fstat(log.fileno()).st_size, stored
 
-    def all_events(self, slug: str) -> list[dict]:
-        """All valid JSON object events in projects/<slug>/conversation.jsonl, oldest first."""
+    def _all_events_impl(self, slug: str, *, copy: bool = True) -> list[dict]:
         if not valid_slug(slug):
             return []
         _, _, _, projects_dir = self._dirs()
         log_path = projects_dir / slug / "conversation.jsonl"
+        p_str = str(log_path)
         try:
-            # Split on "\n" only: user words may hold U+2028/U+2029 which splitlines() would split on.
-            lines = log_path.read_text(encoding="utf-8", errors="replace").split("\n")
+            st = os.stat(log_path)
+        except OSError:
+            with _CACHE_LOCK:
+                _JSONL_EVENTS_CACHE.pop(p_str, None)
+            return []
+
+        with _CACHE_LOCK:
+            cached = _JSONL_EVENTS_CACHE.get(p_str)
+
+        # Classic racy-git cache validation: only serve without re-reading when the stat tuple matches
+        # AND the entry was already strictly outside the timestamp-granularity race window
+        # (50ms for sub-second timestamps; 1.05s when max(mtime_ns, ctime_ns) has whole-second precision)
+        # at the time it was cached (so no same-tick overwrite could have occurred after that read).
+        if (
+            cached is not None
+            and cached[4]
+            and cached[0] == st.st_ino
+            and cached[1] == st.st_size
+            and cached[2] == st.st_mtime_ns
+            and cached[3] == st.st_ctime_ns
+        ):
+            if not copy:
+                return list(cached[5])
+            arr_bytes = cached[6]
+            if arr_bytes is not None and len(cached[5]) >= 64:
+                return json.loads(arr_bytes)
+            return [_clone_json(e) for e in cached[5]]
+
+        read_started_ns = time.time_ns()
+        try:
+            with open(log_path, "rb") as f:
+                st_before = os.fstat(f.fileno())
+                raw = f.read()
+                st_after = os.fstat(f.fileno())
         except OSError:
             return []
+
         events: list[dict] = []
-        for line in lines:
-            if not line:
-                continue
+        arr_bytes: bytes | None = None
+        # Split on b"\n" only: user words may hold U+2028/U+2029 which splitlines() would split on.
+        non_empty = [line for line in raw.split(b"\n") if line]
+        if non_empty:
+            cand = b"[" + b",".join(non_empty) + b"]"
             try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict):
-                events.append(event)
-        return events
+                parsed = json.loads(cand)
+                if isinstance(parsed, list) and all(isinstance(e, dict) for e in parsed):
+                    events = parsed
+                    if len(events) >= 64:
+                        arr_bytes = cand
+                elif isinstance(parsed, list):
+                    events = [e for e in parsed if isinstance(e, dict)]
+                else:
+                    raise ValueError("not list")
+            except (UnicodeDecodeError, ValueError):
+                for line in raw.decode("utf-8", errors="replace").split("\n"):
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict):
+                        events.append(event)
+
+        stable = (
+            st_before.st_ino == st_after.st_ino
+            and st_before.st_size == st_after.st_size
+            and st_before.st_mtime_ns == st_after.st_mtime_ns
+            and st_before.st_ctime_ns == st_after.st_ctime_ns
+            and len(raw) == st_after.st_size
+        )
+        latest_stat_ns = max(st_after.st_mtime_ns, st_after.st_ctime_ns)
+        racy_window_ns = _racy_stat_window_ns(st_after.st_mtime_ns, st_after.st_ctime_ns)
+        is_clean = stable and (read_started_ns - latest_stat_ns >= racy_window_ns)
+
+        with _CACHE_LOCK:
+            if p_str not in _JSONL_EVENTS_CACHE and len(_JSONL_EVENTS_CACHE) >= _JSONL_EVENTS_CACHE_MAX:
+                _JSONL_EVENTS_CACHE.pop(next(iter(_JSONL_EVENTS_CACHE)))
+            if is_clean:
+                # Store parsed events (for readonly zero-copy) and arr_bytes (for fast C re-parse on mutable hit).
+                _JSONL_EVENTS_CACHE[p_str] = (
+                    st_after.st_ino,
+                    st_after.st_size,
+                    st_after.st_mtime_ns,
+                    st_after.st_ctime_ns,
+                    True,
+                    events if not copy else ([_clone_json(e) for e in events] if arr_bytes is None else events),
+                    arr_bytes,
+                )
+            else:
+                _JSONL_EVENTS_CACHE.pop(p_str, None)
+        if not copy:
+            return list(events)
+        if is_clean and arr_bytes is not None and len(events) >= 64:
+            # Safe to return `events` directly only when we did NOT hand out the cached list; since we cached
+            # `events` only for clean readonly hits, clone once on clean miss — skip clone completely when !is_clean!
+            return json.loads(arr_bytes)
+        if not is_clean:
+            # Not cached: `events` is already freshly allocated and exclusive to this caller!
+            return events
+        return [_clone_json(e) for e in events]
+
+    def all_events(self, slug: str) -> list[dict]:
+        """All valid JSON object events in projects/<slug>/conversation.jsonl, oldest first."""
+        return self._all_events_impl(slug, copy=True)
+
+    def all_events_readonly(self, slug: str) -> list[dict]:
+        """Read-only view of all valid events without per-event deep cloning (callers must not mutate)."""
+        return self._all_events_impl(slug, copy=False)
 
     def receipts(self, slug: str) -> list[dict]:
         """Recent PM user-message receipts in projects/<slug>/receipts.json, oldest first."""
@@ -1264,90 +1663,202 @@ class FileStore:
             return []
         return [r for r in items if isinstance(r, dict) and r.get("at") and (r.get("text") or r.get("digest"))]
 
-    def tasks(self, slug: str | None = None) -> list[dict]:
+    def _tasks_impl(self, slug: str | None = None, *, copy: bool = True) -> list[dict]:
         if slug is not None and not valid_slug(slug):
             raise ValueError(f"invalid project slug: {slug!r}")
         _, _, tasks_dir, _ = self._dirs()
-        every: list[dict] = []
-        for path in _matching_json_files(tasks_dir):
-            item = _read_json_dict(path)
-            if item is not None:
-                every.append(item)
-        every.sort(key=lambda t: str(t.get("updated") or ""), reverse=True)
+        every: list[dict] = _read_json_dir_cached(tasks_dir, sort_by="updated")
         if slug is None:
-            return every
+            return [_clone_json(t) for t in every] if copy else list(every)
 
         # Follow pm.py's owner_of rule (project_slug, exact folder, nested folder, then project name),
         # falling back to project_slug(repo) when no registration matches.
         f_regs = self._reg_folder_index()
+        resolve_cache: dict[str, str] = {}
+
+        def _resolve_cached(raw_repo: str) -> str:
+            hit = resolve_cache.get(raw_repo)
+            if hit is None:
+                hit = str(Path(raw_repo).resolve())
+                resolve_cache[raw_repo] = hit
+            return hit
 
         def belongs(task: dict) -> bool:
             pslug = task.get("project_slug")
-            if valid_slug(pslug):
+            if isinstance(pslug, str) and pslug and SLUG_RE.match(pslug):
                 return pslug == slug
             raw_repo = str(task.get("repo") or "")
-            trepo = str(Path(raw_repo).resolve()) if raw_repo else ""
+            trepo = _resolve_cached(raw_repo) if raw_repo else ""
             tproj = str(task.get("project") or "").lower()
             if f_regs:
-                exact = [r for r in f_regs if trepo and any(trepo == fp for fp in r[2])]
-                nested = [
-                    r for r in f_regs
-                    if trepo and any(trepo.startswith(fp + "/") or trepo.startswith(fp + os.sep) for fp in r[2])
-                ]
-                named = [r for r in f_regs if r[3] and r[3] == tproj]
-                hit = (exact or nested or named or [None])[0]
+                nested_hit = None
+                named_hit = None
+                for r in f_regs:
+                    if trepo:
+                        for fp in r[2]:
+                            if trepo == fp:
+                                return slug in (r[0], r[1])
+                            if nested_hit is None and (trepo.startswith(fp + "/") or trepo.startswith(fp + os.sep)):
+                                nested_hit = r
+                    if named_hit is None and r[3] and r[3] == tproj:
+                        named_hit = r
+                hit = nested_hit if nested_hit is not None else named_hit
                 if hit is not None:
                     return slug in (hit[0], hit[1])
             return bool(raw_repo) and project_slug(raw_repo) == slug
 
-        return [t for t in every if belongs(t)]
+        matched = [t for t in every if belongs(t)]
+        return [_clone_json(t) for t in matched] if copy else matched
+
+    def tasks(self, slug: str | None = None) -> list[dict]:
+        return self._tasks_impl(slug, copy=True)
+
+    def tasks_readonly(self, slug: str | None = None) -> list[dict]:
+        """Stat-validated read-only view of tasks without per-task deep cloning (callers must not mutate)."""
+        return self._tasks_impl(slug, copy=False)
+
+    def tasks_by_number(self, number: int) -> list[dict]:
+        """O(1) stat-validated read-only lookup of all tasks carrying integer `number`."""
+        if valid_task_number(number) is None:
+            return []
+        _, _, tasks_dir, _ = self._dirs()
+        bucket = _read_json_dir_bucket(tasks_dir)
+        if bucket is None:
+            return []
+        with _CACHE_LOCK:
+            idx = bucket.get("by_number")
+            if idx is None:
+                idx = {}
+                items = bucket.get("sorted_by_updated")
+                if items is None:
+                    items = [v[1] for _, v in sorted(bucket["entries"].items(), key=lambda kv: kv[0])]
+                    items.sort(key=lambda t: str(t.get("updated") or ""), reverse=True)
+                    bucket["sorted_by_updated"] = items
+                for t in items:
+                    num = valid_task_number(t.get("number"))
+                    if num is not None:
+                        idx.setdefault(num, []).append(t)
+                bucket["by_number"] = idx
+            hits = idx.get(number)
+            return list(hits) if hits else []
+
+    def _pms_bucket_rows(self) -> tuple[dict | None, list[tuple[str, dict]]]:
+        _, pms_dir, _, _ = self._dirs()
+        bucket = _read_json_dir_bucket(pms_dir)
+        if bucket is None:
+            return None, []
+        with _CACHE_LOCK:
+            rows = bucket.get("sorted_by_name")
+        if rows is None:
+            rows = [(name[:-5], v[1]) for name, v in sorted(bucket["entries"].items(), key=lambda kv: kv[0])]
+            with _CACHE_LOCK:
+                bucket["sorted_by_name"] = rows
+        return bucket, rows
 
     def _reg_index(self) -> list[tuple[str, str, str, str]]:
-        regs = []
-        for stem, rec in self._registrations_with_stem():
-            raw_repo = str(rec.get("repo") or "")
-            resolved = str(Path(raw_repo).resolve()) if raw_repo else ""
-            rslug = registration_slug(rec, stem)
-            proj = str(rec.get("project") or "").lower()
-            regs.append((stem, rslug, resolved, proj))
+        bucket, rows = self._pms_bucket_rows()
+        if bucket is None:
+            return []
+        with _CACHE_LOCK:
+            cached = bucket.get("reg_index")
+            if cached is not None:
+                return cached
+        regs = [
+            (stem, registration_slug(rec, stem), str(Path(raw_repo).resolve()) if (raw_repo := str(rec.get("repo") or "")) else "", str(rec.get("project") or "").lower())
+            for stem, rec in rows
+        ]
+        with _CACHE_LOCK:
+            bucket["reg_index"] = regs
         return regs
 
     def _reg_folder_index(self) -> list[tuple[str, str, tuple[str, ...], str]]:
+        bucket, rows = self._pms_bucket_rows()
+        if bucket is None:
+            return []
+        with _CACHE_LOCK:
+            cached = bucket.get("reg_folder_index")
+            if cached is not None:
+                return cached
         regs: list[tuple[str, str, tuple[str, ...], str]] = []
-        for stem, rec in self._registrations_with_stem():
-            rslug = registration_slug(rec, stem)
+        for stem, rec in rows:
             resolved_list: list[str] = []
             for f in project_folders(rec):
                 with contextlib.suppress(OSError):
                     resolved_list.append(str(Path(f["path"]).resolve()))
-            proj = str(rec.get("project") or "").lower()
-            regs.append((stem, rslug, tuple(dict.fromkeys(resolved_list)), proj))
+            regs.append((stem, registration_slug(rec, stem), tuple(dict.fromkeys(resolved_list)), str(rec.get("project") or "").lower()))
+        with _CACHE_LOCK:
+            bucket["reg_folder_index"] = regs
         return regs
 
-    def _task_slug(self, task: dict, regs: list[tuple[str, str, Any, str]] | None = None) -> str:
+    def _reg_folder_index_full(self) -> list[tuple[str, str, bool, tuple[str, ...], dict]]:
+        """Cached `(stem, slug, archived, resolved_folders, rec_readonly)` per registration."""
+        bucket, rows = self._pms_bucket_rows()
+        if bucket is None:
+            return []
+        with _CACHE_LOCK:
+            cached = bucket.get("reg_folder_index_full")
+            if cached is not None:
+                return cached
+        out: list[tuple[str, str, bool, tuple[str, ...], dict]] = []
+        for stem, rec in rows:
+            resolved_list: list[str] = []
+            for f in project_folders(rec):
+                try:
+                    resolved_list.append(str(Path(f["path"]).resolve()))
+                except OSError:
+                    resolved_list.append(str(f["path"]))
+            out.append((stem, registration_slug(rec, stem), bool(rec.get("archived")), tuple(dict.fromkeys(resolved_list)), rec))
+        with _CACHE_LOCK:
+            bucket["reg_folder_index_full"] = out
+        return out
+
+    def _task_slug(
+        self,
+        task: dict,
+        regs: list[tuple[str, str, Any, str]] | None = None,
+        *,
+        _resolve_cache: dict[str, str] | None = None,
+    ) -> str:
         """Canonical project slug for a task: `project_slug` -> folder/repo ownership -> project_slug(repo)."""
         pslug = task.get("project_slug")
-        if valid_slug(pslug):
-            return str(pslug)
+        if isinstance(pslug, str) and pslug and SLUG_RE.match(pslug):
+            return pslug
         reg_list: list[tuple[str, str, Any, str]] = self._reg_folder_index() if regs is None else regs
         raw_repo = str(task.get("repo") or "")
-        trepo = str(Path(raw_repo).resolve()) if raw_repo else ""
+        if raw_repo:
+            if _resolve_cache is not None:
+                trepo = _resolve_cache.get(raw_repo)
+                if trepo is None:
+                    trepo = str(Path(raw_repo).resolve())
+                    _resolve_cache[raw_repo] = trepo
+            else:
+                trepo = str(Path(raw_repo).resolve())
+        else:
+            trepo = ""
         tproj = str(task.get("project") or "").lower()
         if reg_list:
-            def _paths_of(val: Any) -> tuple[str, ...]:
-                if isinstance(val, (tuple, list)):
-                    return tuple(str(x) for x in val if x)
-                return (str(val),) if val else ()
-
-            exact = [r for r in reg_list if trepo and any(trepo == fp for fp in _paths_of(r[2]))]
-            nested = [
-                r for r in reg_list
-                if trepo and any(trepo.startswith(fp + "/") or trepo.startswith(fp + os.sep) for fp in _paths_of(r[2]))
-            ]
-            named = [r for r in reg_list if r[3] and r[3] == tproj]
-            hit = (exact or nested or named or [None])[0]
-            if hit is not None:
-                return hit[1]
+            nested_hit = None
+            named_hit = None
+            for r in reg_list:
+                if trepo:
+                    paths_val = r[2]
+                    if isinstance(paths_val, tuple):
+                        fps = paths_val
+                    elif isinstance(paths_val, list):
+                        fps = tuple(str(x) for x in paths_val if x)
+                    else:
+                        fps = (str(paths_val),) if paths_val else ()
+                    for fp in fps:
+                        if trepo == fp:
+                            return r[1]
+                        if nested_hit is None and (trepo.startswith(fp + "/") or trepo.startswith(fp + os.sep)):
+                            nested_hit = r[1]
+                if named_hit is None and r[3] and r[3] == tproj:
+                    named_hit = r[1]
+            if nested_hit is not None:
+                return nested_hit
+            if named_hit is not None:
+                return named_hit
         if raw_repo:
             return project_slug(raw_repo)
         if tproj:
@@ -1380,19 +1891,21 @@ class FileStore:
                 return registration_slug(self.registration(p_res.name), p_res.name)
         except OSError:
             pass
-        reg_list = self._reg_folder_index()
-        if reg_list:
-            def _paths_of(val: Any) -> tuple[str, ...]:
-                if isinstance(val, (tuple, list)):
-                    return tuple(str(x) for x in val if x)
-                return (str(val),) if val else ()
-
-            for _stem, rslug, fp_val, _pname in reg_list:
-                if any(resolved == fp for fp in _paths_of(fp_val)):
-                    return rslug
-            for _stem, rslug, fp_val, _pname in reg_list:
-                if any(resolved.startswith(fp + "/") or resolved.startswith(fp + os.sep) for fp in _paths_of(fp_val)):
-                    return rslug
+        exact_archived = ""
+        nested_hits: list[tuple[bool, int, str]] = []
+        for _stem, rslug, archived, fps, _rec in self._reg_folder_index_full():
+            for fp in fps:
+                if resolved == fp:
+                    if not archived:
+                        return rslug
+                    if not exact_archived:
+                        exact_archived = rslug
+                elif resolved.startswith(fp + "/") or resolved.startswith(fp + os.sep):
+                    nested_hits.append((archived, -len(fp), rslug))
+        if exact_archived:
+            return exact_archived
+        if nested_hits:
+            return min(nested_hits)[2]
         return project_slug(raw)
 
     @staticmethod
@@ -1835,10 +2348,6 @@ class FileStore:
         """projects/<slug>/docs/research: the project's own home for reports (complete, private)."""
         return self._subdirs(self._context_root_dir(slug, "docs"), DOCS_RESEARCH)
 
-    def _published_research_dir(self, slug: str) -> Path | None:
-        """<repo>/docs/research: redacted copies published with the repository. They never stand in for the
-        local originals: the Library marks an original that has one, and lists one that has no original."""
-        return self._subdirs(self._repo_dir(slug), DOCS_FOLDER, DOCS_RESEARCH)
 
     def _evidence_reports(
         self, slug: str, *, include_repo: bool = True
@@ -2171,170 +2680,6 @@ class FileStore:
             rows.append(row)
         return rows
 
-    def _instruction_paths(self, repo: Path) -> list[tuple[str, ...]]:
-        found = [tuple(p.split("/")) for p in INSTRUCTION_FILES]
-        rules = self._subdirs(repo, *INSTRUCTION_RULES)
-        if rules is not None:
-            try:
-                with os.scandir(rules) as it:
-                    names = sorted(e.name for e in it if e.name.endswith(".md") and not e.name.startswith("."))
-            except OSError:
-                names = []
-            found += [(*INSTRUCTION_RULES, n) for n in names]
-        return found
-
-    def _instruction_items(self, slug: str) -> list[dict]:
-        repo = self._repo_dir(slug)
-        rows: list[dict] = []
-        if repo is None:
-            return rows
-        for parts in self._instruction_paths(repo):
-            try:
-                file, st = self._walk_file(repo, parts, "/".join(parts))
-            except (FileNotFoundError, DamagedFileError, UnreadableFileError):
-                continue
-            row = self._file_row("instructions", parts, st)
-            row.update(version=_version_of(st), writable=False)
-            meta = _read_doc_meta(file) if st.st_size <= DOCUMENT_MAX else {}
-            if meta.get("title"):
-                row["title"] = meta["title"]
-            rows.append(row)
-        return rows
-
-    def _repo_docs_config(self, slug: str) -> dict:
-        """Per-project repo_docs settings from projects/<slug>/library.json."""
-        raw = self.library_state(slug).get("repo_docs")
-        if not isinstance(raw, dict):
-            return {"enabled": True, "include": [], "exclude": [], "custom": False}
-        enabled = raw.get("enabled") if isinstance(raw.get("enabled"), bool) else True
-        return {
-            "enabled": enabled,
-            "include": _clean_repo_rel_list(raw.get("include")),
-            "exclude": _clean_repo_rel_list(raw.get("exclude")),
-            "custom": bool(raw),
-        }
-
-    def _repo_docs_entries(self, repo: Path, cfg: dict) -> tuple[list[tuple[str, bool]], set[str]]:
-        """Stage 1: resolve scan entries as (rel, is_file) plus the set of explicitly included files."""
-        if not cfg["enabled"]:
-            return [], set()
-        entries: list[tuple[str, bool]] = []
-        explicit_files: set[str] = set()
-        if cfg["include"]:
-            for rel in cfg["include"]:
-                parts = tuple(rel.split("/"))
-                cur = repo
-                ok = True
-                st = None
-                for i, part in enumerate(parts):
-                    cur = cur / part
-                    try:
-                        st = os.lstat(cur)
-                    except OSError:
-                        ok = False
-                        break
-                    if stat.S_ISLNK(st.st_mode):
-                        ok = False
-                        break
-                    if i < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
-                        ok = False
-                        break
-                if not ok or st is None:
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    entries.append((rel, False))
-                elif stat.S_ISREG(st.st_mode):
-                    entries.append((rel, True))
-                    explicit_files.add(rel)
-            return entries, explicit_files
-
-        if self._safe_subdir(repo, "docs") is not None:
-            entries.append(("docs", False))
-        elif self._safe_subdir(repo, "doc") is not None:
-            entries.append(("doc", False))
-        for d in REPO_DOCS_DEFAULT_ROOT_DIRS:
-            if self._safe_subdir(repo, d) is not None:
-                entries.append((d, False))
-        try:
-            with os.scandir(repo) as it:
-                names = sorted(e.name for e in it if e.name.lower() in REPO_DOCS_DEFAULT_ROOT_FILES)
-        except OSError:
-            names = []
-        for name in names:
-            try:
-                st = os.lstat(repo / name)
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-                entries.append((name, True))
-        return entries, explicit_files
-
-    @staticmethod
-    def _repo_docs_match_entry(
-        parts: tuple[str, ...],
-        entries: list[tuple[str, bool]],
-        explicit_files: set[str],
-        excludes: list[str],
-    ) -> tuple[int, int] | None:
-        """Stage 3 & tier classification: return (tier, entry_len) if `parts` passes all repo_docs filters, else None."""
-        if not parts:
-            return None
-        rel = "/".join(parts)
-        for ex in excludes:
-            if rel == ex or rel.startswith(ex + "/"):
-                return None
-        # Cross-root deduplication: research and instructions already own these.
-        if len(parts) >= 2 and parts[0].lower() == "docs" and parts[1].lower() == "research":
-            return None
-        if parts[0].lower() == "evidence":
-            return None
-        if rel in INSTRUCTION_FILES:
-            return None
-        # Reject hidden / framework segments and blacklisted directories.
-        if any(seg.startswith((".", "_")) for seg in parts):
-            return None
-        if any(seg.lower() in REPO_DOCS_SKIP_DIRS for seg in parts[:-1]):
-            return None
-        is_explicit = rel in explicit_files
-        ext = Path(parts[-1]).suffix.lower()
-        if is_explicit:
-            if ext not in TEXT_EXTENSIONS and ext not in REPO_DOC_EXTENSIONS:
-                return None
-        else:
-            if ext not in REPO_DOC_EXTENSIONS:
-                return None
-            if parts[-1].lower() in REPO_DOCS_SKIP_FILES:
-                return None
-        # Match against active entries and enforce depth cap relative to the entry directory.
-        matched_entry_len: int | None = None
-        for entry_rel, is_file in entries:
-            if is_file:
-                if rel == entry_rel:
-                    matched_entry_len = 0
-                    break
-            else:
-                e_parts = tuple(entry_rel.split("/"))
-                if len(parts) > len(e_parts) and parts[:len(e_parts)] == e_parts:
-                    rel_depth = len(parts) - len(e_parts)
-                    if rel_depth <= REPO_DOCS_DEPTH:
-                        matched_entry_len = len(e_parts)
-                        break
-        if matched_entry_len is None:
-            return None
-        # Tier 0: explicit single file from library.json
-        # Tier 1: design/specs/adr/rfcs/architecture path segment or root ARCHITECTURE.md / DESIGN.md
-        # Tier 2: direct child of a scanned entry directory
-        # Tier 3: everything else
-        if is_explicit:
-            tier = 0
-        elif (any(seg.lower() in REPO_DOCS_DESIGN_SEGMENTS for seg in parts[:-1])
-              or (len(parts) == 1 and parts[0].lower() in REPO_DOCS_DEFAULT_ROOT_FILES)):
-            tier = 1
-        elif matched_entry_len > 0 and len(parts) == matched_entry_len + 1:
-            tier = 2
-        else:
-            tier = 3
-        return tier, matched_entry_len
 
     @staticmethod
     def _is_git_repo(repo: Path) -> bool:
@@ -2349,61 +2694,6 @@ class FileStore:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _repo_docs_enumerate(self, repo: Path, entries: list[tuple[str, bool]]) -> list[tuple[str, ...]]:
-        """Stage 2: enumerate candidate paths via `git ls-files` (falling back to safe tree walk outside Git)."""
-        if not entries:
-            return []
-        entry_args = [rel for rel, _ in entries]
-        try:
-            proc = subprocess.run(
-                ["git", "--literal-pathspecs", "-C", str(repo), "ls-files", "-z", "--", *entry_args],
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=10,
-            )
-        except (OSError, subprocess.SubprocessError):
-            proc = None
-        if proc is not None and proc.returncode == 0:
-            found: list[tuple[str, ...]] = []
-            seen: set[str] = set()
-            for chunk in proc.stdout.split(b"\x00"):
-                if not chunk:
-                    continue
-                try:
-                    rel = chunk.decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
-                if rel.startswith("./"):
-                    rel = rel[2:]
-                rel = rel.lstrip("/")
-                if not rel or rel in seen:
-                    continue
-                seen.add(rel)
-                try:
-                    found.append(_split_rel(rel))
-                except ValueError:
-                    continue
-            return found
-        # Non-Git fallback: safe directory traversal skipping symlinks and dotfiles.
-        found = []
-        seen = set()
-        for entry_rel, is_file in entries:
-            e_parts = tuple(entry_rel.split("/"))
-            if is_file:
-                if entry_rel not in seen:
-                    seen.add(entry_rel)
-                    found.append(e_parts)
-                continue
-            sub = self._subdirs(repo, *e_parts)
-            if sub is None:
-                continue
-            for rel_parts, _st, _file in self._scan_tree(sub, max_depth=REPO_DOCS_DEPTH, files_only=True):
-                full_parts = (*e_parts, *rel_parts)
-                full_rel = "/".join(full_parts)
-                if full_rel not in seen:
-                    seen.add(full_rel)
-                    found.append(full_parts)
-        return found
 
     def repo_docs_settings(self, slug: str) -> dict:
         """Repository doc scanning has been removed from Library (`deprecated: True`, always disabled)."""
@@ -2419,78 +2709,6 @@ class FileStore:
             "entries": [],
         }
 
-    def _repo_docs_items(self, slug: str) -> tuple[list[dict], dict]:
-        """Discover, filter, bucket, and annotate repository documentation under root `repo_docs`."""
-        repo = self._repo_dir(slug)
-        meta_out = {"truncated": False, "total": 0}
-        if repo is None:
-            return [], meta_out
-        cfg = self._repo_docs_config(slug)
-        entries, explicit_files = self._repo_docs_entries(repo, cfg)
-        if not entries:
-            return [], meta_out
-        raw_candidates = self._repo_docs_enumerate(repo, entries)
-        filtered: list[tuple[int, str, tuple[str, ...], os.stat_result, Path, int]] = []
-        for parts in raw_candidates:
-            matched = self._repo_docs_match_entry(parts, entries, explicit_files, cfg["exclude"])
-            if matched is None:
-                continue
-            tier, entry_len = matched
-            rel = "/".join(parts)
-            try:
-                file, st = self._walk_file(repo, parts, rel)
-            except (FileNotFoundError, DamagedFileError, UnreadableFileError):
-                continue
-            filtered.append((tier, rel.lower(), parts, st, file, entry_len))
-        filtered.sort(key=lambda item: (item[0], item[1]))
-        total = len(filtered)
-        truncated = total > REPO_DOCS_MAX
-        kept = filtered[:REPO_DOCS_MAX]
-        meta_out = {"truncated": truncated, "total": total}
-        if not kept:
-            return [], meta_out
-
-        tasks = self.tasks(slug)
-        by_id = {t.get("id"): t for t in tasks if t.get("id")}
-        folder_rows: dict[tuple[str, ...], dict] = {}
-        file_rows: list[dict] = []
-        for _tier, _key, parts, st, file, entry_len in kept:
-            # Emit folder rows for subdirectories inside each scanned entry (e.g. `docs/design`).
-            if entry_len > 0 and len(parts) > entry_len + 1:
-                for depth in range(entry_len + 1, len(parts)):
-                    fparts = parts[:depth]
-                    if fparts not in folder_rows:
-                        try:
-                            fst = os.lstat(repo.joinpath(*fparts))
-                        except OSError:
-                            fst = st
-                        frow = self._file_row("repo_docs", fparts, fst)
-                        frow["kind"] = "folder"
-                        frow["size"] = 0
-                        frow["writable"] = False
-                        folder_rows[fparts] = frow
-            row = self._file_row("repo_docs", parts, st)
-            row.update(version=_version_of(st), writable=False)
-            ext = Path(parts[-1]).suffix.lower()
-            if ext in (".md", ".markdown", ".mdx") and st.st_size <= DOCUMENT_MAX:
-                meta = _read_doc_meta(file)
-                if meta.get("title"):
-                    row["title"] = meta["title"]
-                if meta.get("summary"):
-                    row["summary"] = meta["summary"]
-                task = meta.get("task") if meta.get("task") in by_id else ""
-                if not task:
-                    stem = Path(parts[-1]).stem
-                    if len(stem) >= 3 and stem.lower() not in GENERIC_DOC_STEMS:
-                        task = self._task_for_topic(slug, stem, tasks)
-                if task:
-                    row["task"] = task
-                    title = (by_id.get(task) or {}).get("title")
-                    if title:
-                        row["task_title"] = str(title)
-            file_rows.append(row)
-        rows = [folder_rows[k] for k in sorted(folder_rows)] + file_rows
-        return rows, meta_out
 
     def _docs_items(self, slug: str) -> list[dict]:
         rows: list[dict] = []
@@ -3120,3 +3338,92 @@ def _has_event_after(f, start: int, whole_end: int) -> bool:
             at = line_end
             pos = nl + 1
     return False
+
+
+_QUICK_ID_SAFE_RE = re.compile(r"^q-[a-z0-9][a-z0-9-]{2,60}$")
+
+
+def update_quick_prompt_receipt(
+    home: Any,
+    quick_id: str,
+    *,
+    msg_id: str = "",
+    delivery_id: str = "",
+    terminal: str = "",
+    status: str,
+    error: str = "",
+    blocked_reason: str = "",
+    now_ms: int = 0,
+) -> dict[str, Any] | None:
+    """Atomically persist a delivery receipt (`delivered` / `failed`) onto a prompt in `quick/<id>/prompts.jsonl`."""
+    qid = str(quick_id or "").strip()
+    if not qid or not _QUICK_ID_SAFE_RE.match(qid):
+        return None
+    qf = home.quick_session(qid) if hasattr(home, "quick_session") else None
+    if qf is None or not qf.root.is_dir():
+        return None
+    clean_did = str(delivery_id or "").strip()
+    clean_mid = str(msg_id or "").strip()
+    clean_term = str(terminal or "").strip()
+    clean_status = str(status or "").strip()
+    if not clean_status:
+        return None
+    with file_lock(qf.session_lock):
+        if not qf.prompts.is_file():
+            return None
+        try:
+            text = qf.prompts.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        rows: list[dict[str, Any]] = []
+        for line in text.split("\n"):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+        if not rows:
+            return None
+        target_idx: int | None = None
+        if clean_did:
+            for idx in range(len(rows) - 1, -1, -1):
+                if str(rows[idx].get("delivery_id") or "").strip() == clean_did:
+                    target_idx = idx
+                    break
+        if target_idx is None and clean_mid:
+            for idx in range(len(rows) - 1, -1, -1):
+                if str(rows[idx].get("msg_id") or "").strip() == clean_mid:
+                    target_idx = idx
+                    break
+        if target_idx is None and clean_term:
+            for idx in range(len(rows) - 1, -1, -1):
+                if (
+                    str(rows[idx].get("terminal") or "").strip() == clean_term
+                    and str(rows[idx].get("delivery_status") or "").strip() in ("", "queued", "started")
+                ):
+                    target_idx = idx
+                    break
+        if target_idx is None:
+            return None
+        row = rows[target_idx]
+        row["delivery_status"] = clean_status
+        if now_ms > 0:
+            row["delivery_updated_ms"] = int(now_ms)
+        if clean_status == "delivered":
+            row.pop("delivery_error", None)
+            row.pop("error", None)
+            row.pop("blocked_reason", None)
+            if now_ms > 0:
+                row["delivered_ms"] = int(now_ms)
+        elif clean_status == "failed":
+            clean_err = str(error or "delivery failed").strip()
+            row["delivery_error"] = clean_err
+            row["error"] = clean_err
+            if blocked_reason:
+                row["blocked_reason"] = str(blocked_reason)
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
+        write_atomic(qf.prompts, payload, replace_fn=replace_task_file)
+        return dict(row)

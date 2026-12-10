@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Iterable, Iterator
@@ -21,14 +22,19 @@ from ..memory.candidates import MemoryCandidates, candidate_names_of
 from ..messaging.address import Endpoint, is_remote_endpoint, parse_legacy_endpoint, record_endpoint
 from ..messaging.transports.remote_hc import RemoteHcTransport
 from ..messaging.transports.self_hosted import SelfHostedPullTransport
+from ..project.conversation import Conversation
 from ..project.project import in_scope
 from ..store import valid_task_id
+from ..terminals.hc import is_shell_terminal, terminal_has_active_report, terminal_record_status
 from .research import collect_research_for, retire_dirty_for
 from .sessions import _worker_caller, _worker_raw_task
 
 
 # Scoped only to legacy `with ending(...):` -> `end_terminal`/`end_worker` calls during Stages 1-5.
 _LEGACY_ENDING: contextvars.ContextVar[tuple[str, str]] = contextvars.ContextVar("_legacy_ending", default=("", ""))
+
+DEFAULT_FINISHED_WORKER_IDLE_TTL_MINUTES = 30
+_PROTECTED_TERMINAL_ROLES = frozenset({"pm", "quick", "helper", "advisor"})
 
 
 @dataclass(frozen=True)
@@ -146,6 +152,302 @@ def workers_cfg_for(ctx: Context) -> dict[str, Any]:
 
 def idle_minutes_for(ctx: Context) -> int:
     return int(workers_cfg_for(ctx).get("idle_minutes") or 30)
+
+
+def finished_worker_idle_ttl_minutes_for(ctx: Context) -> float:
+    """Idle TTL in minutes before a finished (`CLOSED`) task's worker terminal is auto-reaped (default 30; <=0 disables)."""
+    raw_cfg = ctx.config.read() if ctx.config is not None else {}
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+    wcfg = cfg.get("workers") if isinstance(cfg.get("workers"), dict) else {}
+    if "finished_worker_idle_ttl_minutes" in wcfg:
+        raw = wcfg.get("finished_worker_idle_ttl_minutes")
+    elif "finished_worker_idle_ttl_minutes" in cfg:
+        raw = cfg.get("finished_worker_idle_ttl_minutes")
+    else:
+        return float(DEFAULT_FINISHED_WORKER_IDLE_TTL_MINUTES)
+    if raw is None:
+        return float(DEFAULT_FINISHED_WORKER_IDLE_TTL_MINUTES)
+    if isinstance(raw, bool):
+        return 0.0 if raw is False else float(DEFAULT_FINISHED_WORKER_IDLE_TTL_MINUTES)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_FINISHED_WORKER_IDLE_TTL_MINUTES)
+    if math.isnan(val) or math.isinf(val):
+        return float(DEFAULT_FINISHED_WORKER_IDLE_TTL_MINUTES)
+    return 0.0 if val <= 0 else val
+
+
+def _opt_pos_ms(val: Any) -> int | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        n = int(val)
+        return n if n > 0 else None
+    return None
+
+
+def _pm_terminal_addresses(ctx: Context) -> set[str]:
+    """Local hc terminal addresses referenced by any PM registration (fail-closed protection for PM seats)."""
+    terms: set[str] = set()
+    if ctx.store is None:
+        return terms
+    for reg in ctx.store.registrations():
+        if not isinstance(reg, dict):
+            continue
+        for raw_val in (reg.get("terminal"), reg.get("pane")):
+            val = str(raw_val or "").strip()
+            if val.startswith("hc:"):
+                val = val[3:]
+            if val and "/" not in val:
+                terms.add(val)
+        ep = record_endpoint(reg)
+        if ep is not None and not is_remote_endpoint(ep) and ep.hc_target and "/" not in ep.hc_target:
+            terms.add(ep.hc_target)
+    return terms
+
+
+def _finished_reap_candidate(ctx: Context, task: Any) -> tuple[str, str] | None:
+    """Return `(task_id, term)` if `task` is a closed, PM-started task bound to a local hc terminal, else None."""
+    raw = _worker_raw_task(task)
+    if not isinstance(raw, dict):
+        return None
+    tid = str(raw.get("id") or "").strip()
+    if not tid or not valid_task_id(tid):
+        return None
+    if raw.get("status") not in CLOSED:
+        return None
+    if not started_by_pm(raw):
+        return None
+    if raw.get("machine"):
+        return None
+    ep = record_endpoint(raw)
+    if is_remote_endpoint(ep):
+        return None
+    term = hc_terminal_of(raw)
+    pane = str(raw.get("pane") or "").strip()
+    if not term or "/" in term or not pane.startswith("hc:") or pane[3:] != term:
+        return None
+    if f"hc:{term}" == ctx.pane:
+        return None
+    return tid, term
+
+
+def reap_finished_workers_for(
+    ctx: Context,
+    project: str | Path | None = None,
+    *,
+    candidates: Iterable[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-reap idle local worker terminals bound to finished (`CLOSED`) tasks past `finished_worker_idle_ttl_minutes`.
+
+    Fail-closed: never touches PM seats, non-closed tasks (`in_progress`, `review`, `blocked`, `paused`, `proposed`),
+    self-registered user sessions, remote terminals, terminals without verified `labels.task == task_id` ownership,
+    terminals with an active child review or active non-advisor helper, working/blocked/unknown-status live terminals,
+    or terminals with active background child work. After ending a terminal, clears stale pane references on the task
+    and records a lightweight task log entry plus a non-waking project event (`wake=False`).
+    """
+    ttl_minutes = finished_worker_idle_ttl_minutes_for(ctx)
+    if ttl_minutes <= 0:
+        return []
+    if ctx.hc is None or ctx.store is None:
+        return []
+
+    ledger = Ledger(ctx)
+    if candidates is None:
+        pool: list[Any] = (
+            [t.raw for t in ledger.project_tasks(project, readonly=True)]
+            if project
+            else ledger.raw_tasks(readonly=True)
+        )
+    else:
+        pool = list(candidates)
+
+    pre_candidates: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for task in pool:
+        hit = _finished_reap_candidate(ctx, task)
+        if hit is None or hit in seen_pairs:
+            continue
+        seen_pairs.add(hit)
+        pre_candidates.append(hit)
+
+    # Zero-cost fast path when no finished task still holds a local hc pane.
+    if not pre_candidates:
+        return []
+
+    pm_terms = _pm_terminal_addresses(ctx)
+    all_tasks = ledger.raw_tasks(readonly=True)
+    # Pre-index tasks by hc terminal and active review parents once: O(N + C) instead of O(C * N).
+    tasks_by_term: dict[str, list[dict[str, Any]]] = {}
+    active_review_parents: set[str] = set()
+    for t in all_tasks:
+        if type(t) is not dict:
+            continue
+        t_term = hc_terminal_of(t)
+        if t_term:
+            tasks_by_term.setdefault(t_term, []).append(t)
+        pane_s = t.get("pane")
+        if type(pane_s) is str and pane_s.startswith("hc:"):
+            p_term = pane_s[3:]
+            if p_term and p_term != t_term:
+                tasks_by_term.setdefault(p_term, []).append(t)
+        rev_of = t.get("review_of")
+        if rev_of and t.get("status") not in CLOSED and t.get("status") != "proposed" and not t.get("retired"):
+            active_review_parents.add(str(rev_of))
+
+    ttl_ms = int(ttl_minutes * 60_000)
+    reaped_terms: set[str] = set()
+    reaped: list[dict[str, Any]] = []
+
+    for tid, term in pre_candidates:
+        if term in reaped_terms or term in pm_terms:
+            continue
+
+        fresh = ctx.store.task(tid)
+        if _finished_reap_candidate(ctx, fresh) != (tid, term):
+            continue
+        assert isinstance(fresh, dict)
+
+        term_tasks = tasks_by_term.get(term, ())
+        if any(t.get("status") not in CLOSED for t in term_tasks):
+            continue
+        if tid in active_review_parents:
+            continue
+        if any(str(t.get("id") or "") in active_review_parents for t in term_tasks):
+            continue
+
+        if any(
+            isinstance(h, dict) and h.get("status") == "running" and h.get("mode") != "advisor"
+            for h in (fresh.get("helpers") or ())
+        ):
+            continue
+
+        info = ctx.hc.get_raw(term, errors=True)
+        if not isinstance(info, dict) or info.get("error"):
+            continue
+        addr = str(info.get("address") or "").strip()
+        if addr and addr != term:
+            continue
+
+        labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+        if (
+            labels.get("pm")
+            or labels.get("quick")
+            or labels.get("helper")
+            or str(labels.get("dudu.role") or "").strip().lower() in _PROTECTED_TERMINAL_ROLES
+            or str(labels.get("task") or "").strip() != tid
+        ):
+            continue
+
+        now_ms = int(float(ctx.clock.time()) * 1000)
+        term_state = str(info.get("state") or "").strip().lower()
+        if term_state not in ("live", "exited", "finished", "ended", "dead"):
+            continue
+        is_live = term_state == "live"
+        if is_live:
+            agent_state, _ = terminal_record_status(info)
+            if agent_state in ("idle", "done"):
+                pass
+            elif agent_state == "" and (
+                (info.get("reported") and not terminal_has_active_report(info))
+                or is_shell_terminal(info)
+            ):
+                pass
+            else:
+                continue
+            since_ms = _opt_pos_ms(info.get("status_ms")) or _opt_pos_ms(info.get("created_ms"))
+        else:
+            since_ms = (
+                _opt_pos_ms(info.get("finished_ms"))
+                or _opt_pos_ms(info.get("status_ms"))
+                or _opt_pos_ms(info.get("created_ms"))
+            )
+
+        if since_ms is None or (now_ms - since_ms) < ttl_ms:
+            continue
+
+        if is_live and ctx.procs is not None and ctx.procs.background_work(info):
+            continue
+
+        # Re-read the task right before closing to guard against concurrent re-open/reattach/helper start.
+        latest = ctx.store.task(tid)
+        if _finished_reap_candidate(ctx, latest) != (tid, term):
+            continue
+        assert isinstance(latest, dict)
+        if any(
+            isinstance(h, dict) and h.get("status") == "running" and h.get("mode") != "advisor"
+            for h in (latest.get("helpers") or ())
+        ):
+            continue
+        status = str(latest.get("status") or "")
+
+        pane = f"hc:{term}"
+        mark_closed_for(ctx, pane, tid, why="auto-reap")
+        if is_live:
+            if ctx.hc.kill(term) is None:
+                continue
+        ctx.hc.remove(term)
+        reaped_terms.add(term)
+
+        idle_min = max(0, int((now_ms - since_ms) // 60_000))
+        ttl_label = f"{int(ttl_minutes)}" if float(ttl_minutes).is_integer() else f"{ttl_minutes:g}"
+        msg = ctx.config.tr(
+            f"auto-reaped idle worker terminal {pane} (status={status}, idle={idle_min}m >= ttl={ttl_label}m)",
+            f"自动回收已完工闲置 worker 终端 {pane}（status={status}，空闲 {idle_min}m >= TTL {ttl_label}m）",
+        )
+
+        def _cleanup_pane(cur: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not isinstance(cur, dict) or cur.get("status") not in CLOSED:
+                return None
+            if (cur.get("pane") or "") != pane and hc_terminal_of(cur) != term:
+                return None
+            cur["closed"] = {"pane": pane, "at": ctx.clock.now(), "why": "auto-reap"}
+            cur["pane"] = ""
+            cur["workspace"] = ""
+            cur.pop("worker_pane", None)
+            ep_raw = cur.get("endpoint")
+            if (
+                isinstance(ep_raw, dict)
+                and ep_raw.get("runtime") == "hc"
+                and not ep_raw.get("machine")
+                and ep_raw.get("terminal") == term
+            ):
+                cur.pop("endpoint", None)
+            log = cur.get("log")
+            if not isinstance(log, list):
+                log = []
+                cur["log"] = log
+            log.append({"at": ctx.clock.now(), "by": "auto-reap", "text": msg})
+            return cur
+
+        with contextlib.suppress(Exception):
+            ctx.store.change_task(tid, _cleanup_pane)
+
+        t_repo = str(latest.get("repo") or "")
+        t_slug = ctx.store.task_project_slug(latest)
+        if t_repo or t_slug:
+            with contextlib.suppress(Exception):
+                Conversation(ctx, t_repo, slug=t_slug or None).record(
+                    "event",
+                    by="auto-reap",
+                    source="auto-reap",
+                    task=tid,
+                    terminal=term,
+                    status=status,
+                    idle_minutes=idle_min,
+                    ttl_minutes=ttl_minutes,
+                    wake=False,
+                    text=msg,
+                )
+
+        reaped.append({
+            "task": tid,
+            "terminal": term,
+            "status": status,
+            "idle_minutes": idle_min,
+            "ttl_minutes": ttl_minutes,
+        })
+
+    return reaped
 
 
 def active_review_of_for(
@@ -499,10 +801,6 @@ def live_worker(task: Any) -> str:
     return live_worker_for(Context.from_env(), task)
 
 
-def owned_terminal(task: Any) -> dict[str, Any] | None:
-    return owned_terminal_for(Context.from_env(), task)
-
-
 def close_later(
     term: str,
     task_id: str,
@@ -516,10 +814,6 @@ def close_later(
 
 
 _DEFAULT_CLOSE_LATER = close_later
-
-
-def workers_cfg() -> dict[str, Any]:
-    return workers_cfg_for(Context.from_env())
 
 
 def idle_minutes() -> int:
@@ -538,10 +832,6 @@ def close_reported(task: Any) -> str:
     return close_reported_for(Context.from_env(), task)
 
 
-def project_workers(repo: str | Path, tasks: list[dict[str, Any]] | None = None) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
-    return project_workers_for(Context.from_env(), repo, tasks=tasks)
-
-
 @contextlib.contextmanager
 def ending(why: str, task: str = "") -> Iterator[None]:
     prev_why, prev_task = _LEGACY_ENDING.get()
@@ -550,11 +840,6 @@ def ending(why: str, task: str = "") -> Iterator[None]:
         yield
     finally:
         _LEGACY_ENDING.reset(tok)
-
-
-def mark_closed(pane: str, task_id: str) -> None:
-    why, _ = _LEGACY_ENDING.get()
-    mark_closed_for(Context.from_env(), pane, task_id, why=why)
 
 
 def end_terminal(term: str) -> bool:

@@ -873,10 +873,10 @@ class Events(unittest.TestCase):
         self.update(task, status="review", note="done while the PM rotated")
         self.register(pane="hc:t8", terminal="t8", previous={"pane": "hc:t7", "terminal": "t7"})
         next_path = self.ctx().home.project_for(self.repo).ensure() / "next-session.json"
-        next_path.write_text(json.dumps({"at": self.clock.now()}))
-        self.hc.terms["t8"] = [{"state": "live", "status": {"state": "idle"}, "turn": 0},     # swap queued in next-session.json
-                               {"state": "live", "status": {"state": "working"}, "turn": 0},  # new session starting
-                               {"state": "live", "status": {"state": "idle"}, "turn": 1},     # ready to deliver
+        next_path.write_text(json.dumps({"created_ts": self.clock.time()}))
+        self.hc.terms["t8"] = [{"state": "live", "labels": {"pm": self.name}, "status": {"state": "idle"}, "turn": 0},     # swap queued in next-session.json
+                               {"state": "live", "labels": {"pm": self.name}, "status": {"state": "working"}, "turn": 0},  # new session starting
+                               {"state": "live", "labels": {"pm": self.name}, "status": {"state": "idle"}, "turn": 1},     # ready to deliver
                                {"state": "finished"}]
         left: list[int] = []
         self.hc.send_reply = lambda args: left.append(len(self.hc.terms["t8"])) or {"started": True}
@@ -905,7 +905,7 @@ class Events(unittest.TestCase):
             return {"started": True}
 
         self.hc.send_reply = send
-        self.hc.terms["t8"] = [{"state": "live", "status": {"state": "idle"}, "turn": 2}, {"state": "finished"}]
+        self.hc.terms["t8"] = [{"state": "live", "labels": {"pm": self.name}, "status": {"state": "idle"}, "turn": 2}, {"state": "finished"}]
         self.deliver("idle")
         self.assertEqual([c[1] for c in self.sends()], ["t7", "t8"])
         self.assertEqual(self.delivered_offset(), self.size())
@@ -927,7 +927,7 @@ class Events(unittest.TestCase):
     def test_a_new_desktop_pm_starts_its_mark_at_the_end_of_the_log_and_its_deliverer(self):
         self.update(self.task("a"), status="review", note="from before this PM")
         self.ctx().home.registration(project_slug(self.repo)).unlink()
-        self.hc.terms["t9"] = {"state": "live", "labels": {}, "status": {"state": "idle"}}
+        self.hc.terms["t9"] = {"state": "live", "labels": {}, "status": {"state": "idle"}, "argv": ["sh"]}
         with contextlib.redirect_stdout(io.StringIO()):
             manager_cmds.cmd_claim(argparse.Namespace(repo=self.repo, pane="hc:t9", kind="claude"), ctx=self.ctx())
         self.assertEqual(self.delivered_offset(), self.size())
@@ -1651,6 +1651,21 @@ class PMNotifications(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             events_cmds.cmd_watch(args, ctx=ctx)
         self.assertEqual(out.getvalue(), "watch timeout\n")
+
+    def test_urgent_subscription_follows_only_the_current_transcript(self):
+        first = self.root / "session-a" / "transcript.jsonl"
+        second = self.root / "session-b" / "transcript.jsonl"
+        for path in (first, second):
+            path.parent.mkdir()
+            path.touch()
+        with term_events_mod.ChangeWaiter([self.root]) as waiter:
+            waiter.set_urgent_files([first])
+            waiter.set_urgent_files([second])
+            waiter.wait_urgent(0)  # reconcile the change of binding
+            first.write_text("retired")
+            self.assertFalse(waiter.urgent.wait(.05))
+            second.write_text("active")
+            self.assertTrue(waiter.urgent.wait(3))
 
     def test_wait_follows_a_replaced_worker_terminal(self):
         calls: list[list[str]] = []

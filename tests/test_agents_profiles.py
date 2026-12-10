@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -53,6 +54,7 @@ from pmlib.manager import launch as launch_mod  # noqa: E402
 from pmlib.manager.launch import claude_compact_settings, codex_pm_compact  # noqa: E402
 from pmlib.manager.rotate import build_fallback_spec  # noqa: E402
 from pmlib.project.project import pm_name  # noqa: E402
+from pmlib.review.review import Reviews  # noqa: E402
 from pmlib.terminals.hc import HcHost  # noqa: E402
 from pmlib.views import project as project_view, state as state_view  # noqa: E402
 from pmlib.workers import codex_pool as codex_pool_mod  # noqa: E402
@@ -156,6 +158,21 @@ class LaunchArgs(Policy):
         self.assertEqual(host.bin(), "/opt/hc/bin/hc")
         self.config({})
         self.assertEqual(host.bin(), "hc")
+
+    @unittest.skipIf(os.name == "nt", "POSIX per-user hc installation")
+    def test_hc_noninteractive_path_uses_user_install(self):
+        local_bin = self.base / ".local/bin"
+        local_bin.mkdir(parents=True)
+        stub = local_bin / "hc"
+        stub.write_text("""#!/bin/sh\necho '{"state":"live"}'\n""")
+        stub.chmod(0o755)
+        host = HcHost()
+        env = {"HOME": str(self.base), "PATH": str(self.base / "empty")}
+        self.assertEqual(host.call("get", "t11d", env=env), {"state": "live"})
+        self.assertEqual(host.bin({**env, "PATH": str(local_bin)}), "hc")
+        self.assertEqual(HcHost({"hc": "/chosen/hc"}).bin(env), "/chosen/hc")
+        stub.chmod(0o644)
+        self.assertEqual(host.bin(env), "hc")
 
 
 class Pool(Policy):
@@ -1041,7 +1058,7 @@ class PmStateAndCliTests(unittest.TestCase):
             "id": "proj-codex-here", "title": "Codex Here", "project": "proj", "repo": self.repo,
             "worktree": "", "in_place": str(in_place_dir),
             "status": "review", "created": "2026-11-16 10:50",
-            "worker": {"kind": "codex", "model": ""},
+            "worker": {"kind": "codex", "model": "", "started_at": "2026-11-28T10:17:10Z"},
         }))
         # Task 4: agy worker without recorded session -> discovered via AGY_DATA_DIR & read with tool pairing.
         agy_dir = self.tmp / "fake-agy"
@@ -1424,6 +1441,7 @@ class PmStateAndCliTests(unittest.TestCase):
         # AND does not fall back to stale taken-in.json. No herdr agent is the PM (find_pm finds none).
         self.hc.server_running = True
         self.hc.terminals["t1"] = {"state": "live", "labels": {}}
+        (mark_dir / "seat.json").write_text(json.dumps({"terminal": "t1", "agent_pid": 1, "foreground_host": True}))
         self.be("hc:other")
         with contextlib.redirect_stdout(io.StringIO()):
             manager_cmds.cmd_claim(argparse.Namespace(repo=self.repo, pane="hc:t1", kind="claude",
@@ -1444,13 +1462,12 @@ class PmStateAndCliTests(unittest.TestCase):
         spec = build_fallback_spec(self.repo, {"kind": "claude", "previous": json.loads(rec_path.read_text())["previous"]},
                                    "exited with code 1", ctx=self.ctx)
         self.assertTrue(spec["is_fallback"])
-        self.assertIn("--resume", spec["argv"])
-        self.assertIn(self.SID_PM, spec["argv"])
+        self.assertNotIn("--resume", spec["argv"])
+        self.assertEqual(spec["argv"][0], "claude")
         rolled = json.loads(rec_path.read_text())
         self.assertEqual(rolled["pane"], "hc:t1")
-        self.assertEqual(rolled["agent_session"]["id"], self.SID_PM)
-        self.assertNotIn("retired_sessions", rolled)
-        self.assertEqual(self.dash_state()["pms"][0]["context_tokens"], 64000)
+        self.assertIsNone(rolled["agent_session"])
+        self.assertIn(self.SID_PM, rolled["retired_sessions"])
 
 
 class CodexSessionsTests(unittest.TestCase):
@@ -1658,7 +1675,7 @@ class CodexSessionsTests(unittest.TestCase):
         old_sid = "01a22100-old0-7000-8000-000000000001"
         new_sid = "01a22100-new0-7000-8000-000000000002"
         pm_sid = "01a22100-pm00-7000-8000-000000000003"
-        task_id = "05-能效2.5-codex-here"
+        task_id = "任务-a.2"
 
         def write_cx(sid, cwd, user_text, mtime, *, ensure_ascii=True, big_meta=False):
             fp = day / f"rollout-2026-11-28T18-00-00-{sid}.jsonl"
@@ -1676,7 +1693,7 @@ class CodexSessionsTests(unittest.TestCase):
             os.utime(fp, (mtime, mtime))
             return fp
 
-        now = time.time()
+        now = datetime.datetime.fromisoformat("2026-11-28T10:00:00+00:00").timestamp()
         # Old retired rollout (before session_since and in prior_sessions)
         write_cx(old_sid, str(here_dir), f"pm.py update {task_id} --status review", now - 200, big_meta=True)
         # PM rollout in same dir (must be excluded by pm_session)
@@ -1717,6 +1734,207 @@ class CodexSessionsTests(unittest.TestCase):
         st = state_view.dash_state(ctx=ctx)
         self.assertEqual({t["id"]: t for t in st["tasks"]}[task_id]["context_tokens"], 19500)
         self.assertEqual(st["pms"][0]["context_tokens"], 19500)
+
+
+class CodexWorkerConversationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ctx = make_ctx(tmp.name, pane="hc:t1")
+        self.repo = str(Path(tmp.name) / "project-a")
+        self.task = {"id": "task-a", "repo": self.repo, "status": "in_progress", "pane": "hc:t1",
+                     "worker": {"kind": "codex", "started_at": self.ctx.clock.time()}}
+        self.ctx.hc.terminals["t1"] = {"labels": {"task": "task-a"}, "cwd": self.repo}
+        self.ctx.codex_sessions.mkdir(parents=True)
+
+    def rollout(self, sid, prompt, offset=0, *, developer="startup", activity_offset=None, dated=True, **meta):
+        stamp = self.ctx.clock.time() + offset
+        ts = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).isoformat()
+        rows = [
+            {"type": "session_meta", "timestamp": ts, "payload": {"id": sid, "cwd": self.repo, **meta}},
+            {"type": "response_item", "payload": {"type": "message", "role": "developer",
+                                                   "content": developer}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": prompt}},
+            {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": sid}},
+        ]
+        if not dated:
+            del rows[0]["timestamp"]
+        path = self.ctx.codex_sessions / f"rollout-{sid}.jsonl"
+        path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+        mtime = stamp if activity_offset is None else self.ctx.clock.time() + activity_offset
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def view(self):
+        Ledger(self.ctx).save(self.task)
+        self.ctx.out.clear()
+        project_view.cmd_project_session(argparse.Namespace(id=self.task["id"], before=None, after=None, limit=10), ctx=self.ctx)
+        return json.loads(self.ctx.out.stdout)
+
+    def test_task_id_in_opening_disambiguates_same_directory(self):
+        self.rollout("session-a", "Task ID: task-a")
+        self.rollout("session-b", "Task ID: task-a-review")
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+
+    def test_report_header_beats_quoted_id_and_newer_file(self):
+        self.rollout("session-a", "任务简报\n汇报（任务 #1 task-a）：")
+        self.rollout("session-b", "pm.py update task-a\nReporting (task #2 task-b):", activity_offset=10)
+        self.assertEqual(self.view()["id"], "session-a")
+
+    def test_registered_coordinator_and_claimed_worker_cannot_supply_task_transcript(self):
+        self.rollout("session-pm", "Task ID: task-a")
+        self.rollout("session-b", "Task ID: task-a")
+        self.ctx.store.change_registration("project-a", lambda _: {
+            "agent_session": {"kind": "codex", "id": "session-pm"}})
+        Ledger(self.ctx).save({**self.task, "id": "task-b", "session": {"kind": "codex", "id": "session-b"}})
+        with self.assertRaises(SystemExit):
+            self.view()
+
+    def test_unbound_task_rejects_quoted_commands_and_late_starts(self):
+        for prompt, offset in (("Example: pm.py update task-a --status review", 2),
+                               ("See pm.py update task-a", 86400),
+                               ("Task ID: task-a", 86400),
+                               ("pm.py update task-a --status review", 86400)):
+            with self.subTest(prompt=prompt, offset=offset):
+                path = self.rollout("session-b", prompt, offset)
+                with self.assertRaises(SystemExit):
+                    self.view()
+                self.assertIsNone(find_session_for(self.ctx, self.task))
+                path.unlink()
+
+    def test_legacy_escalation_before_registration_requires_exact_escalated_brief(self):
+        now = self.task["worker"].pop("started_at")
+        self.task.update(session_since=now, escalations=[{"at": self.ctx.clock.now()}])
+        prompt = "[from pm.py escalate] You take over task task-a (example)."
+        self.ctx.home.sent_dir.mkdir(parents=True, exist_ok=True)
+        (self.ctx.home.sent_dir / "task-a.escalated.md").write_text(prompt)
+        self.rollout("session-old", "Task ID: task-a", -7)
+        with self.assertRaises(SystemExit):
+            self.view()
+        self.rollout("session-a", prompt, -6)
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+
+    def test_exact_dispatched_brief_outranks_embedded_report_sections(self):
+        sent = Workers(self.ctx).keep_sent("task-a", "[Task: example]\nReporting (task task-b):")
+        self.rollout("session-a", sent.read_text(), 2)
+        self.rollout("session-b", "Reporting (task task-a):")
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+
+    def test_exact_review_brief_outranks_memory_command_examples(self):
+        parent = {**self.task, "title": "Example", "branch": "branch-a", "base": "main"}
+        self.task.update(id="task-a-review", review_of="task-a")
+        prompt = Reviews(self.ctx).brief(parent, self.task["id"], self.repo)
+        prompt += "\n## Memory\nExample: pm.py update task-b --status review"
+        sent = self.ctx.home.sent(self.task["id"])
+        sent.parent.mkdir(parents=True, exist_ok=True)
+        sent.write_text(prompt)
+        self.rollout("session-a", prompt, 2)
+        self.rollout("session-b", "Reporting (task task-a-review):")
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+
+    def test_binding_rejects_current_and_retired_pm_and_other_worker_sessions(self):
+        self.ctx.store.change_registration("project-a", lambda _: {
+            "agent_session": {"kind": "codex", "id": "session-pm"}, "retired_sessions": ["session-retired"]})
+        Ledger(self.ctx).save({**self.task, "id": "task-b", "session": {"kind": "codex", "id": "session-b"}})
+        Ledger(self.ctx).save(self.task)
+        workers = Workers(self.ctx)
+        for sid in ("session-pm", "session-retired", "session-b"):
+            with self.subTest(sid=sid):
+                path = self.rollout(sid, "task-a")
+                self.ctx.env["CODEX_THREAD_ID"] = sid
+                workers.remember_session(self.task)
+                self.assertNotIn("session", self.task)
+                workers.remember_worker_session(str(path), sid, self.repo)
+                self.assertNotIn("session", self.ctx.store.task("task-a"))
+
+    def test_bound_id_can_read_legacy_canonical_filename_without_header(self):
+        path = self.rollout("session-a", "Task ID: task-a")
+        rows = path.read_text().splitlines()
+        path.unlink()
+        renamed = path.with_name("rollout-2000-01-01T00-00-00-session-a.jsonl")
+        renamed.write_text("\n".join(rows[1:]) + "\n")
+        self.task["session"] = {"kind": "codex", "id": "session-a"}
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+
+    def test_nearest_matching_brief_uses_creation_time_and_rejects_a_tie(self):
+        brief = Path(self.repo).with_suffix(".md")
+        brief.write_text("Check example input")
+        self.task["brief"] = str(brief)
+        self.rollout("session-a", '<hc from="t1">Check example input</hc>', 3, activity_offset=50)
+        self.rollout("session-b", "Check example input", 35)
+        self.rollout("session-e", "Check example input", 90)
+        self.rollout("session-c", "Check example input", 0, source={"subagent": {}})
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+        self.rollout("session-d", "Check example input", 3)
+        with self.assertRaises(SystemExit):
+            self.view()
+        self.assertIsNone(find_session_for(self.ctx, self.task))
+
+    def test_later_mentions_and_unrelated_openings_do_not_match(self):
+        path = self.rollout("session-b", "Discuss task-a and task-a-review", developer="pm.py update task-a")
+        with path.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message",
+                                                                      "message": "Reporting (task task-a):"}}))
+        stamp = self.ctx.clock.time() + 1
+        os.utime(path, (stamp, stamp))
+        self.assertIsNone(find_session_for(self.ctx, self.task))
+
+    def test_shared_prompt_requires_unique_task_as_well_as_unique_rollout(self):
+        self.task["prompt"] = "Check example input"
+        self.rollout("session-a", self.task["prompt"], 1)
+        peer = {**self.task, "id": "task-b"}
+        Ledger(self.ctx).save(peer)
+        with self.assertRaises(SystemExit):
+            self.view()
+        peer["worker"] = {"kind": "codex", "started_at": self.ctx.clock.time() + 90}
+        Ledger(self.ctx).save(peer)
+        self.assertEqual(self.view()["id"], "session-a")
+
+    def test_missing_opening_time_cannot_break_ties_and_old_session_cannot_reenter(self):
+        self.task["session_since"] = self.task["worker"].pop("started_at")
+        self.rollout("session-old", "Task ID: task-a", -120, activity_offset=1)
+        with self.assertRaises(SystemExit):
+            self.view()
+        self.rollout("session-a", "Task ID: task-a", 2)
+        self.rollout("session-b", "Task ID: task-a", 30, dated=False)
+        with self.assertRaises(SystemExit):
+            self.view()
+        self.task["prior_sessions"] = ["session-b"]
+        self.assertEqual(self.view()["id"], "session-a")
+
+    def test_ledger_write_binds_only_own_verified_root_thread(self):
+        self.rollout("session-a", "task-a")
+        self.rollout("session-child", "task-a", source={"subagent": {}})
+        workers = Workers(self.ctx)
+        Ledger(self.ctx).save(self.task)
+        self.ctx.env["CODEX_THREAD_ID"] = "session-child"
+        workers.remember_session(self.task)
+        self.assertNotIn("session", self.task)
+        self.ctx.env["CODEX_THREAD_ID"] = "session-a"
+        self.ctx.hc.terminals["t1"]["labels"] = {"task": "task-b"}
+        workers.remember_session(self.task)
+        self.assertNotIn("session", self.task)
+        self.ctx.hc.terminals["t1"]["labels"] = {"task": "task-a"}
+        workers.remember_session(self.task)
+        self.assertEqual(self.task["session"]["id"], "session-a")
+
+    def test_hook_binds_verified_id_and_reader_ignores_stale_path(self):
+        right = self.rollout("session-a", "task-a")
+        wrong = self.rollout("session-b", "task-b")
+        Ledger(self.ctx).save(self.task)
+        workers = Workers(self.ctx)
+        workers.remember_worker_session(str(wrong), "session-a", self.repo)
+        self.assertNotIn("session", self.ctx.store.task("task-a"))
+        payload = {"session_id": "session-a", "transcript_path": str(right), "cwd": self.repo}
+        with mock.patch.object(hooks, "read_hook_stdin", return_value=payload):
+            hooks.cmd_hook_session_start(argparse.Namespace(), ctx=self.ctx)
+        self.task = self.ctx.store.task("task-a")
+        self.assertEqual(self.task["session"]["id"], "session-a")
+        self.task["session"]["path"] = str(wrong)
+        self.assertEqual(self.view()["items"][-1]["text"], "session-a")
+        right.unlink()
+        with self.assertRaisesRegex(SystemExit, "transcript not found"):
+            self.view()
 
 
 class PiSessionsTests(unittest.TestCase):

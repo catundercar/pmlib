@@ -23,7 +23,7 @@ CHECK_DISPATCH = textwrap.dedent("""
     parser = cli.build_parser()
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     assert set(cli.COMMANDS) == set(sub.choices), (set(cli.COMMANDS) ^ set(sub.choices))
-    assert len(cli.COMMANDS) == 73, len(cli.COMMANDS)  # +turns (P2), +tokens, +remote-sync (P6a), +4 self-hosted (P6b), +quick (#413), +advise (#460), +rpc, +setup
+    assert len(cli.COMMANDS) == 78, len(cli.COMMANDS)  # +turns (P2), +tokens, +remote-sync (P6a), +4 self-hosted (P6b), +quick (#413), +advise (#460), +rpc, +setup, +service, +timer, +outbox, +approval, +dormancy
     for name, (mod, fn_name) in cli.COMMANDS.items():
         fn = getattr(mod, fn_name)
         assert callable(fn), (name, mod, fn_name)

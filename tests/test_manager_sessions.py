@@ -13,6 +13,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "src"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from pmlib.events.deliverer import Deliverer
 from pmlib.errors import NotFound, Refused
 from pmlib.home import Home, project_slug
 from pmlib.ledger.ledger import Ledger
@@ -21,8 +22,9 @@ from pmlib.manager.seat import pop_next_session, read_seat_state, write_seat_sta
 from pmlib.manager.service import ManagerSessions
 from pmlib.project.conversation import Conversation
 from pmlib.project.project import ProjectRegistry
+from pmlib.project.turn_state import TurnTracker
 from pmlib.store import lock_file, unlock_file
-from tests.fakes import FakeClock, FakeHc, FakeProcs, FakeTui, make_ctx
+from tests.fakes import with_ready_migration, FakeClock, FakeHc, FakeProcs, FakeTui, finish_fake_rotation, make_ctx
 
 
 class ManagerSessionsTest(unittest.TestCase):
@@ -52,16 +54,17 @@ class ManagerSessionsTest(unittest.TestCase):
         )
 
     def test_launch_and_invalid_repo(self) -> None:
-        ctx = self._ctx()
+        ctx = self._ctx(config={"pm": {"restricted_pm_projects": [self.slug]}})
         svc = ManagerSessions(ctx)
         cmd = svc.launch(self.repo_s, resume="sid-1")
+        self.assertIn("foreground_host.py", cmd)
         self.assertIn("--resume sid-1", cmd)
         with self.assertRaises(Refused):
             svc.launch(str(self.tmp / "does-not-exist"))
 
     def test_claim_hc_bare_and_repoint_tasks(self) -> None:
         hc = FakeHc(terminals={"t10": {"state": "live", "labels": {}, "argv": ["claude"]}})
-        ctx = self._ctx(hc=hc)
+        ctx = self._ctx(hc=hc, config={"pm": {"restricted_pm_projects": [self.slug]}})
         # Seed a previous PM registration and an open task parked on the old PM pane.
         ctx.store.change_registration(self.slug, lambda _: {
             "project": "alpha", "repo": self.repo_s, "name": f"pm-{self.slug}",
@@ -72,6 +75,9 @@ class ManagerSessionsTest(unittest.TestCase):
             "title": "Epic", "status": "proposed", "pane": "hc:t1",
         })
         svc = ManagerSessions(ctx)
+        with self.assertRaisesRegex(Refused, "managed seat"):
+            svc.claim(self.repo_s, pane="hc:t10", kind="claude")
+        write_seat_state(self.repo_s, {"terminal": "t10", "agent_pid": 1, "foreground_host": True}, ctx=ctx)
         res = svc.claim(self.repo_s, pane="hc:t10", kind="claude")
         self.assertEqual(res.pane, "hc:t10")
         self.assertIn("hc:t10 is now", res.lines[0])
@@ -145,11 +151,12 @@ class ManagerSessionsTest(unittest.TestCase):
         self.assertEqual(hc2.terminals, {})
 
     def test_archive_and_restore_happy_and_rollback(self) -> None:
-        hc = FakeHc(terminals={"t1": {"state": "live", "labels": {"pm": "alpha", "pm.seat": "1"}}}, app_available=False)
+        hc = FakeHc(terminals={"t8": {"state": "live", "labels": {"pm": "alpha", "pm.seat": "1"}}}, app_available=False)
         ctx = self._ctx(hc=hc)
         ctx.store.change_registration(self.slug, lambda _: {
             "project": "alpha", "repo": self.repo_s, "name": f"pm-{self.slug}",
-            "pane": "hc:t1", "runtime": "hc", "terminal": "t1", "seat": True, "agent": "claude",
+            "pane": "hc:t8", "runtime": "hc", "terminal": "t8", "seat": True, "agent": "claude",
+            "endpoint": {"runtime": "hc", "terminal": "t8", "epoch": 2, "fg_pid": 101, "session_id": "old"},
         })
         ledger = Ledger(ctx)
         ledger.create({"id": "alpha-a", "project": "alpha", "repo": self.repo_s, "title": "A", "status": "in_progress"})
@@ -159,7 +166,7 @@ class ManagerSessionsTest(unittest.TestCase):
         arch = svc.archive(self.repo_s)
         self.assertEqual(arch.paused, 1)
         self.assertIn("1 tasks paused", arch.lines[0])
-        self.assertIn("PM hc:t1 ended", arch.lines[1])
+        self.assertIn("PM hc:t8 ended", arch.lines[1])
         self.assertEqual(ledger.load("alpha-a").status, "paused")
         self.assertEqual(ledger.load("alpha-a").get("paused_from"), "in_progress")
         self.assertEqual(ledger.load("alpha-b").status, "done")
@@ -188,6 +195,11 @@ class ManagerSessionsTest(unittest.TestCase):
         rec_after_ok = ProjectRegistry(ctx).pm_record(self.repo_s)
         assert rec_after_ok is not None
         self.assertFalse(rec_after_ok.get("archived"))
+        self.assertNotEqual(rest.terminal, "t8")
+        self.assertEqual(rec_after_ok["endpoint"]["terminal"], rest.terminal)
+        self.assertEqual(rec_after_ok["epoch"], 3)
+        self.assertIsNone(rec_after_ok["endpoint"]["fg_pid"])
+        self.assertFalse(rec_after_ok["endpoint"]["session_id"])
 
     def test_rotate_in_seat_and_legacy_to_seat(self) -> None:
         hc = FakeHc(terminals={
@@ -199,24 +211,173 @@ class ManagerSessionsTest(unittest.TestCase):
             "project": "alpha", "repo": self.repo_s, "name": f"pm-{self.slug}",
             "pane": "hc:t7", "runtime": "hc", "terminal": "t7", "seat": True, "agent": "claude",
             "agent_session": {"kind": "claude", "id": "sess-old"},
+            "endpoint": {"runtime": "hc", "terminal": "retired", "epoch": 3, "fg_pid": 123},
         })
         write_seat_state(self.repo_s, {"pid": 111, "terminal": "t7", "agent_pid": 4242, "kind": "claude",
                                        "argv": ["claude", "--model", "opus"]}, ctx=ctx)
         svc = ManagerSessions(ctx)
         res = svc.rotate(self.repo_s, notes="in flight", reason="test swap")
         self.assertEqual(res.mode, "seat")
+        nxt = finish_fake_rotation(ctx, self.repo_s)
+        rec = ctx.store.registration(self.slug)
+        self.assertEqual((rec["terminal"], rec["endpoint"]["terminal"]), ("t7", "t7"))
+        self.assertEqual((rec["epoch"], rec["endpoint"]["epoch"]), (4, 4))
+        self.assertIsNone(rec["endpoint"]["fg_pid"])
         self.assertTrue(any("queued in seat hc:t7" in line for line in res.lines))
-        nxt, expired = pop_next_session(self.repo_s, ctx=ctx)
-        self.assertIsNotNone(nxt)
-        self.assertIsNone(expired)
+        self.assertEqual(nxt["kind"], "claude")
         self.assertTrue(any(s["args"][:2] == ["end-session", "t7"] and "--agent-pid" in s["args"] for s in procs.spawned))
 
+    def test_in_place_rotation_does_not_ack_an_unsent_old_intent(self) -> None:
+        live = {"state": "live", "labels": {"pm": self.slug, "pm.seat": "1"}, "status": {"state": "done"},
+                "status_ms": 100, "turn": 2, "argv": ["codex"]}
+        hc = FakeHc(terminals={"t7": live})
+        ctx = self._ctx(hc=hc)
+        ctx.store.change_registration(self.slug, lambda _: {
+            "project": self.slug, "repo": self.repo_s, "name": f"pm-{self.slug}", "runtime": "hc",
+            "terminal": "t7", "pane": "hc:t7", "seat": True, "agent": "codex", "epoch": 3,
+        })
+        write_seat_state(self.repo_s, {"pid": 111, "terminal": "t7", "agent_pid": 222}, ctx=ctx)
+        tracker = TurnTracker(ctx, self.repo_s)
+        msg = tracker.send_user_message(msg_id="u-rotate", text="survive rotation")["env_id"]
+        box = tracker.pm_mailbox
+        intent_item = box.record_intent(msg, pre_turn=2, pre_status_ms=100, endpoint_uid="hc:local:t7")
+        self.assertEqual(intent_item.intent["endpoint_epoch"], 3)
+        # Older writers persisted the UID in the intent but the epoch only on the containing item.
+        snapshot = json.loads(box.state_path.read_text())
+        del snapshot["active"][msg]["intent"]["endpoint_epoch"]
+        box.state_path.write_text(json.dumps(snapshot))
+        self.assertEqual(ManagerSessions(ctx).rotate(self.repo_s).mode, "seat")
+        finish_fake_rotation(ctx, self.repo_s)
+        self.assertEqual(ctx.store.registration(self.slug)["epoch"], 4)
+        hc.terminals["t7"] = {**live, "status": {"state": "working"}, "status_ms": 200, "turn": 3}
+        driver = Deliverer(ctx, self.repo_s)
+        changes = hc.change_waiter()
+        driver.look(changes, {})
+        # Codex may hold the message while working. Only a real send can mark it typed in epoch 4.
+        self.assertEqual(box.get(msg).state == "typed", bool(hc.sent))
+        hc.terminals["t7"] = {**live, "status_ms": 300, "turn": 4}
+        for _ in range(3):
+            driver.look(changes, {})
+        self.assertEqual(hc.sent, [("t7", f"#{msg}\nsurvive rotation")])
+        self.assertEqual((box.get(msg).state, box.get(msg).endpoint_epoch), ("typed", 4))
+
+    def test_pending_async_send_is_cancelled_when_pm_changes(self) -> None:
+        from pmlib.events.supervisor import EndpointDriver
+        from pmlib.messaging.transports import FakeTransport
+
+        hc = FakeHc(terminals={"t7": {"state": "live", "labels": {"pm": self.slug},
+                                     "status": {"state": "done"}}})
+        ctx = self._ctx(hc=hc)
+        ctx.store.change_registration(self.slug, lambda _: {
+            "repo": self.repo_s, "name": "pm-alpha", "runtime": "hc", "terminal": "t7",
+            "pane": "hc:t7", "seat": True, "agent": "codex", "epoch": 3,
+        })
+        tracker = TurnTracker(ctx, self.repo_s)
+        msg = tracker.send_user_message(msg_id="u-async", text="wait for the draft")["env_id"]
+        transport = FakeTransport(ctx.clock)
+        uid = "hc:local:t7"
+        transport.configure(uid, draft_delay_ms=10_000)
+        deliverer = Deliverer(ctx, self.repo_s)
+        deliverer._driver = EndpointDriver(ctx, self.repo_s, transport=transport)
+        changes = hc.change_waiter()
+        deliverer.look(changes, {})
+        self.assertEqual(tracker.pm_mailbox.get(msg).intent["endpoint_epoch"], 3)
+        ctx.store.change_registration(self.slug, lambda rec: dict(rec, epoch=4))
+        deliverer.look(changes, {})
+        self.assertEqual(tracker.pm_mailbox.get(msg).intent["endpoint_epoch"], 4)
+        hc.label("t7", "pm=beta")
+        ctx.clock.advance(11)
+        deliverer.look(changes, {})
+        self.assertEqual(transport.deliveries, [])
+        self.assertEqual(tracker.pm_mailbox.get(msg).state, "accepted")
+        self.assertFalse(deliverer._driver.has_inflight())
+        self.assertIsNone(tracker.pm_mailbox.typist_lease_holder(uid))
+        hc.label("t7", f"pm={self.slug}")
+        transport.configure(uid, draft_delay_ms=0)
+        deliverer.look(changes, {})
+        self.assertEqual([d["env_id"] for d in transport.deliveries], [msg])
+        self.assertEqual(tracker.pm_mailbox.get(msg).state, "typed")
+
+    def test_claim_and_rotate_do_not_adopt_another_projects_terminal(self) -> None:
+        hc = FakeHc(terminals={"t2": {"state": "live", "labels": {"pm": "beta", "pm.seat": "1"}}})
+        ctx = self._ctx(hc=hc)
+        reg = {"repo": self.repo_s, "name": "pm-alpha", "runtime": "hc", "seat": True,
+               "terminal": "t2", "pane": "hc:t2", "endpoint": {"runtime": "hc", "terminal": "t1"}}
+        ctx.store.change_registration(self.slug, lambda _: reg)
+        manager = ManagerSessions(ctx)
+        with self.assertRaisesRegex(Refused, "PM label"):
+            manager.claim(self.repo_s, pane="hc:t2")
+        with self.assertRaisesRegex(Refused, "PM label"):
+            manager.rotate(self.repo_s)
+        self.assertEqual(ctx.store.registration(self.slug), reg)
+        self.assertEqual(hc.get_raw("t2")["labels"]["pm"], "beta")
+        self.assertFalse(ctx.home.project(self.slug).next_session.exists())
+
+    def test_old_zero_folder_seat_drains_only_after_matching_live_probe(self) -> None:
+        from tests.fakes import run_main
+
+        slug = "cp019"
+        live = {"state": "live", "status": {"app": "codex", "state": "done"},
+                "labels": {"pm": slug, "pm.seat": "1"}, "foreground": {"pid": 1278}}
+        hc = FakeHc(terminals={"t11c": live})
+        ctx = self._ctx(hc=hc)
+        ctx.store.change_registration(slug, lambda _: {
+            "slug": slug, "name": f"pm-{slug}", "repo": "", "folders": [], "runtime": "hc", "agent": "codex",
+            "seat": True, "terminal": "t11c", "pane": "hc:t11c",
+            "endpoint": {"runtime": "hc", "terminal": "t11c", "epoch": 3},
+        })
+        tracker = TurnTracker(ctx, slug)
+        deliverer = Deliverer(ctx, slug)
+        changes = hc.change_waiter()
+        deliverer.look(changes, {})
+        messages = [tracker.send_user_message(msg_id=f"u-queued-{i}", text=f"message {i}") for i in (1, 2)]
+        mailbox = tracker.pm_mailbox
+        first = messages[0]["env_id"]
+        mailbox.record_intent(first, pre_turn=2, pre_status_ms=10, endpoint_uid="hc:local:t11c")
+
+        # Simulate an already-restored installation with both pending messages bound to its previous seat.
+        ctx.store.change_registration(slug, lambda rec: dict(rec, pane="hc:t11d", terminal="t11d"))
+        del hc.terminals["t11c"]
+        ctx.clock.advance(121)
+        before = mailbox.read_stream_after(0, limit=0)[1]
+        for _ in range(3):
+            deliverer.look(changes, {})  # not_found
+        hc.terminals["t11d"] = {**live, "address": "t11c"}
+        for _ in range(3):
+            deliverer.look(changes, {})  # live probe for the wrong terminal
+        self.assertEqual(mailbox.read_stream_after(0, limit=0)[1], before)
+        self.assertEqual(hc.sent, [])
+
+        for labels in ({"pm": "beta", "pm.seat": "1"}, {}, {"pm.seat": "1"}):
+            hc.terminals["t11d"] = {**live, "labels": labels}
+            deliverer.look(changes, {})
+            self.assertEqual(hc.sent, [], labels)
+            self.assertEqual(mailbox.read_stream_after(0, limit=0)[1], before)
+            self.assertEqual(mailbox.get(first).target_endpoint_uid, "hc:local:t11c")
+
+        hc.terminals["t11d"] = live
+        code, status, err = run_main(ctx, "status")
+        self.assertEqual(code, 0, err)
+        self.assertIn("state=done", status)
+        for _ in range(4):
+            deliverer.look(changes, {})
+        self.assertEqual([term for term, _ in hc.sent], ["t11d", "t11d"])
+        for row in messages:
+            item = mailbox.get(row["env_id"])
+            self.assertEqual((item.state, item.target_endpoint_uid, item.attempts), ("typed", "hc:local:t11d", 1))
+        snapshot = tracker.read()
+        self.assertEqual((snapshot["terminal"], snapshot["session"]["fg_pid"]), ("t11d", 1278))
+        finished = mailbox.read_stream_after(0, limit=0)[1]
+        deliverer.look(changes, {})
+        self.assertEqual(mailbox.read_stream_after(0, limit=0)[1], finished)
+
+    @with_ready_migration
     def test_rotate_tui_and_rollback(self) -> None:
-        tui = FakeTui(
+        tui = FakeTui(sessions=[{"name": "default", "running": True}],
             panes=[{"pane_id": "w1:p1", "workspace_id": "w1"}],
             agents=[{"pane_id": "w1:p1", "name": f"pm-{self.slug}", "workspace_id": "w1"}],
         )
-        ctx = self._ctx(pane="w1:p1", tui=tui)
+        ctx = self._ctx(pane="w1:p1", tui=tui, config={"pm": {"restricted_pm_projects": [self.slug]}})
         ctx.store.change_registration(self.slug, lambda _: {
             "project": "alpha", "repo": self.repo_s, "name": f"pm-{self.slug}",
             "pane": "w1:p1", "workspace": "w1", "agent": "claude",
@@ -224,7 +385,7 @@ class ManagerSessionsTest(unittest.TestCase):
         svc = ManagerSessions(ctx)
         res = svc.rotate(self.repo_s, notes="tui note", reason="refresh")
         self.assertEqual(res.mode, "tui")
-        self.assertTrue(any("new PM session started" in line for line in res.lines))
+        self.assertTrue(any("restricted seat requested" in line for line in res.lines))
 
     def test_seat_runs_child_rotates_and_cleans_up(self) -> None:
         ctx = self._ctx(pane="hc:t9", hc=FakeHc(terminals={"t9": {"state": "live", "turn": 1}}))
@@ -248,7 +409,8 @@ class ManagerSessionsTest(unittest.TestCase):
                 unlock_file(fh)
 
     def test_end_session_timeout_cancels_rotation(self) -> None:
-        hc = FakeHc(terminals={"t7": {"state": "live", "pid": 100, "status": {"state": "working"}}})
+        hc = FakeHc(terminals={"t7": {"state": "live", "pid": 100, "status": {"state": "working"},
+                                      "foreground": {"pid": 555, "argv": ["claude"]}, "labels": {"pm": self.slug}}})
         clock = FakeClock("2026-11-23 10:00:00")
         procs = FakeProcs(Home(self.home_dir), background_work=lambda info: ["long-cmd"])
         ctx = self._ctx(hc=hc, clock=clock, procs=procs)
@@ -257,11 +419,11 @@ class ManagerSessionsTest(unittest.TestCase):
             "pane": "hc:t7", "runtime": "hc", "terminal": "t7", "seat": True, "agent": "claude",
             "agent_session": None,
             "retired_sessions": ["sid-1"],
-            "previous": {"agent": "claude", "agent_session": {"kind": "claude", "id": "sid-1"}},
+            "previous": {"agent": "claude", "at": clock.now(), "terminal": "t7", "pane": "hc:t7", "agent_session": {"kind": "claude", "id": "sid-1"}},
         })
-        write_seat_state(self.repo_s, {"pid": 100, "terminal": "t7", "agent_pid": 555}, ctx=ctx)
+        write_seat_state(self.repo_s, {"pid": 100, "terminal": "t7", "agent_pid": 555, "kind": "claude"}, ctx=ctx)
         (ctx.home.project_for(self.repo_s).ensure() / "next-session.json").write_text(json.dumps({
-            "argv": ["claude"], "previous": {"agent": "claude", "agent_session": {"kind": "claude", "id": "sid-1"}},
+            "kind": "claude", "argv": ["claude"], "previous": {"agent": "claude", "at": clock.now(), "terminal": "t7", "pane": "hc:t7", "agent_session": {"kind": "claude", "id": "sid-1"}},
         }))
         svc = ManagerSessions(ctx)
         with mock.patch("pmlib.osutil.pid_alive", return_value=True):
@@ -483,7 +645,7 @@ class ManagerSessionsTest(unittest.TestCase):
                 term = "t51" if "Zero" in str(payload.get("name")) else "t52"
                 hc.terminals[term] = {
                     "state": "live",
-                    "labels": {"pm": "notes-planning" if term == "t51" else "multi-proj",
+                    "labels": {"pm": "notes-zero" if term == "t51" else "multi-proj",
                                "pm.seat": "1", "herdr.space": f"sp-{term}"},
                     "argv": list(payload.get("argv") or ["agy"]),
                 }
@@ -578,6 +740,7 @@ class ManagerSessionsTest(unittest.TestCase):
         })
         ctx2 = self._ctx(pane="hc:t22", hc=hc2, procs=FakeProcs(Home(self.home_dir)))
         svc2 = ManagerSessions(ctx2)
+        write_seat_state(repo2_s, {"terminal": "t22", "agent_pid": 1, "foreground_host": True}, ctx=ctx2)
         svc2.claim(repo2_s, pane="hc:t22", kind="claude")
         self.assertEqual((ctx2.store.registration(slug2) or {}).get("space_id"), "sp-claim-22")
 
@@ -585,6 +748,7 @@ class ManagerSessionsTest(unittest.TestCase):
         ctx2.store.change_registration(slug2, lambda cur: {**cur, "space_id": ""} if cur else None)
         write_seat_state(repo2_s, {"pid": 222, "terminal": "t22", "agent_pid": 888, "kind": "claude"}, ctx=ctx2)
         svc2.rotate(repo2_s, reason="test")
+        finish_fake_rotation(ctx2, repo2_s)
         self.assertEqual((ctx2.store.registration(slug2) or {}).get("space_id"), "sp-claim-22")
 
     def test_archive_d1_smart_close_and_restore_space_reuse(self) -> None:
@@ -613,9 +777,10 @@ class ManagerSessionsTest(unittest.TestCase):
                 spaces_state[:] = [s for s in spaces_state if s["id"] != payload.get("id")]
                 return mock.Mock(returncode=0, stdout='{"ok":true}', stderr="")
             if command == "space.new":
-                hc.terminals["t3"] = {"state": "live", "labels": {"pm": "alpha", "pm.seat": "1", "herdr.space": "sp-new"}}
-                spaces_state.append({"id": "sp-new", "name": payload.get("name"), "tabs": [{"id": "tab-n", "terminals": [{"terminal": "t3"}]}]})
-                return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "terminal": "t3", "space": "sp-new"}), stderr="")
+                term = "t3" if payload.get("name") == "Alpha" else "t6"
+                hc.terminals[term] = {"state": "live", "labels": {"herdr.space": "sp-new"}}
+                spaces_state.append({"id": "sp-new", "name": payload.get("name"), "tabs": [{"id": "tab-n", "terminals": [{"terminal": term}]}]})
+                return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "terminal": term, "space": "sp-new"}), stderr="")
             if command == "tab.new":
                 hc.terminals["t4"] = {"state": "live", "labels": {"pm": "alpha", "pm.seat": "1", "herdr.space": payload.get("space")}}
                 return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "terminal": "t4", "space": payload.get("space")}), stderr="")

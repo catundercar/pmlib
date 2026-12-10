@@ -146,12 +146,24 @@ class Caller:
 
     # ---- single-read herdr-core terminal properties ----
 
+    def prime_terminal_info(self, *, timeout: float | None = None) -> TerminalInfo | None:
+        """Populate `terminal_info` once, forwarding an optional timeout budget to `hc get`."""
+        if self._terminal_info is _UNREAD:
+            if not self.terminal:
+                self._terminal_info = None
+            elif timeout is not None:
+                try:
+                    self._terminal_info = self.ctx.hc.get(self.terminal, timeout=timeout)
+                except TypeError:
+                    self._terminal_info = self.ctx.hc.get(self.terminal)
+            else:
+                self._terminal_info = self.ctx.hc.get(self.terminal)
+        return self._terminal_info
+
     @property
     def terminal_info(self) -> TerminalInfo | None:
         """The herdr-core `TerminalInfo` for this terminal, read at most once (None outside desktop app)."""
-        if self._terminal_info is _UNREAD:
-            self._terminal_info = self.ctx.hc.get(self.terminal) if self.terminal else None
-        return self._terminal_info
+        return self.prime_terminal_info()
 
     @property
     def labels(self) -> dict[str, str]:
@@ -191,7 +203,8 @@ class Caller:
             try:
                 mine = [
                     t for t in self._ledger.raw_tasks()
-                    if (t.get("session") or {}).get("id") == self.session_id and t.get("status") in ACTIVE
+                    if isinstance(t, dict) and isinstance(t.get("session"), dict)
+                    and t["session"].get("id") == self.session_id and t.get("status") in ACTIVE
                 ]
             except (OSError, ValueError, AttributeError):
                 mine = []
@@ -500,7 +513,21 @@ class Caller:
                         return rec
         return matches[0]
 
-    def _hc_pm_matches(self, repo: str | Path | None, *, rec: dict[str, Any] | None = None) -> bool:
+    def _git_project_root(self, path: str | Path, *, timeout: float | None = None) -> str | None:
+        if timeout is None:
+            return self.ctx.git.project_root(path)
+        try:
+            return self.ctx.git.project_root(path, timeout=timeout)
+        except TypeError:
+            return self.ctx.git.project_root(path)
+
+    def _hc_pm_matches(
+        self,
+        repo: str | Path | None,
+        *,
+        rec: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> bool:
         """True unless live herdr-core labels on this terminal explicitly name a different project's PM or a worker/helper."""
         if not self.terminal or (not repo and rec is None):
             return True
@@ -517,16 +544,23 @@ class Caller:
             if rec.get("project"):
                 candidates.add(str(rec["project"]))
         if repo:
-            root = self.ctx.git.project_root(repo) or str(repo)
+            root = self._git_project_root(repo, timeout=timeout) or str(repo)
             candidates.add(project_slug(root))
             candidates.add(Path(root).name)
         return live_pm in candidates
 
-    def _tui_pm_matches(self, repo: str | Path | None, cwd: str | Path | None = None, *, check_cwd: bool = True) -> bool:
+    def _tui_pm_matches(
+        self,
+        repo: str | Path | None,
+        cwd: str | Path | None = None,
+        *,
+        check_cwd: bool = True,
+        timeout: float | None = None,
+    ) -> bool:
         """True unless live herdr TUI facts (agent name or cwd) show this pane belongs to a different project."""
         if not self.in_tui() or not repo:
             return True
-        root = self.ctx.git.project_root(repo) or str(repo)
+        root = self._git_project_root(repo, timeout=timeout) or str(repo)
         want_name = pm_name(root)
         session = self.herdr_session() or None
         try:
@@ -541,7 +575,7 @@ class Caller:
                 break
         if check_cwd:
             try:
-                here = self.ctx.git.project_root(cwd or os.getcwd())
+                here = self._git_project_root(cwd or os.getcwd(), timeout=timeout)
             except OSError:
                 here = None
             if here and not (in_scope(here, root) or in_scope(root, here)):
@@ -571,16 +605,16 @@ class Caller:
                 return True
         return False
 
-    def own_pm_record(self, cwd: str | Path | None = None) -> dict[str, Any] | None:
+    def own_pm_record(self, cwd: str | Path | None = None, *, timeout: float | None = None) -> dict[str, Any] | None:
         """The registration of the PM this session is, for its hooks: the one naming its pane."""
         rec = self.pm_record_for_pane(self.pane) if self.pane else None
         if not rec:
             return None
-        if self.terminal and not self._hc_pm_matches(rec.get("repo"), rec=rec):
+        if self.terminal and not self._hc_pm_matches(rec.get("repo"), rec=rec, timeout=timeout):
             return None
         if self.in_tui():
             try:
-                here = self.ctx.git.project_root(cwd or os.getcwd())
+                here = self._git_project_root(cwd or os.getcwd(), timeout=timeout)
             except OSError:  # the session's folder was removed
                 here = None
             folders = [f.get("path") for f in project_folders(rec) if f.get("path")]
@@ -590,7 +624,7 @@ class Caller:
             # The same pane id in another herdr session (see identity_inventory): not this session's registration.
             if rec.get("session") and rec["session"] != (self.herdr_session() or rec["session"]):
                 return None
-            if not self._tui_pm_matches(repo, cwd=cwd, check_cwd=False):
+            if not self._tui_pm_matches(repo, cwd=cwd, check_cwd=False, timeout=timeout):
                 return None
         return rec
 
@@ -776,9 +810,6 @@ def herdr_session():
     return Caller.current().herdr_session()
 
 
-_DEFAULT_HERDR_SESSION = herdr_session
-
-
 def identity_inventory():
     """Read every running local session and reconcile registrations without changing them."""
     return Caller.current().identity_inventory()
@@ -813,9 +844,6 @@ def check_role(action="read", repo="."):
     """The caller's role: pm, worker, observer (outside herdr: read only) or uncertain (read only).
     IdentityError when the action is not allowed or the identity cannot be verified."""
     return Caller.current().check_guard(action=action, repo=repo)
-
-
-_DEFAULT_CHECK_ROLE = check_role
 
 
 def blocked_by_worker(task):
@@ -853,15 +881,9 @@ def current_pm_record(project=None, repo="."):
     return Caller.current().current_pm_record(project=project, repo=repo)
 
 
-_DEFAULT_CURRENT_PM_RECORD = current_pm_record
-
-
 def in_tui():
     """This session runs in a pane of the herdr terminal UI ($HERDR_PANE_ID), not in the desktop app's herdr-core."""
     return Caller.current().in_tui()
-
-
-_DEFAULT_IN_TUI = in_tui
 
 
 def pm_record_for_pane(pane):

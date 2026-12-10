@@ -156,7 +156,3 @@ class MemoryCandidates:
 def candidates(repo: str | Path) -> list[tuple[str, dict[str, Any]]]:
     """What workers' own memory wrote, waiting to be adopted: [(worker's folder name, memory)]."""
     return MemoryCandidates(Context.from_env(), repo).list()
-
-
-def prune_candidates(repo: str | Path, keep: Iterable[str] = (), finished: Iterable[str] = ()) -> list[str]:
-    return MemoryCandidates(Context.from_env(), repo).prune(keep=keep, finished=finished)

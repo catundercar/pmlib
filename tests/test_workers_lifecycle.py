@@ -463,7 +463,8 @@ class Offline(unittest.TestCase):
         path = self.codex / "2026" / "11" / "14" / "rollout-1.jsonl"
         path.parent.mkdir(parents=True)
         path.write_text(
-            json.dumps({"type": "session_meta", "payload": {"id": "c-123", "cwd": self.repo}}) + "\n"
+            json.dumps({"type": "session_meta", "timestamp": "2026-11-14T01:00:01",
+                        "payload": {"id": "c-123", "cwd": self.repo}}) + "\n"
             + json.dumps({"type": "message", "text": f"pm.py update {tid} --status review"}) + "\n"
         )
         self.reattach(tid)

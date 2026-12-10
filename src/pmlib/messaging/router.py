@@ -68,6 +68,8 @@ class EndpointSnapshot:
     since_last_type_ms: int = 999_999
     step_quiet_ms: int = 0
     cpu_quiet_ms: int = 0
+    rotation_hold: str = ""
+    has_draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,8 @@ def evaluate_batch_readiness(
         return False, False, "no_endpoint"
     if ep_snap.link_state != "connected":
         return False, False, "machine_disconnected"
+    if ep_snap.rotation_hold:
+        return False, False, ep_snap.rotation_hold
     if ep_snap.seat_starting or ep_snap.turn_phase == "starting":
         return False, False, "starting"
     if ep_snap.live_state != "live":
@@ -148,7 +152,7 @@ def evaluate_batch_readiness(
     if ep_snap.agent_state == "error":
         if ep_snap.turn_phase == "recovering":
             return True, False, ""
-        return False, False, "blocked_prompt"
+        return False, False, "pm is error"
 
     state = str(ep_snap.agent_state or "").strip().lower()
     if ep_snap.can_report_status and state:
@@ -408,6 +412,10 @@ class Router:
                 rule_id="R-DEDUPE",
             )
 
+        if rec.kind == "pm" and ep_snap and ep_snap.rotation_hold:
+            return RouteDecision(action="hold", endpoint=ep, priority=env.priority, wake=True, if_idle_only=False,
+                                 hold_reason=ep_snap.rotation_hold, rule_id="R-PM-ROTATION")
+
         # R-USER-PM: chat.user -> pm://<slug>
         if env.kind == "chat.user" and rec.kind == "pm":
             if ep_snap is not None:
@@ -446,9 +454,10 @@ class Router:
                         hold_reason="machine_disconnected", rule_id="R-USER-WK",
                     )
                 if ep_snap.blocking_dialog or ep_snap.agent_state in ("blocked", "error") or ep_snap.turn_phase == "blocked":
+                    reason = "worker is error" if ep_snap.agent_state == "error" else "blocked_prompt"
                     return RouteDecision(
                         action="hold", endpoint=ep, priority=P1_USER, wake=True, if_idle_only=False,
-                        hold_reason="blocked_prompt", rule_id="R-USER-WK",
+                        hold_reason=reason, rule_id="R-USER-WK",
                     )
             return RouteDecision(
                 action="deliver", endpoint=ep, priority=P1_USER, wake=True, if_idle_only=False,
@@ -472,6 +481,11 @@ class Router:
                     return RouteDecision(
                         action="hold", endpoint=ep, priority=P2_RESUME, wake=True, if_idle_only=False,
                         hold_reason="blocked_prompt", rule_id="R-RESUME",
+                    )
+                if ep_snap.has_draft:
+                    return RouteDecision(
+                        action="hold", endpoint=ep, priority=P2_RESUME, wake=True, if_idle_only=True,
+                        hold_reason="waiting_draft", rule_id="R-RESUME",
                     )
                 state = str(ep_snap.agent_state or "").strip().lower()
                 working_active = (
@@ -762,7 +776,15 @@ def pending_items(
             end = at
             break
         task = e.get("task") if e.get("type") in ("thread", "stall") else None
-        if task and e.get("type") == "thread" and e.get("by") in pms and not (
+        is_pm_event = e.get("by") in pms
+        is_active_auto_triage = (
+            e.get("auto_triage") is True
+            and task_of(task).get("status") != "review"
+        )
+        is_user_direct = e.get("handled_by") == "user_direct"
+        if task and e.get("type") == "thread" and (
+            is_pm_event or is_active_auto_triage or is_user_direct
+        ) and not (
             e.get("wake") is True and e.get("source") == "harness"
         ):
             old = latest.get(task)

@@ -8,7 +8,7 @@ from typing import Any, Iterable, Sequence
 from ..agents.codex_hooks import worker_hook_args
 from ..agents.profiles import fallback_said, worker_summary
 from ..context import Context
-from ..errors import Refused
+from ..errors import Refused, SecretDetected
 from ..home import project_slug
 from ..ledger.ledger import Change, Ledger
 from ..ledger.task import Task, hc_terminal_of
@@ -17,7 +17,9 @@ from ..osutil import clip
 from ..procs import skill_dir
 from ..project.conversation import Conversation, conversation_events
 from ..project.project import ProjectRegistry
-from ..store import registration_slug
+from ..secrets.perms import ensure_private_dir
+from ..secrets.scan import scan_text
+from ..store import registration_slug, write_atomic
 from .codex_pool import codex_pool_for
 
 
@@ -41,18 +43,7 @@ Recent conversation pointers ({conversation_path}):
 PM note:
 {note}
 
-Investigation & working rules:
-- Investigate the codebase and facts from first principles before making changes; do not guess.
-- If a product decision or user confirmation is needed, stop and report `blocked` with clear options rather than assuming.
-- Stay within the requested scope; do not add unnecessary scripts, frameworks, or abstractions.
-- Cross-model Advisor (`pm.py advise --ask "..." [--diff] [--files ...]`): **prohibited** for routine coding or small edits; call ONLY for architecture trade-offs, security boundary judgments, complex concurrency/race debugging, or when stuck after 2 consecutive failed fix attempts on the same problem (default budget: 2 calls/task; never pass `--force` without PM/user approval).
-- Run targeted checks for what you changed and summarize them concisely.
-
-Red lines:
-- Do not touch the user's running apps or system settings; test only in isolated directories.
-- No `git add -A`, no push, no merge.
-
-Commits: 1–3, conventional style. Write a brief evidence note in `evidence/<topic>/README.md` if applicable. When done, report as the appended section says, then stop.
+{rules}
 """
 
 _THIN_FALLBACK_ZH = """【任务：{title}。来自 PM（{pane}）】
@@ -71,19 +62,97 @@ _THIN_FALLBACK_ZH = """【任务：{title}。来自 PM（{pane}）】
 PM 补充：
 {note}
 
-调查与开工要求：
-- 先从第一性原理查清代码与现场再动手，不要猜测。
-- 需要产品拍板或用户确认时，立即报 `blocked` 并给出清晰选项，不要自行臆断。
-- 严格控制在需求范围内，不加不需要的脚本、框架或抽象层。
-- 跨模型顾问（`pm.py advise --ask "..." [--diff] [--files ...]`）：常规编码与小修**禁止调用**；仅限架构权衡、安全边界判断、复杂并发/竞态排查，或同一问题连续 2 次修复失败卡壳时调用（默认单任务上限 2 次；未经 PM/用户同意禁止传 `--force`）。
-- 跑完与改动相关的针对性检查并简明汇报。
-
-红线：
-- 不碰用户正在运行的应用或系统设置，测试一律用隔离目录。
-- 不用 `git add -A`，不 push，不合并。
-
-提交：1–3 个，conventional 风格。必要时在 `evidence/<topic>/README.md` 写简短证据说明。完成后按末尾追加的「汇报」一段写进台账，然后停下。
+{rules}
 """
+
+
+# What kind of work a thin brief is for (`dispatch --mode`): its working rules and red lines follow from it, so a
+# brief never asks for what its own red lines forbid (an audit told to commit, a deployment told not to touch the
+# apps it deploys, a merge told not to merge).
+BRIEF_MODES = ("code", "readonly", "deploy", "merge")
+
+
+def brief_rules_for(ctx: Context, *, mode: str = "code", here: bool = False, no_review: bool = False) -> str:
+    """The working rules, red lines and deliverable of a thin brief, for its mode, `--here` and `--no-review`."""
+    tr = ctx.config.tr
+    mode = mode if mode in BRIEF_MODES else "code"
+    rules = [
+        tr("- Investigate the codebase and facts from first principles before making changes; do not guess.",
+           "- 先从第一性原理查清代码与现场再动手，不要猜测。"),
+        tr("- If a product decision or the user's confirmation is needed, report `blocked` with clear options.",
+           "- 需要产品拍板或用户确认时，报 `blocked` 并给出清晰选项，不要自行臆断。"),
+        tr("- Stay within the request; add no scripts, frameworks or abstractions it does not need.",
+           "- 严格控制在需求范围内，不加不需要的脚本、框架或抽象层。"),
+    ]
+    if mode in ("code", "merge") and not no_review:
+        rules.append(tr(
+            "- Advisor (`pm.py advise`): not for routine edits; only for architecture trade-offs, security "
+            "boundaries, concurrency races, or after 2 failed fixes of one problem (2 calls; no `--force` unasked).",
+            "- 跨模型顾问（`pm.py advise`）：常规编码不用；仅限架构权衡、安全边界、并发竞态，或同一问题连续 2 次修复失败时"
+            "（上限 2 次；未经同意不传 `--force`）。"))
+    if no_review:
+        rules.append(tr("- No separate review follows: run every check your change touches before you report.",
+                        "- 之后没有独立审查：报告前把改动涉及的检查全部跑完。"))
+    else:
+        rules.append(tr("- Run targeted checks for what you changed and summarize them concisely.",
+                        "- 跑完与改动相关的针对性检查并简明汇报。"))
+    if here:
+        rules.append(tr(
+            "- You work in the project's own checkout, shared with others: do not switch branches, stash, reset or "
+            "clean anything you did not create.",
+            "- 你在项目主目录里就地工作（与他人共用）：不切分支、不 stash、不 reset、不清理不是你创建的文件。"))
+    lines = {
+        "code": [
+            tr("- Do not touch the user's running apps or system settings; test only in isolated directories.",
+               "- 不碰用户正在运行的应用或系统设置，测试一律用隔离目录。"),
+            tr("- No `git add -A`, no push, no merge.", "- 不用 `git add -A`，不 push，不合并。"),
+        ],
+        "readonly": [
+            tr("- Read-only: change no source, configuration, running app or system setting; probes run in "
+               "isolated directories.",
+               "- 只读：不改源码、配置、正在运行的应用或系统设置；探针一律放隔离目录。"),
+            tr("- No commits except the evidence/report file the request asks for; no push, no merge.",
+               "- 除需求要的证据/报告文件外不提交；不 push，不合并。"),
+        ],
+        "deploy": [
+            tr("- Touch only the apps, services, machines and paths this deployment names (install, sync, restart); "
+               "nothing else of the user's.",
+               "- 只动本次部署点名的应用、服务、机器和路径（安装、同步、重启），用户的其他东西一概不碰。"),
+            tr("- Check the deployed version actually runs; if it fails, restore the previous one and say so.",
+               "- 部署后确认新版本真的在跑；失败就恢复旧版本并在汇报里写明。"),
+            tr("- No `git add -A`; no push or merge unless the request says so.",
+               "- 不用 `git add -A`；需求没说就不 push、不合并。"),
+        ],
+        "merge": [
+            tr("- Merge only the branches the request names into the target it names; resolve conflicts only when "
+               "certain, else report `blocked`.",
+               "- 只把需求点名的分支合进点名的目标分支；冲突有把握才解，否则报 `blocked`。"),
+            tr("- No `git add -A`, no force (`reset --hard`, `push -f`) on shared branches; no push unless asked.",
+               "- 不用 `git add -A`，共享分支上不做强制操作（`reset --hard`、`push -f`）；没要求就不 push。"),
+            tr("- Do not touch the user's running apps or system settings.",
+               "- 不碰用户正在运行的应用或系统设置。"),
+        ],
+    }[mode]
+    deliver = {
+        "code": tr("Commits: 1–3, conventional style. Write a brief evidence note in `evidence/<topic>/README.md` "
+                   "if applicable.",
+                   "提交：1–3 个，conventional 风格。必要时在 `evidence/<topic>/README.md` 写简短证据说明。"),
+        "readonly": tr("Deliverable: your findings, with evidence, in the report (and in `evidence/<topic>/README.md` "
+                       "when the request asks for a file).",
+                       "交付：带证据的结论写进汇报（需求要文件时写到 `evidence/<topic>/README.md`）。"),
+        "deploy": tr("Deliverable: what was deployed where, how you checked it runs; commits only if the deployment "
+                     "needed a change.",
+                     "交付：部署了什么、到哪里、怎么确认在跑；只有部署需要改动时才提交。"),
+        "merge": tr("Deliverable: the merge commit(s) and the checks run on the result.",
+                    "交付：合并提交，以及在合并结果上跑过的检查。"),
+    }[mode]
+    out = [tr("Investigation & working rules:", "调查与开工要求：")] + rules + [""]
+    out += [tr("Red lines (an explicit permission in the user's words or the PM note above, such as to push, merge, "
+               "deploy or restart, overrides the matching line; nothing else does):",
+               "红线（上面用户原话或 PM 补充里明确授权的事，如 push、合并、部署、重启，以授权为准；其余照旧）：")] + lines
+    out += ["", deliver + " " + tr("When done, report as the appended section says, then stop.",
+                                   "完成后按末尾追加的「汇报」一段写进台账，然后停下。")]
+    return "\n".join(out)
 
 
 def thin_brief_title(ask: str) -> str:
@@ -145,6 +214,8 @@ def assemble_thin_brief_for(
     base: str | None = None,
     here: bool = False,
     project_slug_val: str = "",
+    mode: str = "code",
+    no_review: bool = False,
 ) -> str:
     """Assemble a thin-dispatch worker brief from the bundled template, verbatim `--ask`, attachments,
     recent conversation pointers, and optional PM `--note` (`pm-stuck-root-fix.md` §3.8 O-b, D4)."""
@@ -178,6 +249,7 @@ def assemble_thin_brief_for(
 
     out = template
     for key, val in (
+        ("{rules}", brief_rules_for(ctx, mode=mode, here=here, no_review=no_review)),  # before the user's words
         ("{title}", str(title or "").strip() or thin_brief_title(ask)),
         ("{pane}", pane),
         ("{where}", where),
@@ -193,11 +265,23 @@ def assemble_thin_brief_for(
 
 def write_thin_brief_for(ctx: Context, label: str, content: str) -> Path:
     """Persist an assembled thin brief under `<ledger>/sent/` so review/escalate can read `task['brief']`."""
-    ctx.home.sent_dir.mkdir(parents=True, exist_ok=True)
+    findings = scan_text(label, scope="global") + scan_text(content, scope="global")
+    if findings:
+        refs = ", ".join(dict.fromkeys(str(f["suggested_ref"]) for f in findings))
+        raise SecretDetected(
+            findings,
+            ctx.config.tr(
+                f"refused dispatch: suspected secret detected in brief ({len(findings)} match(es); "
+                f"suggested handle: {refs}). Store it with `pm.py secret set` and use a `secret://` handle instead.",
+                f"已拒绝派活：任务书检测到疑似密钥（{len(findings)} 处；建议句柄：{refs}）。"
+                "请先用 `pm.py secret set` 保存并在任务书中改用 `secret://` 句柄。",
+            ),
+        )
+    ensure_private_dir(ctx.home.sent_dir, within=ctx.home.root)
     stamp = int(ctx.clock.time() * 1000)
     safe_label = "".join(c if c.isalnum() or c in "-_" else "-" for c in (label or "task")).strip("-")[:40] or "task"
     path = ctx.home.sent_dir / f"thin-{safe_label}-{stamp}.md"
-    path.write_text(content, encoding="utf-8")
+    write_atomic(path, content.encode("utf-8"), mode=0o600)
     return path
 
 
@@ -213,10 +297,6 @@ def tui_agent_gone_for(ctx: Context, pane: str) -> bool:
     return bool(listing) and pane not in {x.get("pane_id") for x in listing}
 
 
-def tui_agent_gone(pane: str) -> bool:
-    return tui_agent_gone_for(Context.from_env(), pane)
-
-
 def ask_rule_for(ctx: Context) -> str:
     """Said with every Fable question: the way past it is the user's answer, never another model."""
     return ctx.config.tr(
@@ -228,20 +308,12 @@ def ask_rule_for(ctx: Context) -> str:
     )
 
 
-def ask_rule() -> str:
-    return ask_rule_for(Context.from_env())
-
-
 def no_fable_answer_for(ctx: Context, profile: str) -> str:
     """The question card's answer for a user who has no Fable at all."""
     return ctx.config.tr(
         f'No Fable: use {profile} without the advisor, and set "fable": false in config.json',
         f'没有 Fable：改用不带 advisor 的 {profile}，并在 config.json 里设置 "fable": false',
     )
-
-
-def no_fable_answer(profile: str) -> str:
-    return no_fable_answer_for(Context.from_env(), profile)
 
 
 def advisor_refused_for(ctx: Context, a: Any) -> str:
@@ -254,10 +326,6 @@ def advisor_refused_for(ctx: Context, a: Any) -> str:
         f"没有 Fable：改用不带 advisor 的 hard（`--profile {a.profile or 'hard'} --advisor none`），"
         f"并在 config.json 里设置 \"fable\": false，以后 hard 不带 advisor，也不会再用 Fable。",
     )
-
-
-def advisor_refused(a: Any) -> str:
-    return advisor_refused_for(Context.from_env(), a)
 
 
 def hold_exited_for(
@@ -339,10 +407,6 @@ def held_task_for(
     )
 
 
-def held_task(repo: str, branch: str | None, title: str | None = None) -> dict[str, Any] | None:
-    return held_task_for(Context.from_env(), repo, branch, title=title)
-
-
 def dispatch_note_for(ctx: Context, spec: Any) -> str:
     text = f"dispatched to {spec.name} ({worker_summary(spec)})"
     if spec.advisor_dropped:
@@ -357,10 +421,6 @@ def dispatch_note_for(ctx: Context, spec: Any) -> str:
         + (f"; {pool}" if pool else "")
         + ("; " + ctx.config.tr(*PREAPPROVED) if getattr(spec, "preapproved", False) else "")
     )
-
-
-def dispatch_note(a: Any) -> str:
-    return dispatch_note_for(Context.from_env(), a)
 
 
 def worker_argv_for(

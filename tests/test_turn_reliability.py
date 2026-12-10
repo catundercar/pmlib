@@ -153,12 +153,12 @@ class TurnAndDeliveryReliabilityTest(unittest.TestCase):
             self.assertEqual(events[0]["msg_id"], "u-msg-1")
             self.assertEqual(events[0]["text"], "先修跨时区")
 
-            # Single-typist Deliverer types u-msg-1 cleanly into PM terminal.
+            # The transport carries the envelope ID with the original body.
             d = Deliverer(self.ctx, self.repo)
             dummy_changes = type("C", (), {"terminals": set(), "files": []})()
             d.look(dummy_changes, {}, {})
             self.assertEqual(len(sent_calls), 1)
-            self.assertEqual(sent_calls[0], ("t182", "先修跨时区"))
+            self.assertEqual(sent_calls[0], ("t182", f"#{r1['env_id']}\n先修跨时区"))
 
             # When PM terminal is blocked on a dialog, `project send` queues with blocked_prompt reason.
             self.ctx.hc.terminals["t182"]["status"] = {"state": "blocked"}
@@ -176,11 +176,465 @@ class TurnAndDeliveryReliabilityTest(unittest.TestCase):
             self.ctx.hc.terminals["t182"]["status"] = {"state": "idle"}
             d.look(dummy_changes, {}, {})
             self.assertEqual(len(sent_calls), 2)
-            self.assertEqual(sent_calls[1], ("t182", "恢复后第一句"))
+            self.assertEqual(sent_calls[1], ("t182", f"#{q1['env_id']}\n恢复后第一句"))
             events_after = Conversation(self.ctx, self.repo).events()
             self.assertEqual([e.get("msg_id") for e in events_after], ["u-msg-1", "u-msg-2"])
         finally:
             self.ctx.hc.send = orig_send  # type: ignore[method-assign]
+
+    def test_concurrent_sends_and_retries_return_offsets_of_their_own_rows(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        self._register_pm()
+        tracker = TurnTracker(self.ctx, self.repo)
+        gate = Barrier(6)
+
+        def send(mid):
+            gate.wait(timeout=5)
+            return tracker.send_user_message(msg_id=mid, text=mid)
+
+        ids = ["message-a", "message-b", "message-a", "message-c", "message-b", "message-a"]
+        with ThreadPoolExecutor(max_workers=len(ids)) as pool:
+            results = list(pool.map(send, ids))
+        with tracker.files.conversation.open("rb") as log:
+            rows = {}
+            for raw in log:
+                row = json.loads(raw)
+                rows[row["msg_id"]] = (row["env_id"], row["seq"], log.tell())
+        self.assertEqual(len(tracker.pm_mailbox.active_items()), 3)
+        self.assertEqual(len(Conversation(self.ctx, self.repo).events()), 3)
+        self.assertEqual(len(tracker.read()["inbox"]), 3)
+        for ack in results:
+            self.assertEqual((ack["env_id"], ack["seq"], ack["offset"]), rows[ack["msg_id"]])
+        self.assertEqual(sum(bool(r.get("deduped")) for r in results), 3)
+
+    def test_interrupted_send_repairs_receipt_without_republishing_user_row(self):
+        from unittest.mock import patch
+
+        self._register_pm()
+        tracker = TurnTracker(self.ctx, self.repo)
+        for mid, failure in (("message-a", "append_event_receipt"), ("message-b", "_write_state_unlocked")):
+            target = self.ctx.store if failure == "append_event_receipt" else tracker
+            with patch.object(target, failure, side_effect=OSError("write interrupted")):
+                with self.assertRaises(OSError):
+                    tracker.send_user_message(msg_id=mid, text="original")
+            ack = tracker.send_user_message(msg_id=mid, text="retry")
+            self.assertTrue(ack["deduped"])
+            rows = [e for e in Conversation(self.ctx, self.repo).events() if e.get("msg_id") == mid]
+            self.assertEqual([(e["seq"], e["text"]) for e in rows], [(ack["seq"], "original")])
+            self.assertEqual(ack["offset"], tracker.files.conversation.stat().st_size)
+
+    def test_torn_conversation_write_retry_returns_only_readable_receipts(self):
+        from unittest.mock import patch
+
+        self._register_pm()
+        tracker = TurnTracker(self.ctx, self.repo)
+        log = tracker.files.conversation
+        first = tracker.send_user_message(msg_id="message-a", text="one")
+        inode = log.stat().st_ino
+        write = os.write
+        short = False
+
+        def interrupt_write(fd, data):
+            nonlocal short
+            if os.fstat(fd).st_ino == inode:
+                if short:
+                    raise OSError("disk full")
+                short = True
+                return write(fd, data[:10])
+            return write(fd, data)
+
+        with patch("pmlib.store.os.write", side_effect=interrupt_write), self.assertRaises(OSError):
+            tracker.send_user_message(msg_id="message-b", text="two")
+        self.assertEqual(log.stat().st_size, first["offset"] + 10)
+        retry = tracker.send_user_message(msg_id="message-b", text="two")
+        self.assertTrue(retry["deduped"])
+        last = tracker.send_user_message(msg_id="message-c", text="three")
+        with log.open("rb") as stream:
+            for seq, receipt in enumerate((first, retry, last), start=1):
+                row = json.loads(stream.readline())
+                self.assertEqual((row["seq"], row["msg_id"], stream.tell()),
+                                 (seq, receipt["msg_id"], receipt["offset"]))
+                self.assertEqual(receipt["seq"], seq)
+            self.assertEqual(stream.read(), b"")
+
+    def test_migrated_outbox_reuses_legacy_user_msg_id_and_offset(self):
+        self._register_pm()
+        tracker = TurnTracker(self.ctx, self.repo)
+        conv = Conversation(self.ctx, self.repo)
+        original_end = conv.record("user", msg_id="message-a", text="original", source="ui")
+        original = conv.events()[0]
+        tracker.files.pm_turn.write_text(json.dumps({"outbox": [{
+            "msg_id": "message-a", "text": "original", "queued_ms": 1000,
+        }]}))
+        receipt = tracker.send_user_message(msg_id="message-a", text="original")
+        self.assertTrue(receipt["deduped"])
+        self.assertFalse(receipt["env_id"].startswith("legacy:"))
+        self.assertEqual((receipt["seq"], receipt["offset"], receipt["at_ms"]),
+                         (original["seq"], original_end, original["at_ms"]))
+        self.assertEqual(conv.events(), [original])
+
+    def test_retry_after_receipt_and_completed_item_eviction_uses_original_offset(self):
+        from unittest.mock import patch
+
+        self._register_pm()
+        tracker = TurnTracker(self.ctx, self.repo)
+        with patch("pmlib.project.turn_state.RECENT_MSG_LIMIT", 1), patch("pmlib.messaging.mailbox.RECENT_COMPLETED_LIMIT", 1):
+            for mid in ("message-a", "message-b"):
+                sent = tracker.send_user_message(msg_id=mid, text=mid)
+                if mid == "message-a":
+                    first = sent
+                tracker.pm_mailbox.transition(sent["env_id"], "typed")
+                tracker.pm_mailbox.transition(sent["env_id"], "consumed")
+                tracker.pm_mailbox.transition(sent["env_id"], "answered")
+                self.clock.advance(1)
+            self.assertNotIn("message-a", tracker.read()["recent_msg_ids"])
+            self.assertIsNone(tracker.pm_mailbox.get(first["env_id"]))
+            again = tracker.send_user_message(msg_id="message-a", text="message-a")
+            for key in ("msg_id", "seq", "offset", "at_ms", "env_id", "mailbox_seq"):
+                self.assertEqual(again[key], first[key], key)
+            self.assertEqual(len(Conversation(self.ctx, self.repo).events()), 2)
+
+    def test_ack_reason_tracks_busy_and_confirmed_gone_endpoints(self):
+        self._register_pm()
+        tracker = TurnTracker(self.ctx, self.repo)
+        self.ctx.hc.terminals["t182"]["status"]["state"] = "working"
+        busy = tracker.send_user_message(msg_id="message-a", text="one")
+        self.assertEqual((busy["status"], busy["reason"]), ("queued", "pre_working"))
+        self.ctx.hc.terminals["t182"]["state"] = "exited"
+        tracker.files.seat_state.write_text("{}")
+        gone = tracker.send_user_message(msg_id="message-b", text="two")
+        self.assertEqual((gone["state"], gone["reason"]), ("accepted", "endpoint_gone"))
+        self.assertEqual(tracker.pm_mailbox.get(gone["env_id"]).hold_reason, "endpoint_gone")
+        tracker.files.next_session.write_text(json.dumps({"created_ts": self.clock.time()}))
+        starting = tracker.send_user_message(msg_id="message-c", text="three")
+        self.assertEqual(starting["reason"], "starting")
+
+    def _codex_project(self):
+        from pmlib.caller import Caller
+
+        self._register_pm(agent="codex")
+        self.ctx.pane = "hc:t182"
+        self.ctx.hc_terminal = "t182"
+        self.ctx.caller = Caller(self.ctx)
+        return TurnTracker(self.ctx, self.repo)
+
+    def _submit(self, prompt, **fields):
+        import io
+        from unittest import mock
+
+        data = {"hook_event_name": "UserPromptSubmit", "cwd": str(self.repo),
+                "session_id": "codex-1", "prompt": prompt, **fields}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))):
+            hooks.cmd_hook_turn(None, ctx=self.ctx)
+
+    def test_hook_reconciles_seq_22_with_terminal_prefix(self):
+        from pmlib.events.supervisor import EndpointDriver
+
+        tracker = self._codex_project()
+        conv = Conversation(self.ctx, self.repo)
+        for _ in range(21):
+            conv.record("pm", text="prior turn")
+        text = "# @#2 请检查这张图\n\n/files/1796116228128-image.png"
+        sent = tracker.send_user_message(msg_id="u-22", text=text)
+        reg = self.ctx.store.registration(self.slug)
+        EndpointDriver(self.ctx, self.repo).drive_pm_endpoint(reg, self.ctx.hc.get_raw("t182"))
+        payload = self.ctx.hc.sent[0][1]
+        self.assertEqual(payload, f"#{sent['env_id']}\n{text}")
+        self.clock.advance(2.322)
+        self._submit("打" + payload)
+
+        users = [e for e in conv.events() if e["type"] == "user"]
+        self.assertEqual([(e["seq"], e["text"]) for e in users], [(22, text)])
+        self.assertEqual(tracker.read()["active_msg_ids"], ["u-22"])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "consumed")
+
+    def test_hook_keeps_same_words_with_different_attachments(self):
+        tracker = self._codex_project()
+        text = "请看图\n\n/files/a b.png"
+        sent = tracker.send_user_message(msg_id="u-22", text=text)
+        tracker.pm_mailbox.transition(sent["env_id"], "typed", now_ms=int(self.clock.time() * 1000))
+        self.clock.advance(2.322)
+        other = text.replace("a b.png", "b.png")
+        self._submit(other)
+        self.assertEqual([e["text"] for e in Conversation(self.ctx, self.repo).events()
+                          if e["type"] == "user"], [text, other])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "typed")
+
+    def test_hook_prefers_structured_delivery_id_over_equal_text(self):
+        tracker = self._codex_project()
+        for key in ("first", "second"):
+            sent = tracker.send_user_message(msg_id=key, text="同一句")
+            tracker.pm_mailbox.transition(sent["env_id"], "typed", now_ms=int(self.clock.time() * 1000))
+        self._submit("同一句", msg_id="second", env_id=sent["env_id"])
+        self.assertEqual(tracker.read()["active_msg_ids"], ["second"])
+        first = tracker.pm_mailbox.get_by_key("ui:demo:first")
+        self.assertEqual(first.state, "typed")
+        # A replay by msg_id is idempotent. An envelope cited in ordinary prose is just text.
+        self.assertEqual(tracker.consume_ui_prompt("同一句", msg_id="second"), (True, ["second"], ""))
+        ref = f"#{first.envelope.env_id} 是哪条消息？"
+        self.assertEqual(tracker.consume_ui_prompt(ref), (False, [], ref))
+        self.assertEqual(tracker.consume_ui_prompt(f"#{first.envelope.env_id} 同一句"), (True, ["first"], ""))
+
+    def test_echo_uses_delivery_and_transcript_times(self):
+        tracker = self._codex_project()
+        text = "这是排队后才投递的消息，请核实\n\n/files/delayed.png"
+        sent = tracker.send_user_message(msg_id="u-delayed", text=text)
+        self.clock.advance(600)
+        typed_ms = int(self.clock.time() * 1000)
+        tracker.pm_mailbox.transition(sent["env_id"], "typed", now_ms=typed_ms)
+        self.clock.advance(60)
+        self.assertEqual(tracker.consume_ui_prompt(text), (False, [], text))
+        self.assertEqual(tracker.consume_ui_prompt("打" + text, observed_ms=typed_ms + 2322),
+                         (True, ["u-delayed"], ""))
+        # A later terminal turn can intentionally repeat the same text.
+        self._submit(text)
+        self.assertEqual([e["text"] for e in Conversation(self.ctx, self.repo).events()
+                          if e["type"] == "user"], [text, text])
+
+    def test_attachment_placeholders_and_coalesced_paths(self):
+        pool = [{"text": "看图\n\nC:\\files\\a b.png"}, {"text": "看图\n\nC:\\files\\a  b.png"}]
+        self.assertIsNone(match_coalesced_prompt_prefix("[Image #1]看图", pool))
+        self.assertIsNone(match_coalesced_prompt_prefix("[Image #1]看图", pool[:1]))
+        self.assertEqual(match_coalesced_prompt_prefix(pool[1]["text"].replace("\n", "\r\n"), pool), ([1], ""))
+        mixed = [{"text": "看图\n/files/a.png\n/files/b.pdf"}]
+        self.assertIsNone(match_coalesced_prompt_prefix("看图\n[Image #1]\n/files/b.pdf", mixed))
+        self.assertIsNone(match_coalesced_prompt_prefix("看图\n[Image #1]\n/files/c.pdf", mixed))
+        self.assertIsNone(match_coalesced_prompt_prefix("C:/files/a.png", [{"text": "/files/a.png"}],
+                                                        prefix_candidates=(0,)))
+        self.assertIsNone(match_coalesced_prompt_prefix("看图\n\n/files/a.png\n/files/b.png",
+                                                        [{"text": "看图\n\n/files/a.png"}]))
+
+    def test_noisy_prompt_requires_recent_attempt_and_unique_complete_suffix(self):
+        tracker = self._codex_project()
+        text = "看看这个\n\n/files/image.png"
+        sent = tracker.send_user_message(msg_id="u-first", text=text)
+        now = int(self.clock.time() * 1000)
+        self.assertEqual(tracker.consume_ui_prompt("打" + text)[1], [])
+        tracker.pm_mailbox.record_intent(sent["env_id"], pre_turn=1, pre_status_ms=0, now_ms=now)
+        other = tracker.send_user_message(msg_id="u-again", text=text)
+        tracker.pm_mailbox.transition(other["env_id"], "typed", now_ms=now)
+        self.assertEqual(tracker.consume_ui_prompt("打" + text)[1], [])
+        tracker.pm_mailbox.transition(other["env_id"], "failed", now_ms=now)
+        shared = tracker.send_user_message(msg_id="same-path", text="再看一次\n/files/image.png")
+        tracker.pm_mailbox.transition(shared["env_id"], "typed", now_ms=now)
+        self.assertEqual(tracker.consume_ui_prompt("打" + text)[1], [])
+        tracker.pm_mailbox.transition(shared["env_id"], "failed", now_ms=now)
+        for prompt in ("另一段完整句子" + text, "打" + text + "再看看", "打" + text.replace("这个", "那个")):
+            self.assertEqual(tracker.consume_ui_prompt(prompt), (False, [], prompt))
+        self.clock.advance(90)  # past the transport timeout, even if a stale intent remains
+        self.assertEqual(tracker.consume_ui_prompt("打" + text)[1], [])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "accepted")
+
+    def test_extra_missing_or_substituted_attachments_preserve_the_entire_message(self):
+        tracker = self._codex_project()
+        text = "请看附件\n\n/files/a.pdf"
+        sent = tracker.send_user_message(msg_id="pdf", text=text)
+        tracker.pm_mailbox.transition(sent["env_id"], "typed", now_ms=int(self.clock.time() * 1000))
+        self.clock.advance(2.322)
+        others = [text + "\n[Image #1]", "[Image #1]" + text, "请看附件\n[Image #1]",
+                  "请看附件", text + "\n/files/a.pdf", text.replace("a.pdf", "a.jpg")]
+        for other in others:
+            with self.subTest(other=other):
+                self.assertEqual(tracker.consume_ui_prompt(other, msg_id="pdf"), (False, [], other))
+                self._submit(other)
+        users = [e["text"] for e in Conversation(self.ctx, self.repo).events() if e["type"] == "user"]
+        self.assertEqual(users, [text, *others])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "typed")
+
+    def test_plain_text_negation_is_a_new_user_message(self):
+        tracker = self._codex_project()
+        text = "要把这条记录移动到归档目录"
+        sent = tracker.send_user_message(msg_id="archive", text=text)
+        tracker.pm_mailbox.transition(sent["env_id"], "typed", now_ms=int(self.clock.time() * 1000))
+        self.clock.advance(2.322)
+        self._submit("不" + text)
+        self.assertEqual([e["text"] for e in Conversation(self.ctx, self.repo).events()
+                          if e["type"] == "user"], [text, "不" + text])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "typed")
+        self.assertEqual(tracker.consume_ui_prompt("打" + text, msg_id="archive"), (True, ["archive"], ""))
+
+    def test_hook_while_send_waits_for_draft(self):
+        from pmlib.events.supervisor import EndpointDriver
+
+        tracker = self._codex_project()
+        text = "请查看\n/files/shot.png"
+        sent = tracker.send_user_message(msg_id="in-flight", text=text)
+        send = self.ctx.hc.send
+
+        def paste(term, payload, **kw):
+            self.clock.advance(8)
+            self.assertIsNotNone(tracker.pm_mailbox.get(sent["env_id"]).intent)
+            self._submit("打" + payload)
+            return send(term, payload, **kw)
+
+        self.ctx.hc.send = paste
+        EndpointDriver(self.ctx, self.repo).drive_pm_endpoint(self.ctx.store.registration(self.slug),
+                                                             self.ctx.hc.get_raw("t182"))
+        self.assertEqual([e["text"] for e in Conversation(self.ctx, self.repo).events()
+                          if e["type"] == "user"], [text])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "consumed")
+
+    def test_echo_window_starts_at_paste_completion(self):
+        from pmlib.events.supervisor import EndpointDriver
+
+        tracker = self._codex_project()
+        text = "请查看\n/files/shot.png"
+        sent = tracker.send_user_message(msg_id="slow", text=text)
+        send = self.ctx.hc.send
+
+        def paste(term, payload, **kw):
+            self.clock.advance(8)
+            return send(term, payload, **kw)
+
+        self.ctx.hc.send = paste
+        EndpointDriver(self.ctx, self.repo).drive_pm_endpoint(self.ctx.store.registration(self.slug),
+                                                             self.ctx.hc.get_raw("t182"))
+        typed_ms = int(self.clock.time() * 1000)
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).typed_ms, typed_ms)
+        self.assertEqual(tracker.consume_ui_prompt("打" + text, observed_ms=typed_ms + 5001)[1], [])
+        self.clock.advance(2.322)
+        self.assertEqual(tracker.consume_ui_prompt("打" + self.ctx.hc.sent[0][1]), (True, ["slow"], ""))
+
+    def test_hook_consumes_noisy_segment_and_records_only_new_followup(self):
+        tracker = self._codex_project()
+        text = "# @#2 请看附件\n\n/files/photo.png"
+        sent = tracker.send_user_message(msg_id="original", text=text)
+        tracker.pm_mailbox.transition(sent["env_id"], "typed", now_ms=int(self.clock.time() * 1000))
+        self.clock.advance(2.322)
+        followup = "再看这张\n/files/new.png"
+        self._submit("打" + text + "\n" + followup)
+        self.assertEqual([e["text"] for e in Conversation(self.ctx, self.repo).events()
+                          if e["type"] == "user"], [text, followup])
+        self.assertEqual(tracker.read()["active_msg_ids"], ["original"])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "consumed")
+
+    def _agy_echo_session(self):
+        from pmlib.events.supervisor import EndpointDriver
+
+        reg = self._register_pm(agent="agy", terminal="terminal-a")
+        path = self.agy_dir / "brain/session-a/.system_generated/logs/transcript_full.jsonl"
+        path.parent.mkdir(parents=True)
+        watcher = AgyTranscriptWatcher(self.ctx, agy_dir=self.agy_dir)
+        step = 0
+
+        def observe(text):
+            nonlocal step
+            row = {"step_index": step, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                   "created_at": _utc_iso(self.clock.time()).split(".")[0] + "Z",
+                   "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"}
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row) + "\n")
+            step += 1
+            return watcher.sync(self.repo)
+
+        observe(f"[from pm.py rotate] pm-{self.slug} ({self.repo})")
+        self.clock.advance(0.529)
+        driver = EndpointDriver(self.ctx, self.repo)
+        return (TurnTracker(self.ctx, self.repo), observe,
+                lambda: driver.drive_pm_endpoint(reg, self.ctx.hc.get_raw("terminal-a")))
+
+    def test_agy_quoted_echo_before_ack(self):
+        tracker, observe, deliver = self._agy_echo_session()
+        text = "> [引用](quote:message-a)\n> 一段被引用的文字。\n\n请逐项核对并保留这些换行。"
+        sent = tracker.send_user_message(msg_id="message-a", text=text)
+
+        def paste(term, payload, **kwargs):
+            self.assertIsNotNone(tracker.pm_mailbox.get(sent["env_id"]).intent)
+            observe(payload)
+            return {"ok": True, "started": True}
+
+        self.ctx.hc.send = paste
+        deliver()
+        self.assertEqual([(r.get("msg_id"), r["text"]) for r in Conversation(self.ctx, self.repo).events()],
+                         [("message-a", text)])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "consumed")
+
+    def test_agy_second_precision_on_legacy_inflight_and_typed_sends(self):
+        tracker, observe, _ = self._agy_echo_session()
+        for mid, state in (("message-a", "accepted"), ("message-b", "typed")):
+            env_id = tracker.send_user_message(msg_id=mid, text="好")["env_id"]
+            tracker.pm_mailbox.record_intent(env_id, pre_turn=1, pre_status_ms=0)
+            if state == "typed":
+                tracker.pm_mailbox.transition(env_id, "typed")
+            observe("好")
+            self.assertEqual(tracker.pm_mailbox.get(env_id).state, "consumed")
+        observe("好")
+        users = [r for r in Conversation(self.ctx, self.repo).events() if r["type"] == "user"]
+        self.assertEqual([r.get("msg_id") for r in users], ["message-a", "message-b", None])
+
+    def test_agy_equal_short_sends_and_terminal_input_after_ack(self):
+        tracker, observe, deliver = self._agy_echo_session()
+        payloads = []
+        for mid in ("message-a", "message-b"):
+            tracker.send_user_message(msg_id=mid, text="好")
+            deliver()
+            payloads.append(self.ctx.hc.sent[-1][1])
+        observe("好")
+        for mid in ("message-a", "message-b"):
+            item = tracker.pm_mailbox.get_by_key(f"ui:{self.slug}:{mid}")
+            self.assertEqual(item.state, "typed")
+        self.clock.advance(3600)
+        observe("\n".join(reversed(payloads)))
+        observe(payloads[0])
+        observe("好")
+        users = [r for r in Conversation(self.ctx, self.repo).events() if r["type"] == "user"]
+        self.assertEqual([(r.get("msg_id"), r["text"]) for r in users],
+                         [("message-a", "好"), ("message-b", "好"), (None, "好"), (None, "好")])
+        self.assertNotEqual(payloads[0], payloads[1])
+
+    def test_agy_mixed_legacy_and_anchored_echoes_in_transcript_order(self):
+        tracker, observe, deliver = self._agy_echo_session()
+        old = tracker.send_user_message(msg_id="message-a", text="好")["env_id"]
+        tracker.pm_mailbox.record_intent(old, pre_turn=1, pre_status_ms=0)
+        tracker.pm_mailbox.transition(old, "typed", clear_intent=True)
+        new = tracker.send_user_message(msg_id="message-b", text="好")["env_id"]
+        deliver()
+        observe("好\n" + self.ctx.hc.sent[-1][1] + "\n终端补充")
+        self.assertEqual([tracker.pm_mailbox.get(e).state for e in (old, new)], ["consumed", "consumed"])
+        self.assertCountEqual(tracker.read()["active_msg_ids"], ["message-a", "message-b"])
+        users = [r for r in Conversation(self.ctx, self.repo).events() if r["type"] == "user"]
+        self.assertEqual([(r.get("msg_id"), r["text"]) for r in users],
+                         [("message-a", "好"), ("message-b", "好"), (None, "终端补充")])
+
+    def test_agy_fenced_delivery_is_literal_and_only_an_outside_anchor_consumes(self):
+        tracker, observe, deliver = self._agy_echo_session()
+        env = tracker.send_user_message(msg_id="message-a", text="好")["env_id"]
+        deliver()
+        payload = self.ctx.hc.sent[-1][1]
+        quoted = "请解释这段记录\n```text\n" + payload + "\n```"
+        unclosed = "~~~~text\n~~~\n" + payload
+        listed = "- ```text\n  " + payload.replace("\n", "\n  ") + "\n  ```"
+        observe(unclosed)
+        observe(listed)
+        self.assertEqual(tracker.pm_mailbox.get(env).state, "typed")
+        observe(quoted + "\n" + payload)
+        self.assertEqual(tracker.pm_mailbox.get(env).state, "consumed")
+        observe(quoted)
+        users = [r for r in Conversation(self.ctx, self.repo).events() if r["type"] == "user"]
+        self.assertEqual([(r.get("msg_id"), r["text"]) for r in users],
+                         [("message-a", "好"), (None, unclosed), (None, listed), (None, quoted), (None, quoted)])
+
+    def test_agy_literal_closing_tag_in_delivered_body(self):
+        tracker, observe, deliver = self._agy_echo_session()
+        text = "请解释 </USER_REQUEST>，以及下面的例子。\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"
+        sent = tracker.send_user_message(msg_id="message-a", text=text)
+        deliver()
+        observe(self.ctx.hc.sent[-1][1])
+        users = [r for r in Conversation(self.ctx, self.repo).events() if r["type"] == "user"]
+        self.assertEqual([(r.get("msg_id"), r["text"]) for r in users], [("message-a", text)])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "consumed")
+
+    def test_agy_preserves_draft_adjacent_to_delivery(self):
+        tracker, observe, deliver = self._agy_echo_session()
+        sent = tracker.send_user_message(msg_id="message-a", text="好")
+        deliver()
+        draft = "我的草稿"
+        observe(draft + self.ctx.hc.sent[-1][1])
+        users = [r for r in Conversation(self.ctx, self.repo).events() if r["type"] == "user"]
+        self.assertEqual([(r.get("msg_id"), r["text"]) for r in users], [("message-a", "好"), (None, draft)])
+        self.assertEqual(tracker.pm_mailbox.get(sent["env_id"]).state, "consumed")
 
     def test_busy_turn_coalesced_messages_in_agy_do_not_duplicate_and_preopened_session_attaches(self) -> None:
         # 1. Open agy 10 minutes BEFORE `pm.py claim`: pre-claim turns must be skipped, post-claim turns synced!
@@ -199,7 +653,6 @@ class TurnAndDeliveryReliabilityTest(unittest.TestCase):
 
         # Now at `self.base_ts`, user claims PM in that same agy session!
         self._register_pm(agent="agy", terminal="t182", claimed=self.clock.now_sec())
-        self.ctx.hc.send = lambda term, text, **kw: {"ok": True, "started": True}  # type: ignore[method-assign]
 
         # User sends 2 messages from UI and single-typist Deliverer types them to agy:
         tracker = TurnTracker(self.ctx, self.repo)
@@ -215,7 +668,7 @@ class TurnAndDeliveryReliabilityTest(unittest.TestCase):
         post_rows = [
             {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
              "created_at": _utc_iso(self.base_ts, 2),
-             "content": "<USER_REQUEST>\n先别动 UI\n顺便把跨时区单测补上\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"},
+             "content": "<USER_REQUEST>\n" + "\n".join(text for _, text in self.ctx.hc.sent) + "\n</USER_REQUEST>"},
             {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
              "created_at": _utc_iso(self.base_ts, 4),
              "tool_calls": [{"id": "tc1", "name": "run_command", "args": {"toolSummary": "Run unit tests"}}],

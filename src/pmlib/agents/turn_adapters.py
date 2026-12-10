@@ -13,6 +13,7 @@ import re
 from typing import Any, Mapping, Protocol
 
 from ..osutil import clip
+from .base import normalize_session_kind
 
 try:
     from .transcripts import INPUT_FIELDS, claude_folder
@@ -59,6 +60,11 @@ _ISO_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?
 _CLAUDE_USER_INTERRUPT_RE = re.compile(r"^\[Request interrupted by user\b", re.I)
 
 STEP_READ_MAX = 4 << 20
+_CLAUDE_API_RETRY_THRESHOLD = 3
+_CLAUDE_API_RETRY_MAX_GAP_MS = 120_000
+_CLAUDE_API_RETRY_STATE_LIMIT = 64
+_CLAUDE_TOOL_PROGRESS_SUBTYPES = frozenset({"tool_progress", "bash_progress", "mcp_progress", "agent_progress"})
+_CLAUDE_TURN_BOUNDARY_SUBTYPES = frozenset({"stop_hook_summary", "turn_duration", "compact_boundary"})
 
 
 def tidy_line(value: str, home_str: str = "") -> str:
@@ -188,6 +194,9 @@ class ClaudeTurnAdapter:
     consumes_prompts = True
     stream_idle_budget_s = 300
 
+    def __init__(self) -> None:
+        self._api_retry_state: dict[str, dict[str, Any]] = {}
+
     def transcript_path(
         self,
         reg: Mapping[str, Any],
@@ -212,13 +221,49 @@ class ClaudeTurnAdapter:
 
     def steps(self, path: Path, offset: int, *, home_str: str = "") -> tuple[list[dict[str, Any]], int]:
         rows, new_offset = _read_complete_lines(path, offset)
+        if not rows and new_offset == offset:
+            return [], new_offset
+
+        key = str(path)
+        prev = self._api_retry_state.get(key)
+        if prev is not None and offset > 0 and new_offset >= offset and prev.get("offset") == offset:
+            api_streak = int(prev.get("count") or 0)
+            last_api_ts: int | None = prev.get("last_ts")
+        else:
+            api_streak = 0
+            last_api_ts = None
+
         obs: list[dict[str, Any]] = []
         for row in rows:
             if row.get("isSidechain"):
                 continue
             ts = _parse_ts_ms(row.get("timestamp"))
             rtype = str(row.get("type") or "")
-            if rtype == "user":
+            if rtype == "api-request":
+                if (
+                    api_streak > 0
+                    and ts is not None
+                    and last_api_ts is not None
+                    and (ts - last_api_ts) > _CLAUDE_API_RETRY_MAX_GAP_MS
+                ):
+                    api_streak = 0
+                api_streak += 1
+                if ts is not None:
+                    last_api_ts = ts
+                if api_streak >= _CLAUDE_API_RETRY_THRESHOLD:
+                    item_retry: dict[str, Any] = {
+                        "src": "transcript:claude",
+                        "kind": "step_error",
+                        "retrying": True,
+                        "attempt": api_streak,
+                        "message": f"upstream api-request retrying (attempt {api_streak})",
+                    }
+                    if ts is not None:
+                        item_retry["t"] = ts
+                    obs.append(item_retry)
+            elif rtype == "user":
+                api_streak = 0
+                last_api_ts = None
                 msg = row.get("message") if isinstance(row.get("message"), Mapping) else {}
                 content = msg.get("content")
                 if isinstance(content, str) and _CLAUDE_USER_INTERRUPT_RE.match(content.strip()):
@@ -245,6 +290,8 @@ class ClaudeTurnAdapter:
                                 item_int["t"] = ts
                             obs.append(item_int)
             elif rtype == "assistant":
+                api_streak = 0
+                last_api_ts = None
                 msg = row.get("message") if isinstance(row.get("message"), Mapping) else {}
                 content = msg.get("content")
                 stop_reason = str(msg.get("stop_reason") or "")
@@ -278,12 +325,32 @@ class ClaudeTurnAdapter:
                     if ts is not None:
                         item["t"] = ts
                     obs.append(item)
-            elif rtype == "system" and str(row.get("subtype") or "") in ("api_error", "error"):
-                err_txt = str(row.get("error") or row.get("message") or row.get("content") or "")
-                item = {"src": "transcript:claude", "kind": "step_error", "message": clip(err_txt, 200)}
-                if ts is not None:
-                    item["t"] = ts
-                obs.append(item)
+            elif rtype == "progress":
+                pdata = row.get("data") if isinstance(row.get("data"), Mapping) else {}
+                ptype = str(pdata.get("type") or row.get("subtype") or "")
+                if ptype in _CLAUDE_TOOL_PROGRESS_SUBTYPES:
+                    api_streak = 0
+                    last_api_ts = None
+            elif rtype == "system":
+                subtype = str(row.get("subtype") or "")
+                if subtype in ("api_error", "error"):
+                    err_txt = str(row.get("error") or row.get("message") or row.get("content") or "")
+                    item = {"src": "transcript:claude", "kind": "step_error", "message": clip(err_txt, 200)}
+                    if ts is not None:
+                        item["t"] = ts
+                    obs.append(item)
+                elif subtype in _CLAUDE_TURN_BOUNDARY_SUBTYPES:
+                    api_streak = 0
+                    last_api_ts = None
+
+        if len(self._api_retry_state) >= _CLAUDE_API_RETRY_STATE_LIMIT and key not in self._api_retry_state:
+            oldest_key = next(iter(self._api_retry_state))
+            self._api_retry_state.pop(oldest_key, None)
+        self._api_retry_state[key] = {
+            "offset": new_offset,
+            "count": api_streak,
+            "last_ts": last_api_ts,
+        }
         return obs, new_offset
 
     def screen_hint(self, text: str) -> str:
@@ -552,13 +619,7 @@ _ADAPTERS: dict[str, TurnAdapter] = {
 
 def adapter_for(kind: str) -> TurnAdapter:
     """Return the `TurnAdapter` for `kind` (`claude`, `codex`, `agy`, `pi`, or fallback)."""
-    norm = str(kind or "").strip().lower()
-    if norm in ("claude", "claude-code"):
-        return _ADAPTERS["claude"]
-    if norm in ("codex",):
-        return _ADAPTERS["codex"]
-    if norm in ("agy", "antigravity"):
-        return _ADAPTERS["agy"]
-    if norm in ("pi",):
-        return _ADAPTERS["pi"]
+    norm = normalize_session_kind(kind)
+    if norm in ("claude", "codex", "agy", "pi"):
+        return _ADAPTERS[norm]
     return _ADAPTERS["other"]

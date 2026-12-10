@@ -5,13 +5,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import time
 from typing import Any
 
 from ..context import Context
 from ..home import project_slug
-from ..osutil import clip
-from ..store import _stamp_to_ms, file_lock, local_tz_offset, lock_file, replace_task_file, unlock_file, valid_slug, write_atomic
+from ..osutil import clip, is_bare_hc_notice, strip_internal_protocol
+from ..store import (
+    _CACHE_LOCK,
+    _EVENTS_AFTER_CACHE,
+    _EVENTS_AFTER_CACHE_MAX,
+    _racy_stat_window_ns,
+    _stamp_to_ms,
+    file_lock,
+    local_tz_offset,
+    lock_file,
+    replace_task_file,
+    unlock_file,
+    valid_slug,
+    write_atomic,
+)
 
 
 RECEIPT_LIMIT = 50
@@ -33,11 +48,22 @@ def read_receipts(path: str | Path) -> list[dict[str, Any]]:
 def conversation_events(path: str | Path) -> list[dict[str, Any]]:
     """The events of the conversation log at `path`, oldest first; none when it cannot be read."""
     try:  # lines end at "\n" only: the user's words may hold U+2028 and the like, which splitlines() also breaks at
-        lines = Path(path).read_text(errors="replace").split("\n")
+        raw = Path(path).read_bytes()
     except OSError:
         return []
+    non_empty = [line for line in raw.split(b"\n") if line]
+    if not non_empty:
+        return []
+    try:
+        parsed = json.loads(b"[" + b",".join(non_empty) + b"]")
+        if isinstance(parsed, list):
+            return [e for e in parsed if isinstance(e, dict)]
+    except (UnicodeDecodeError, ValueError):
+        pass
     events = []
-    for line in lines:
+    for line in raw.decode("utf-8", errors="replace").split("\n"):
+        if not line:
+            continue
         try:
             event = json.loads(line)
         except ValueError:
@@ -65,27 +91,104 @@ class Conversation:
     def path(self) -> Path:
         return self.files.conversation
 
-    def events_after(self, offset: int) -> tuple[int, list[tuple[int, dict[str, Any]]]]:
+    def events_after(self, offset: int, *, readonly: bool = False) -> tuple[int, list[tuple[int, dict[str, Any]]]]:
         """(end, [(start, event), ...]): the complete lines of the conversation log after byte offset, each with the
         byte it starts at, and the byte after the last of them. A half-written last line waits for the next look."""
         path = self.files.conversation
-        size = path.stat().st_size if path.exists() else 0
-        if size < offset:  # replaced by a shorter file: read it from the start
-            offset = 0
-        if size == offset:
-            return offset, []
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read(size - offset)
-        out, at = [], offset
-        for line in data[:data.rfind(b"\n") + 1].split(b"\n")[:-1]:
-            try:
-                event = json.loads(line)
-            except ValueError:
-                event = None
-            if isinstance(event, dict):
-                out.append((at, event))
+        p_str = str(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            with _CACHE_LOCK:
+                _EVENTS_AFTER_CACHE.pop(p_str, None)
+            return 0, []
+        size = st.st_size
+        eff_offset = 0 if size < offset else offset
+        if size == eff_offset:
+            return eff_offset, []
+
+        if readonly:
+            with _CACHE_LOCK:
+                cached = _EVENTS_AFTER_CACHE.get(p_str)
+            if (
+                cached is not None
+                and cached[4]
+                and cached[0] == st.st_ino
+                and cached[1] == size
+                and cached[2] == st.st_mtime_ns
+                and cached[3] == st.st_ctime_ns
+                and cached[5] == eff_offset
+            ):
+                return cached[6], list(cached[7])
+
+        read_started_ns = time.time_ns()
+        try:
+            with open(path, "rb") as f:
+                st_before = os.fstat(f.fileno())
+                if st_before.st_size < eff_offset:
+                    eff_offset = 0
+                if st_before.st_size == eff_offset:
+                    return eff_offset, []
+                f.seek(eff_offset)
+                data = f.read(st_before.st_size - eff_offset)
+                st_after = os.fstat(f.fileno())
+        except OSError:
+            return 0, []
+
+        nl = data.rfind(b"\n")
+        if nl < 0:
+            return eff_offset, []
+        raw_lines = data[:nl + 1].split(b"\n")[:-1]
+        out: list[tuple[int, dict[str, Any]]] = []
+        non_empty: list[bytes] = []
+        offsets: list[int] = []
+        at = eff_offset
+        for line in raw_lines:
+            if line:
+                non_empty.append(line)
+                offsets.append(at)
             at += len(line) + 1
+
+        if non_empty:
+            try:
+                parsed = json.loads(b"[" + b",".join(non_empty) + b"]")
+                if isinstance(parsed, list) and len(parsed) == len(offsets):
+                    out = [(pos, ev) for pos, ev in zip(offsets, parsed) if isinstance(ev, dict)]
+                else:
+                    raise ValueError("unexpected batch shape")
+            except (UnicodeDecodeError, ValueError):
+                for pos, line in zip(offsets, non_empty):
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        event = None
+                    if isinstance(event, dict):
+                        out.append((pos, event))
+
+        if readonly:
+            stable = (
+                st_before.st_ino == st_after.st_ino
+                and st_before.st_size == st_after.st_size
+                and st_before.st_mtime_ns == st_after.st_mtime_ns
+                and st_before.st_ctime_ns == st_after.st_ctime_ns
+                and len(data) == (st_after.st_size - eff_offset)
+            )
+            latest_stat_ns = max(st_after.st_mtime_ns, st_after.st_ctime_ns)
+            is_clean = stable and (read_started_ns - latest_stat_ns >= _racy_stat_window_ns(st_after.st_mtime_ns, st_after.st_ctime_ns))
+            with _CACHE_LOCK:
+                if p_str not in _EVENTS_AFTER_CACHE and len(_EVENTS_AFTER_CACHE) >= _EVENTS_AFTER_CACHE_MAX:
+                    _EVENTS_AFTER_CACHE.pop(next(iter(_EVENTS_AFTER_CACHE)))
+                _EVENTS_AFTER_CACHE[p_str] = (
+                    st_after.st_ino,
+                    st_after.st_size,
+                    st_after.st_mtime_ns,
+                    st_after.st_ctime_ns,
+                    is_clean,
+                    eff_offset,
+                    at,
+                    out,
+                )
+            return at, list(out)
         return at, out
 
     def _record_impl(self, kind: str, at: str | None = None, **fields: Any) -> Any:
@@ -117,60 +220,6 @@ class Conversation:
         """The events of the project's conversation log, oldest first."""
         return self.ctx.store.all_events(self.slug)
 
-    def record_receipt(
-        self,
-        text: str,
-        *,
-        at: str | None = None,
-        at_ms: int | None = None,
-        pane: str = "",
-        session: str = "",
-        msg_id: str = "",
-        msg_ids: list[str] | None = None,
-    ) -> dict[str, Any] | None:
-        """Atomically record a receipt in projects/<slug>/receipts.json as soon as the PM receives a user prompt.
-
-        Written before conversation.jsonl append so a frontend resend check sees PM receipt even if
-        conversation.jsonl is delayed or fails to write. Errors are swallowed.
-        """
-        raw = str(text or "").strip()
-        if not raw:
-            return None
-        try:
-            self.files.ensure()
-            stamp = at or self.ctx.clock.now_sec()
-            ms = int(at_ms) if at_ms is not None else int(self.ctx.clock.time() * 1000)
-            norm = " ".join(raw.split())
-            digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
-            truncated = len(raw) > RECEIPT_TEXT_LIMIT
-            entry: dict[str, Any] = {
-                "at": stamp,
-                "at_ms": ms,
-                "digest": digest,
-                "len": len(norm),
-                "text": raw[:RECEIPT_TEXT_LIMIT] if truncated else raw,
-            }
-            if truncated:
-                entry["truncated"] = True
-            if pane:
-                entry["pane"] = pane
-            if session:
-                entry["session"] = session
-            if msg_id:
-                entry["msg_id"] = str(msg_id)
-            if msg_ids:
-                clean_ids = [str(x) for x in msg_ids if x]
-                if clean_ids:
-                    entry["msg_ids"] = clean_ids
-            lock_path = self.files.receipts_lock
-            with file_lock(lock_path, timeout=5.0, lock_fn=lock_file, unlock_fn=unlock_file):
-                existing = read_receipts(self.files.receipts)
-                existing.append(entry)
-                payload = (json.dumps({"receipts": existing[-RECEIPT_LIMIT:]}, ensure_ascii=False) + "\n").encode("utf-8")
-                write_atomic(self.files.receipts, payload, replace_fn=replace_task_file)
-            return entry
-        except (OSError, TypeError, ValueError):
-            return None
 
     def receipts(self) -> list[dict[str, Any]]:
         """Recent user-message receipts for this project, oldest first."""
@@ -187,13 +236,20 @@ class Conversation:
         awaiting_reply = False
         for event in self.events():
             kind = event.get("type")
-            if kind == "user" and awaiting_reply:
-                # Words said before the reply came (taken in while the turn worked, or after a stopped turn): one reply
-                # answers them all.
-                out[-1]["user"] += "\n" + str(event.get("text") or "")
-            elif kind == "user":
-                out.append({"user": str(event.get("text") or ""), "pm": ""})
-                awaiting_reply = True
+            if kind == "user":
+                raw_txt = str(event.get("text") or "")
+                if is_bare_hc_notice(raw_txt):
+                    continue
+                txt = strip_internal_protocol(raw_txt) if ("#env_" in raw_txt or "[from" in raw_txt.lower()) else raw_txt
+                if not txt or is_bare_hc_notice(txt):
+                    continue
+                if awaiting_reply:
+                    # Words said before the reply came (taken in while the turn worked, or after a stopped turn): one reply
+                    # answers them all.
+                    out[-1]["user"] += "\n" + txt
+                else:
+                    out.append({"user": txt, "pm": ""})
+                    awaiting_reply = True
             elif kind == "agent" and not event.get("wake"):  # one with `wake` is written where it was sent, not read
                 awaiting_reply = False
             elif kind == "pm" and event.get("after") == "deliver":

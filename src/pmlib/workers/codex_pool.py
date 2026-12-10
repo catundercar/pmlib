@@ -333,14 +333,6 @@ def codex_pool(repo: str | Path | None = None) -> list[dict[str, Any]]:
     return codex_pool_for(Context.from_env(), repo)
 
 
-def allow_default_codex(repo: str | Path | None = None) -> bool:
-    return allow_default_codex_for(Context.from_env(), repo)
-
-
-def project_places(repo: str | Path) -> set[Path]:
-    return project_places_for(Context.from_env(), repo)
-
-
 def live_codex(repo: str | Path) -> list[dict[str, Any]] | None:
     return _live_codex_impl(Context.from_env(), repo)
 
@@ -369,9 +361,6 @@ def pool_started(a: Any, repo: str | Path, tries: int = 10) -> None:
     fh = _POOL_LOCK
     _POOL_LOCK = None
     release_pool_lock(Context.from_env(), fh, a, repo, tries=tries)
-
-
-_DEFAULT_POOL_STARTED = pool_started
 
 
 def codex_fast(term: str, a: Any, tries: int = 20) -> str:

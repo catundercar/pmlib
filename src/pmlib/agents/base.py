@@ -11,7 +11,7 @@ import shlex
 from typing import Any, Mapping, Sequence
 
 from .. import config as config_mod
-from ..osutil import shell_join, slugify
+from ..osutil import normalize_session_kind, shell_join, slugify
 
 
 HOOKED_KINDS = ("claude", "codex")  # their Stop hook reports a worker that stops unreported (worker_stopped)
@@ -152,6 +152,9 @@ class GenericAgent:
     def launch_wrap(self, argv: Sequence[str], *, cfg: Mapping[str, Any] | None = None) -> list[str]:
         return list(argv)
 
+    def unwrap_launcher_args(self, argv: Sequence[Any], *, cfg: Mapping[str, Any] | None = None) -> list[str] | None:
+        return None
+
     def successor_argv(self, old_args: Sequence[str], model: str, prompt: str) -> list[str]:
         return self.start_argv(model, prompt=prompt)
 
@@ -187,17 +190,230 @@ class GenericAgent:
         return ()
 
 
-def _apply_launcher(kind: str, argv: Sequence[str], cfg: Mapping[str, Any] | None) -> list[str]:
+def _launcher_spec(kind: str, cfg: Mapping[str, Any] | None) -> list[str]:
+    if kind not in ("claude", "codex"):
+        return []
     cfg_map = config_mod.config() if cfg is None else cfg
-    spec = (cfg_map.get(kind) or {}).get("launcher") if kind in ("claude", "codex") else None
-    argv_list = list(argv)
+    spec = (cfg_map.get(kind) or {}).get("launcher")
     if not isinstance(spec, list) or not spec:
+        return []
+    return [str(x) for x in spec]
+
+
+def _same_prog(actual: str, expected: str) -> bool:
+    if actual == expected:
+        return True
+    if not actual or not expected:
+        return False
+    # Only match resolved path against a bare command name (e.g. "/bin/zsh" vs "zsh");
+    # an explicit path in config (e.g. "/opt/x/claude") must match exactly.
+    return ("/" not in expected and "\\" not in expected) and Path(actual).name == expected
+
+
+def has_launcher(kind: str, *, cfg: Mapping[str, Any] | None = None, shell_only: bool = False) -> bool:
+    """Whether `config.json` configures a launcher for `kind` (optionally restricted to shell `{args}` launchers)."""
+    spec = _launcher_spec(kind, cfg)
+    if not spec:
+        return False
+    if shell_only:
+        return any("{args}" in x for x in spec)
+    return True
+
+
+def _any_launcher_configured(cfg: Mapping[str, Any] | None) -> bool:
+    return any(_launcher_spec(kind, cfg) for kind in ("claude", "codex"))
+
+
+_INTERACTIVE_JOB_CONTROL_SHELLS = frozenset({"zsh", "bash", "sh", "dash", "ksh"})
+_SET_PLUS_M_PREFIX = "set +m; "
+_HAS_NO_MONITOR_RE = re.compile(r"^\s*(?:set\s+\+m|setopt\s+no_?monitor)\b", re.I)
+_STRIP_SET_PLUS_M_RE = re.compile(r"^\s*set\s+\+m\s*;\s*")
+
+
+def _interactive_shell_cmd_index(spec: Sequence[str]) -> int | None:
+    """Return the index of the `-c` command string when `spec` invokes an interactive POSIX shell
+    (`zsh`/`bash`/`sh`/`dash`/`ksh` with both `-i` and `-c`), else None.
+
+    Interactive POSIX shells enable job control (`MONITOR`) by default, which moves child agents
+    into a separate process group so `killpg(shell_pid)` misses them. Prepending `set +m; ` keeps
+    the wrapped agent in the launcher's process group without changing user rc/function/alias semantics."""
+    if len(spec) < 3:
+        return None
+    prog = Path(str(spec[0])).name.lower().lstrip("-")
+    if prog.endswith(".exe"):
+        prog = prog[:-4]
+    if prog not in _INTERACTIVE_JOB_CONTROL_SHELLS:
+        return None
+    has_i = False
+    has_c = False
+    i = 1
+    while i < len(spec):
+        tok = str(spec[i])
+        if tok == "--":
+            return (i + 1) if (has_i and has_c and i + 1 < len(spec)) else None
+        if tok.startswith("--"):
+            if tok == "--interactive":
+                has_i = True
+            elif tok in ("--rcfile", "--init-file"):
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            flags = tok[1:]
+            if "i" in flags:
+                has_i = True
+            if "c" in flags:
+                has_c = True
+            if flags.endswith("o"):
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("+") and len(tok) > 1:
+            if tok[1:].endswith("o"):
+                i += 2
+                continue
+            i += 1
+            continue
+        return i if (has_i and has_c) else None
+    return None
+
+
+def _disable_shell_job_control(cmd: str) -> str:
+    """Prepend `set +m; ` to a POSIX shell `-c` command unless job control is already disabled or it starts with `#`."""
+    if not cmd or _HAS_NO_MONITOR_RE.match(cmd) or cmd.lstrip().startswith("#"):
+        return cmd
+    return _SET_PLUS_M_PREFIX + cmd
+
+
+def disable_interactive_shell_job_control(argv: Sequence[str]) -> list[str]:
+    """Idempotently prepend `set +m; ` when `argv` invokes an interactive POSIX shell (`zsh -ic`, `bash -ic`, etc.)."""
+    argv_list = [str(x) for x in argv]
+    shell_cmd_idx = _interactive_shell_cmd_index(argv_list)
+    if shell_cmd_idx is not None and shell_cmd_idx < len(argv_list):
+        argv_list[shell_cmd_idx] = _disable_shell_job_control(argv_list[shell_cmd_idx])
+    return argv_list
+
+
+def _strip_injected_no_monitor(actual: str, template: str) -> str:
+    if not _HAS_NO_MONITOR_RE.match(template):
+        return _STRIP_SET_PLUS_M_RE.sub("", actual, count=1)
+    return actual
+
+
+def _match_template_token(actual: str, template: str) -> tuple[bool, str | None]:
+    if template.count("{args}") == 1:
+        prefix, suffix = template.split("{args}", 1)
+        if actual.startswith(prefix) and actual.endswith(suffix) and len(actual) >= len(prefix) + len(suffix):
+            end = len(actual) - len(suffix) if suffix else len(actual)
+            return True, actual[len(prefix):end]
+        if prefix.endswith(" ") and actual == prefix.rstrip(" ") + suffix:
+            return True, ""
+        return False, None
+    first_prefix = template.split("{args}", 1)[0]
+    last_suffix = template.rsplit("{args}", 1)[1]
+    if actual.startswith(first_prefix) and actual.endswith(last_suffix) and len(actual) >= len(first_prefix) + len(last_suffix):
+        return True, None
+    return False, None
+
+
+def _match_launcher(
+    kind: str,
+    argv: Sequence[Any] | None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    spec: Sequence[str] | None = None,
+    exact_program: bool = True,
+    require_wrapper_token: bool = False,
+) -> tuple[bool, list[str] | None]:
+    argv_list = [str(x) for x in (argv or ())]
+    if not argv_list:
+        return False, None
+    spec_str = list(spec) if spec is not None else _launcher_spec(kind, cfg)
+    if not spec_str:
+        return False, None
+    shell_cmd_idx = _interactive_shell_cmd_index(spec_str)
+    if any("{args}" in x for x in spec_str):
+        if len(argv_list) != len(spec_str):
+            return False, None
+        extracted: str | None = None
+        has_wrapper_literal = False
+        for i, tmpl in enumerate(spec_str):
+            cur = argv_list[i]
+            if i == shell_cmd_idx:
+                cur = _strip_injected_no_monitor(cur, tmpl)
+            if "{args}" in tmpl:
+                ok, rest = _match_template_token(cur, tmpl)
+                if not ok:
+                    return False, None
+                if tmpl.replace("{args}", "").strip():
+                    has_wrapper_literal = True
+                if extracted is None and rest is not None:
+                    extracted = rest
+            elif i == 0:
+                if (cur != tmpl) if exact_program else (not _same_prog(cur, tmpl)):
+                    return False, None
+            elif cur != tmpl:
+                return False, None
+        if require_wrapper_token and not has_wrapper_literal:
+            return False, None
+        if extracted is None:
+            return True, None
+        try:
+            return True, shlex.split(extracted)
+        except ValueError:
+            return True, None
+    if len(argv_list) < len(spec_str):
+        return False, None
+    for i, tmpl in enumerate(spec_str):
+        cur = argv_list[i]
+        if i == shell_cmd_idx:
+            cur = _strip_injected_no_monitor(cur, tmpl)
+        if i == 0:
+            if (cur != tmpl) if exact_program else (not _same_prog(cur, tmpl)):
+                return False, None
+        elif cur != tmpl:
+            return False, None
+    return True, argv_list[len(spec_str):]
+
+
+def is_launcher_wrapped(kind: str, argv: Sequence[Any] | None, *, cfg: Mapping[str, Any] | None = None) -> bool:
+    """Whether `argv` is already wrapped by `config.json`'s launcher for `kind`."""
+    matched, _ = _match_launcher(kind, argv, cfg=cfg)
+    return matched
+
+
+def unwrap_launcher_argv(
+    kind: str,
+    argv: Sequence[Any] | None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> list[str] | None:
+    """Extract the inner agent arguments (after the program name) from a launcher-wrapped `argv`, or None."""
+    matched, args = _match_launcher(kind, argv, cfg=cfg)
+    return args if matched else None
+
+
+def _apply_launcher(kind: str, argv: Sequence[str], cfg: Mapping[str, Any] | None) -> list[str]:
+    argv_list = list(argv)
+    if not argv_list:
         return argv_list
-    spec_str = [str(x) for x in spec]
+    spec_str = _launcher_spec(kind, cfg)
+    if not spec_str:
+        return argv_list
+    shell_cmd_idx = _interactive_shell_cmd_index(spec_str)
+    matched, _ = _match_launcher(
+        kind, argv_list, cfg=cfg, spec=spec_str, exact_program=(shell_cmd_idx is None),
+    )
+    if matched:
+        return disable_interactive_shell_job_control(argv_list)
     if any("{args}" in x for x in spec_str):
         rest = shell_join(argv_list[1:])
-        return [x.replace("{args}", rest) for x in spec_str]
-    return spec_str + argv_list[1:]
+        out = [x.replace("{args}", rest) for x in spec_str]
+    else:
+        out = spec_str + argv_list[1:]
+    return disable_interactive_shell_job_control(out)
 
 
 class ClaudeAgent(GenericAgent):
@@ -226,6 +442,9 @@ class ClaudeAgent(GenericAgent):
 
     def launch_wrap(self, argv: Sequence[str], *, cfg: Mapping[str, Any] | None = None) -> list[str]:
         return _apply_launcher("claude", argv, cfg)
+
+    def unwrap_launcher_args(self, argv: Sequence[Any], *, cfg: Mapping[str, Any] | None = None) -> list[str] | None:
+        return unwrap_launcher_argv("claude", argv, cfg=cfg)
 
     def pm_start_argv(self, model: str, prompt: str) -> list[str]:
         return self.start_argv(model) + (["--", prompt] if self.takes_prompt else [])
@@ -318,6 +537,9 @@ class CodexAgent(GenericAgent):
 
     def launch_wrap(self, argv: Sequence[str], *, cfg: Mapping[str, Any] | None = None) -> list[str]:
         return _apply_launcher("codex", argv, cfg)
+
+    def unwrap_launcher_args(self, argv: Sequence[Any], *, cfg: Mapping[str, Any] | None = None) -> list[str] | None:
+        return unwrap_launcher_argv("codex", argv, cfg=cfg)
 
     @staticmethod
     def inject_provider(argv: Sequence[str], provider: str = "", extra_args: Sequence[str] = ()) -> list[str]:
@@ -426,15 +648,6 @@ def agent_kinds(cfg: Mapping[str, Any] | None = None) -> dict[str, dict[str, Any
     return kinds
 
 
-def agent_argv(kind: str, model: str = "", effort: str = "", prompt: str | None = None,
-               advisor: str = "", fallback: str = "") -> list[str]:
-    """The command that starts an agent of this kind. An unknown kind is run as written ("myagent --flag").
-    fallback: the model to switch to when `model` cannot be used, for programs that take one (see fable_fallback)."""
-    return build_agent_kind(kind, agent_kinds().get(kind)).start_argv(
-        model, effort, prompt=prompt, advisor=advisor, fallback=fallback
-    )
-
-
 def takes_prompt(kind: str) -> bool:
     return bool((agent_kinds().get(kind) or {}).get("prompt_arg"))
 
@@ -463,29 +676,58 @@ def unwrap_seat_argv(argv: Sequence[Any] | None) -> tuple[str, list[Any]]:
     return explicit, []
 
 
-def kind_from_argv(argv: Sequence[Any] | None, *, kinds: Mapping[str, Mapping[str, Any]] | None = None) -> str:
+def kind_from_argv(
+    argv: Sequence[Any] | None,
+    *,
+    kinds: Mapping[str, Mapping[str, Any]] | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> str:
     explicit, inner = unwrap_seat_argv(argv)
     if explicit:
         return explicit
     program = Path(inner[0]).name if inner else ""
-    table = agent_kinds() if kinds is None else kinds
+    table = agent_kinds(cfg) if kinds is None else kinds
     for kind, spec in table.items():
         if program and program == Path(spec["argv"][0]).name:
             return kind
+    if inner:
+        cfg_map = config_mod.config() if cfg is None else cfg
+        for kind in ("claude", "codex"):
+            if kind in table and _match_launcher(
+                kind, inner, cfg=cfg_map, exact_program=False, require_wrapper_token=True
+            )[0]:
+                return kind
     return program
 
 
-def terminal_kind(term: Mapping[str, Any], *, kinds: Mapping[str, Mapping[str, Any]] | None = None) -> str:
+def terminal_kind(
+    term: Mapping[str, Any],
+    *,
+    kinds: Mapping[str, Mapping[str, Any]] | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> str:
     """The kind of the agent running in a herdr-core terminal, from its program."""
-    table = agent_kinds() if kinds is None else kinds
+    cfg_map = config_mod.config() if cfg is None else cfg
+    table = agent_kinds(cfg_map) if kinds is None else kinds
     fg = (term.get("foreground") or {}).get("argv") or []
-    found = kind_from_argv(fg, kinds=table) if fg else ""
-    if not found:
-        found = kind_from_argv(term.get("argv") or [], kinds=table)
+    found = kind_from_argv(fg, kinds=table, cfg=cfg_map) if fg else ""
+    if not _any_launcher_configured(cfg_map):
+        if not found:
+            found = kind_from_argv(term.get("argv") or [], kinds=table, cfg=cfg_map)
+        if found in table:
+            return found
+        app = (term.get("status") or {}).get("app") or ""
+        return APP_KINDS.get(app, app) or found
     if found in table:
         return found
     app = (term.get("status") or {}).get("app") or ""
-    return APP_KINDS.get(app, app) or found
+    mapped = APP_KINDS.get(app, app)
+    if mapped:
+        return mapped
+    term_found = kind_from_argv(term.get("argv") or [], kinds=table, cfg=cfg_map)
+    if term_found in table:
+        return term_found
+    return found or term_found
 
 
 def launch_wrap(kind: str, argv: Sequence[str], *, cfg: Mapping[str, Any] | None = None) -> list[str]:

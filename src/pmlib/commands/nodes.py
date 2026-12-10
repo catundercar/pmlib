@@ -23,6 +23,7 @@ from ..nodes.agent import (
     join as agent_join,
 )
 from ..nodes.hub import SyncHub
+from ._spec import add_args, add_subcommands
 from ..nodes.wire import HubUnavailable, client_for, serve_http, serve_stdio
 from ..osutil import shell_quote
 from ..workers.remote import require_remote_workers
@@ -258,53 +259,32 @@ def cmd_worker_agent(a: Any, ctx: Any = None) -> None:
 
 
 def register_node_commands(sub: Any) -> None:
-    w = sub.add_parser("worker", help="experimental (experimental.remote_workers): manage self-hosted worker nodes (enroll, join, revoke, list)")
-    wsub = w.add_subparsers(dest="worker_cmd", required=True)
-
-    en = wsub.add_parser("enroll", help="issue a single-use enrollment token for a self-hosted worker node")
-    en.add_argument("--name", required=True, help="logical alias for the node")
-    en.add_argument("--projects", action="append", required=True,
-                    help="allowed project slug(s), comma-separated or repeated (or '*' for any)")
-    en.add_argument("--ttl", default="15m", help="enrollment token lifetime (e.g. 15m, 1h, 90s; default 15m)")
-    en.add_argument("--hub", help="hub URL or SSH host to include in the printed join command")
-    en.add_argument("--json", action="store_true", help="emit enrollment details as JSON")
-
-    jn = wsub.add_parser("join", help="exchange an enrollment token for persistent node credentials")
-    jn.add_argument("--hub", required=True, help="coordinator hub URL (https://...) or SSH host")
-    jn.add_argument("--token", required=True, help="single-use enroll_... token from `pm.py worker enroll`")
-    jn.add_argument("--state", help="worker-agent state directory (default: $PM_WORKER_AGENT_STATE or ~/.herdr/pm-worker-agent)")
-    jn.add_argument("--repo", action="append", metavar="SLUG=PATH", help="local git clone path for a project (repeatable)")
-    jn.add_argument("--worktrees", help="root folder for local task worktrees")
-    jn.add_argument("--pm-command", help="command workers on this node use to invoke pm.py")
-    jn.add_argument("--worker-cmd", dest="worker_cmd_argv", action="append", metavar="ARG",
-                    help="argv token of the local agent command launched by HcDriver (repeatable)")
-    jn.add_argument("--hub-cmd", action="append", metavar="ARG",
-                    help="override stdio hub command argv instead of ssh (repeatable; useful for local pipes/tests)")
-    jn.add_argument("--driver", choices=("auto", "hc", "file"), default="auto", help="local worker driver")
-    jn.add_argument("--force", action="store_true", help="replace an existing credential.json in --state")
-    jn.add_argument("--json", action="store_true", help="emit join details as JSON")
-
-    rv = wsub.add_parser("revoke", help="immediately revoke a self-hosted worker node and drop its task grants")
-    rv.add_argument("node", help="node id (node_...) or alias")
-    rv.add_argument("--json", action="store_true", help="emit revoked node record as JSON")
-
-    ls = wsub.add_parser("list", help="list registered self-hosted worker nodes")
-    ls.add_argument("--all", action="store_true", help="include revoked nodes")
-    ls.add_argument("--json", action="store_true", help="emit node list as JSON")
-
-    ms = sub.add_parser("mailbox-sync", help="experimental (experimental.remote_workers): self-hosted sync endpoint over stdio (for restricted SSH)")
-    ms.add_argument("--stdio", action="store_true", help="read signed JSON requests on stdin and write JSON replies on stdout")
-
-    wh = sub.add_parser("worker-hub", help="experimental (experimental.remote_workers): HTTP server serving POST /v1/worker/sync")
-    wh.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")
-    wh.add_argument("--port", type=int, default=8765, help="bind port (default 8765; 0 for ephemeral)")
-
-    wa = sub.add_parser("worker-agent", help="run the self-hosted worker pull/sync agent")
-    wa.add_argument("--state", help="worker-agent state directory")
-    wa.add_argument("--hub", help="override hub URL or SSH host from agent.json")
-    wa.add_argument("--hub-cmd", action="append", metavar="ARG", help="override stdio hub command argv")
-    wa.add_argument("--driver", choices=("auto", "hc", "file"), default="auto", help="local worker driver")
-    wa.add_argument("--once", action="store_true", help="run a single sync cycle and exit")
-    wa.add_argument("--interval", type=float, default=IDLE_POLL_S, help="idle poll interval in seconds")
-    wa.add_argument("--max-cycles", type=int, help="stop after this many cycles")
-    wa.add_argument("--json", action="store_true", help="emit cycle result as JSON")
+    _j = ("--json", True, "emit JSON")
+    w = sub.add_parser("worker", help="experimental (experimental.remote_workers): manage self-hosted worker nodes")
+    add_subcommands(w, "worker_cmd", [
+        ("enroll", "issue a single-use enrollment token for a self-hosted worker node", [
+            ("--name", "node alias", {"required": True}), ("--projects", "allowed slugs", {"action": "append", "required": True}),
+            ("--ttl", "token lifetime", {"default": "15m"}), ("--hub", "hub URL or SSH host"), _j,
+        ]),
+        ("join", "exchange an enrollment token for persistent node credentials", [
+            ("--hub", "hub URL or SSH host", {"required": True}), ("--token", "enrollment token", {"required": True}),
+            ("--state", "agent state dir"), ("--repo", "local clone SLUG=PATH", {"action": "append", "metavar": "SLUG=PATH"}),
+            ("--worktrees", "local worktrees root"), ("--pm-command", "pm.py command"),
+            ("--worker-cmd", "agent argv token", {"dest": "worker_cmd_argv", "action": "append", "metavar": "ARG"}),
+            ("--hub-cmd", "stdio hub argv", {"action": "append", "metavar": "ARG"}),
+            ("--driver", "local driver", {"choices": ("auto", "hc", "file"), "default": "auto"}),
+            ("--force", True, "replace credential.json"), _j,
+        ]),
+        ("revoke", "immediately revoke a self-hosted worker node", [("node", "node id or alias"), _j]),
+        ("list", "list registered self-hosted worker nodes", [("--all", True, "include revoked"), _j]),
+    ])
+    add_args(sub.add_parser("mailbox-sync", help="self-hosted sync endpoint over stdio"), [("--stdio", True, "stdio JSON mode")])
+    add_args(sub.add_parser("worker-hub", help="HTTP server serving POST /v1/worker/sync"), [
+        ("--host", "bind host", {"default": "127.0.0.1"}), ("--port", "bind port", {"type": int, "default": 8765}),
+    ])
+    add_args(sub.add_parser("worker-agent", help="run the self-hosted worker pull/sync agent"), [
+        ("--state", "agent state dir"), ("--hub", "override hub"), ("--hub-cmd", "stdio hub argv", {"action": "append", "metavar": "ARG"}),
+        ("--driver", "local driver", {"choices": ("auto", "hc", "file"), "default": "auto"}),
+        ("--once", True, "single sync cycle"), ("--interval", "poll interval", {"type": float, "default": IDLE_POLL_S}),
+        ("--max-cycles", "stop after N cycles", {"type": int}), _j,
+    ])

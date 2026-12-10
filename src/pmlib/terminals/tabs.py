@@ -12,11 +12,6 @@ from .. import config as config_mod, context
 from . import hc as hc_mod
 
 
-def doc_tabs(value: Any):
-    """(tab, its terminals) for every tab in the app's document ("herdr-app": spaces, tabs, a tree of blocks)."""
-    return hc_mod._doc_tabs(value)
-
-
 def pm_tab_name(repo: str | Path, display_name: str | None = None) -> str:
     label = str(display_name or "").strip() or Path(repo).name
     return f"PM-{label}"

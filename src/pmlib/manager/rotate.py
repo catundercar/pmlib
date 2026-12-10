@@ -2,27 +2,34 @@
 new agent, falling back when it does not start, and ending the outgoing session once its turn is over. Layer 3."""
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from ..agents.base import normalize_session_kind
+from ..agents.foreground import host_command
 from ..agents.profiles import profiles as agent_profiles
 from ..agents.sessions import claude_folder, opening, pm_session
 from ..context import Context
 from ..errors import Refused
+from ..events.agy_watch import active_agy_transcript_session_id, invalidate_agy_transcript
 from ..events.supervisor import deliver_under_typist_lock
 from ..home import project_slug
 from ..messaging.address import LogicalAddress, parse_legacy_endpoint
 from ..messaging.envelope import P4_BATCH, Envelope, new_env_id
 from ..messaging.principal import Principal
-from ..osutil import shell_join
+from ..osutil import shell_join, unfailing
 from ..procs import background_work
 from ..project.conversation import Conversation
 from ..project.project import ProjectRegistry, project_display_name
+from ..project.rotation import Rotation, epoch, start_hc_retirement, terminal_root_pid
 from ..project.turn_reducer import record_endpoint
 from ..project.turn_state import TurnTracker
-from .launch import AGY_COMPACT_ENV, pm_argv, pm_compact_env, pm_model, pm_start_argv, successor_argv
+from ..store import registration_slug, valid_slug
+from .launch import (AGY_COMPACT_ENV, is_host_command, pm_argv, pm_compact_env, pm_model, pm_start_argv,
+                     seat_argv, seat_prompt, successor_argv)
 from .seat import RETIRE_WAIT, record_swap_notice, swap_reason_text
 
 
@@ -32,10 +39,13 @@ def resolve_rotate_target(
     fallback_kind: str,
     *,
     ctx: Context | None = None,
+    kind: str | None = None,
 ) -> tuple[str, str, str]:
     """Resolve `(agent_kind, model, effort)` for `pm.py rotate [--profile P] [--model M]`."""
     c = Context.from_env() if ctx is None else ctx
-    eff_kind = str(fallback_kind or "claude").strip().lower() or "claude"
+    if kind is not None and kind not in ("agy", "claude", "codex", "pi"):
+        raise Refused("unknown_rotation_kind")
+    eff_kind = str(kind or fallback_kind or "claude").strip().lower() or "claude"
     eff_model = str(model or "").strip()
     eff_profile = str(profile or "").strip()
     if not eff_profile:
@@ -48,6 +58,8 @@ def resolve_rotate_target(
             f"未知的轮换档位 {eff_profile!r}；可用：{', '.join(table) or '（无）'}",
         ))
     kind_val = str(entry.get("kind") or eff_kind or "claude").strip().lower()
+    if kind and kind_val != kind:
+        raise Refused("rotation_profile_mismatch")
     model_val = eff_model or str(entry.get("model") or "").strip()
     effort_val = str(entry.get("effort") or "").strip()
     return kind_val, model_val, effort_val
@@ -71,6 +83,19 @@ def _apply_claude_effort(argv: list[str], effort: str) -> list[str]:
     return cleaned + out[cut:]
 
 
+def _tui_outgoing_agent_args(info: Mapping[str, Any], kind: str, program: str, *, ctx: Context) -> list[str]:
+    for proc in info.get("foreground_processes", []):
+        p_argv = proc.get("argv") or []
+        if not p_argv:
+            continue
+        unwrapped = ctx.agents.unwrap_launcher_args(kind, p_argv)
+        if unwrapped is not None:
+            return unwrapped
+        if Path(str(p_argv[0])).name == program:
+            return [str(x) for x in p_argv[1:]]
+    return []
+
+
 def _rotate_herdr_impl(
     a: Any,
     repo: str,
@@ -83,84 +108,105 @@ def _rotate_herdr_impl(
 ) -> list[str]:
     """In herdr (TUI): the new PM starts in a new tab of the outgoing PM's workspace. Returns status lines."""
     c = ctx
-    slug, name, old = project_slug(repo), rec["name"], rec.get("pane") or ""
+    slug, name, old = registration_slug(rec) or project_slug(repo), rec["name"], rec.get("pane") or ""
     pane_info = c.tui.pane_get(old) or {}
     workspace = pane_info.get("workspace_id")
+    info = c.tui.pane_process_info(old)
+    prev_kind = rec.get("agent") or "claude"
+    profile_arg = getattr(a, "profile", None)
+    model_arg = getattr(a, "model", None)
+    kind, target_model, target_effort = resolve_rotate_target(profile_arg, model_arg, prev_kind, kind=getattr(a, "kind", None), ctx=c)
+    if kind != prev_kind:
+        argv = pm_start_argv(repo, kind, pm_model(kind, target_model or None, ctx=c), prompt, slug=slug, wrap=False, ctx=c)
+    else:
+        program = Path(c.agents.start_argv(kind)[0]).name
+        args = _tui_outgoing_agent_args(info, kind, program, ctx=c)
+        argv = pm_argv(
+            kind,
+            successor_argv(kind, args, pm_model(kind, target_model or None, ctx=c), prompt, ctx=c),
+            repo,
+            slug=slug,
+            wrap=False,
+            ctx=c,
+        )
+    if target_effort and kind == "claude":
+        argv = _apply_claude_effort(argv, target_effort)
+    managed = is_host_command(argv)
+    if not managed:
+        argv = c.agents.launch_wrap(kind, argv)
+    if managed:
+        session = c.tui.socket_session()
+        if rec.get("session") and rec["session"] != session:
+            raise Refused("active_seat_unverified")
     made = re.search(r'"pane_id": "([^"]+)"', json.dumps(
         c.tui.tab_create("--workspace", workspace, "--cwd", repo, "--label", "pm", "--no-focus") or {})
     ) if workspace else None
     if not made:
-        c.store.change_registration(slug, lambda cur: {**(cur or rec), "previous": previous})
         raise Refused(
             f"handover notes saved, but no tab could be opened beside {old or 'the old PM'}. Start a fresh "
             f"session by hand (references/hub.md, \"Restart a PM\", without --resume) and give it this prompt:\n{prompt}"
         )
     new = made.group(1)
-    info = c.tui.pane_process_info(old)
-    prev_kind = rec.get("agent") or "claude"
-    profile_arg = getattr(a, "profile", None)
-    model_arg = getattr(a, "model", None)
-    kind, target_model, target_effort = resolve_rotate_target(profile_arg, model_arg, prev_kind, ctx=c)
-    if kind != prev_kind:
-        argv = pm_start_argv(repo, kind, pm_model(kind, target_model or None, ctx=c), prompt, ctx=c)
-    else:
-        program = Path(c.agents.start_argv(kind)[0]).name
-        args = next((p["argv"][1:] for p in info.get("foreground_processes", [])
-                     if p.get("argv") and Path(p["argv"][0]).name == program), [])
-        argv = pm_argv(kind, successor_argv(kind, args, pm_model(kind, target_model or None, ctx=c), prompt, ctx=c), repo, ctx=c)
-    if target_effort and kind == "claude":
-        argv = _apply_claude_effort(argv, target_effort)
     # The name must be free for the new session, and the registration names its pane before it starts.
     holder = next((x.get("pane_id") for x in c.tui.agents() if x.get("name") == name), None)
-    kept = dict(rec, previous=previous)
     if holder and not retire_name(holder, name, ctx=c):
         c.tui.pane_close(new)
-        c.store.change_registration(slug, lambda cur: {**(cur or rec), "previous": previous})
         raise Refused(
             f"handover notes saved, but {holder} keeps the name {name} (no free ex-{name} name for it), so no new "
             f"PM was started. Rename or close {holder}, then rotate again."
         )
 
     def _switch(cur: dict[str, Any] | None) -> dict[str, Any]:
-        fresh = dict(cur) if cur is not None else dict(rec)
+        if not cur or cur.get("archived") or cur.get("pane") != old or epoch(cur) != epoch(rec):
+            raise Refused("target_version_changed")
+        fresh = dict(cur)
         fresh["agent_session"] = None
         cur_ep = record_endpoint(fresh)
         next_epoch = int((cur_ep.epoch if cur_ep else 1) or 1) + 1
         ep_dict = {**(cur_ep.to_dict() if cur_ep else {"runtime": "tui", "machine": None}),
                    "workspace": workspace, "terminal": new, "epoch": next_epoch}
-        fresh.update({"pane": new, "workspace": workspace, "claimed": c.clock.now(), "previous": previous,
+        fresh.update({"pane": new, "workspace": workspace, "agent": kind, "claimed": c.clock.now(), "previous": previous,
                       "endpoint": ep_dict, "epoch": next_epoch,
                       "rotations": fresh.get("rotations", 0) + 1})
+        if managed:
+            fresh.update(seat=True, runtime="tui", session=session, terminal="")
+            fresh["endpoint"].update(runtime="tui", workspace=session, agent_kind=kind)
         return fresh
 
-    c.store.change_registration(slug, _switch)
-    switched_reg = c.store.registration(slug) or {}
-    switched_epoch = int(switched_reg.get("epoch") or 1)
-    TurnTracker(c, repo).pm_mailbox.requeue_unconsumed_on_epoch_change(switched_epoch)
-    if c.tui.bootstrap_pane_exec(new, shell_join(argv, powershell=True)) is None:
-        # Nothing started: the old session stays the PM, under its name.
+    rotation = Rotation(c, slug, repo)
+    try:
+        with rotation.migration(rec):
+            target = _switch(rec)
+            rotation.stage_candidate(target)
+            if managed:
+                argv = seat_argv(repo, argv, kind=kind, slug=slug, prompt=prompt, ctx=c)
+            if getattr(c, "agents", None) is not None and kind and repo:
+                unfailing(c.agents.ensure_workspace_trusted, kind, repo, repo=repo)
+            if c.tui.bootstrap_pane_exec(new, shell_join(argv, powershell=True)) is None:
+                raise Refused(f"handover notes saved, but the new PM could not be started in {new}; {old} stays the PM")
+            if managed:
+                rotation.wait_candidate(target)
+            else:
+                named = name_agent(new, name, ctx=c)
+                seen = named and c.tui.agent_wait(name, "--until", "working", "--until", "idle", "--until", "done",
+                                                  "--timeout", "30000")
+                foreground = (c.tui.pane_process_info(new) or {}).get("foreground_processes") or []
+                if not seen or not any(c.agents.kind_from_argv(p.get("argv") or []) == kind for p in foreground):
+                    raise Refused("successor foreground did not become ready")
+            current = c.store.change_registration(slug, _switch)
+    except Exception:
         c.tui.pane_close(new)
         if holder:
             c.tui.agent_rename(holder, name)
-        c.store.change_registration(slug, lambda _cur: kept)
-        raise Refused(
-            f"handover notes saved, but the new PM could not be started in {new}; {old} stays the PM. Start a "
-            f"fresh session by hand (references/hub.md, \"Restart a PM\", without --resume) with this prompt:\n{prompt}"
-        )
-    record_swap_notice(repo, swap_reason_text(a, ctx=c), by=new, ctx=c)
-    # Its own SessionStart hook runs before herdr sees the agent in the pane, too early to give it the name.
-    named = name_agent(new, name, ctx=c)
-    seen = named and c.tui.agent_wait(name, "--until", "working", "--until", "idle", "--until", "done",
-                                      "--until", "blocked", "--timeout", "30000")
+        raise
+    TurnTracker(c, repo, slug=slug).pm_mailbox.requeue_unconsumed_on_epoch_change(current["epoch"])
+    record_swap_notice(repo, swap_reason_text(a, ctx=c), by=new, slug=slug, ctx=c)
+    if managed:
+        return [f"restricted seat requested in {new}"]
     lines = [
         f"new PM session started in {new}; {old} is retired"
         + (": stop acting as PM in this session and tell the user to continue there." if is_self else ".")
     ]
-    if not seen:
-        lines.append(
-            f"check {new}: it may be waiting at a startup dialog (folder trust) that the user has to confirm"
-            + ("." if named else f"; once it runs, name it: herdr agent rename {new} {name}")
-        )
     return lines
 
 
@@ -245,40 +291,86 @@ def successor_env(kind: str = "", argv: Sequence[str] = (), *, ctx: Context | No
     return env
 
 
-def find_pm_session(repo: str | Path, kind: str, *, ctx: Context | None = None) -> dict[str, str] | None:
-    """Locate the most recent PM session transcript on disk for `repo` (`claude` or `codex`), or None."""
-    c = Context.from_env() if ctx is None else ctx
-    resolved = str(Path(repo).resolve())
-    if kind == "claude":
-        folder = c.agents.claude_projects / claude_folder(resolved)
-        candidates_found: list[tuple[float, Path]] = []
-        for path in folder.glob("*.jsonl") if folder.is_dir() else ():
+def retire_session_for_fallback(
+    ctx: Context,
+    repo: str,
+    slug: str,
+    *,
+    kind: str,
+    rec: Mapping[str, Any] | None = None,
+    extra_sids: Sequence[Any] = (),
+    agent_override: str | None = None,
+    suppress_reg_error: bool = False,
+) -> list[str]:
+    """Retire any outgoing PM session in `pms/<slug>.json`, advance `claimed`/`rotations`, clear `agent_session`,
+    and invalidate `projects/<slug>/agy-transcript.json` before starting a fresh fallback session."""
+    is_agy = [
+        normalize_session_kind(kind) == "agy"
+        or normalize_session_kind((rec or {}).get("agent")) == "agy"
+    ]
+    seed_sids: list[str] = []
+    for raw in (
+        *extra_sids,
+        active_agy_transcript_session_id(ctx, repo, slug=slug) if is_agy[0] else "",
+    ):
+        sid = str(raw or "").strip()
+        if sid and sid not in seed_sids:
+            seed_sids.append(sid)
+    retired_sids: list[str] = list(seed_sids)
+
+    def _retire_and_clear(cur: dict[str, Any] | None) -> dict[str, Any] | None:
+        if cur is None:
+            return None
+        if normalize_session_kind(cur.get("agent")) == "agy":
+            is_agy[0] = True
+        cur_sess = cur.get("agent_session")
+        cur_sid = str(cur_sess.get("id") or "").strip() if isinstance(cur_sess, Mapping) else ""
+        to_retire = list(seed_sids)
+        if cur_sid and cur_sid not in to_retire:
+            to_retire.append(cur_sid)
+        if cur_sid and cur_sid not in retired_sids:
+            retired_sids.append(cur_sid)
+        retired = list(cur.get("retired_sessions") or [])
+        existing_ids = {
+            (s.strip() if isinstance(s, str) else str(s.get("id") or "").strip())
+            for s in retired
+            if isinstance(s, (str, Mapping))
+        }
+        for sid in to_retire:
+            if sid not in existing_ids:
+                retired.append(sid)
+                existing_ids.add(sid)
+        if retired:
+            cur["retired_sessions"] = retired[-8:]
+        cur["agent_session"] = None
+        if agent_override is not None:
+            cur["agent"] = agent_override
+        cur["claimed"] = ctx.clock.now()
+        raw_rot = cur.get("rotations")
+        if isinstance(raw_rot, bool):
+            cur_rot = 0
+        else:
             try:
-                text = path.read_text(errors="replace")
-                if pm_session(text):
-                    candidates_found.append((path.stat().st_mtime, path))
-            except OSError:
-                continue
-        if candidates_found:
-            best = max(candidates_found, key=lambda x: x[0])[1]
-            return {"kind": "claude", "id": best.stem, "path": str(best)}
-        return None
-    if kind == "codex":
-        codex_found: list[tuple[float, str, Path]] = []
-        codex_root = c.agents.codex_sessions
-        for path in codex_root.rglob("rollout-*.jsonl") if codex_root.is_dir() else ():
-            try:
-                text = path.read_text(errors="replace")
-                meta = (json.loads(text.split("\n", 1)[0]) or {}).get("payload") or {}
-                cwd = str(meta.get("cwd") or "")
-                if meta.get("id") and cwd == resolved and (pm_session(text) or "handover" in opening(text)):
-                    codex_found.append((path.stat().st_mtime, str(meta["id"]), path))
-            except (OSError, ValueError, AttributeError):
-                continue
-        if codex_found:
-            _, sid, best = max(codex_found, key=lambda x: x[0])
-            return {"kind": "codex", "id": sid, "path": str(best)}
-    return None
+                cur_rot = int(raw_rot or 0)
+            except (TypeError, ValueError):
+                cur_rot = 0
+        cur["rotations"] = cur_rot + 1
+        return cur
+
+    if suppress_reg_error:
+        with contextlib.suppress(Exception):
+            ctx.store.change_registration(slug, _retire_and_clear)
+    else:
+        ctx.store.change_registration(slug, _retire_and_clear)
+    with contextlib.suppress(Exception):
+        invalidate_agy_transcript(
+            ctx,
+            repo,
+            slug=slug,
+            retire_ids=retired_sids,
+            create_if_missing=is_agy[0],
+        )
+    return retired_sids
 
 
 def build_fallback_spec(
@@ -286,91 +378,48 @@ def build_fallback_spec(
     failed_spec: Mapping[str, Any],
     reason: str,
     *,
+    slug: str = "",
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """When a rotated-in PM session fails to start, resume the outgoing session (`claude`/`codex`) or start a fresh
-    session from `handover` (`pi`/`agy` or missing transcript), recording a `notice` event in conversation.jsonl."""
+    """Restart the previous engine in a fresh seat using the project handover."""
     c = Context.from_env() if ctx is None else ctx
     tr = c.config.tr
-    rec = ProjectRegistry(c).pm_record(repo) or {}
+    hint_slug = str(slug or failed_spec.get("project") or "").strip()
+    eff_slug = hint_slug if (hint_slug and valid_slug(hint_slug)) else ""
+    rec = (c.store.registration(eff_slug) if eff_slug else None) or ProjectRegistry(c).pm_record(repo) or {}
+    eff_slug = eff_slug or registration_slug(rec) or project_slug(repo)
     name = project_display_name(rec, repo)
     prev = failed_spec.get("previous") if isinstance(failed_spec.get("previous"), dict) else (
         rec.get("previous") if isinstance(rec.get("previous"), dict) else {})
     prev_sess = prev.get("agent_session") if isinstance(prev.get("agent_session"), dict) else {}
     prev_kind = (prev.get("agent") or prev_sess.get("kind") or rec.get("agent")
                  or failed_spec.get("kind") or "claude")
-    sid = str(prev_sess.get("id") or "") if prev_sess.get("kind") in (None, "", prev_kind) else ""
-    transcript_path = str(prev_sess.get("path") or prev.get("transcript") or "")
-    if not sid and prev_kind == "claude" and transcript_path:
-        p = Path(transcript_path)
-        if p.suffix == ".jsonl":
-            sid = p.stem
-    if not sid and prev_kind in ("claude", "codex"):
-        found = find_pm_session(repo, prev_kind, ctx=c)
-        if found:
-            sid, transcript_path = found["id"], found["path"]
-    by_pane = f"hc:{c.hc_terminal}" if c.hc_terminal else (rec.get("pane") or "")
+    by_pane = f"hc:{c.hc_terminal}" if c.hc_terminal else rec.get("pane", "")
+    fresh_prompt = tr(f"Read the handover for {name} and continue the project conversation.",
+                      f"读取 {name} 的交接，继续项目对话。")
+    fresh_argv = pm_start_argv(repo, prev_kind, pm_model(prev_kind, ctx=c), fresh_prompt, slug=eff_slug, wrap=False, ctx=c)
 
-    if sid and prev_kind in ("claude", "codex"):
-        fallback_prompt = "[from pm.py rotate] " + tr(
-            f"The new PM session could not start ({reason}), so your previous session ({sid}) was resumed in the "
-            f"PM seat. You are the PM of {name} again; carry on.",
-            f"新的 PM 会话没能启动（{reason}），已在 PM 座位里恢复你原来的会话（{sid}）。"
-            f"你重新是 {name} 的 PM，接着做。")
-        if prev_kind == "claude":
-            prev_args = prev.get("args") if isinstance(prev.get("args"), list) else []
-            base = successor_argv("claude", prev_args, pm_model("claude", ctx=c), fallback_prompt, ctx=c)
-            cut = base.index("--")
-            resumed_argv = pm_argv("claude", base[:cut] + ["--resume", sid] + base[cut:], repo, ctx=c)
-            send_after = ""
-        else:
-            resumed_argv = c.agents.resume_argv("codex", sid, pm_model("codex", ctx=c)) or []
-            send_after = fallback_prompt
-        restored = {"kind": prev_kind, "id": sid, **({"path": transcript_path} if transcript_path else {})}
+    if is_host_command(failed_spec.get("argv") or []) and not is_host_command(fresh_argv):
+        fresh_argv = host_command(c.home.root, eff_slug, fresh_argv, prev_kind)
+    if not is_host_command(fresh_argv):
+        fresh_argv = c.agents.launch_wrap(prev_kind, fresh_argv)
 
-        def _restore_session(cur: dict[str, Any] | None) -> dict[str, Any] | None:
-            if cur is None:
-                return None
-            cur["agent_session"] = restored
-            cur["agent"] = prev_kind
-            kept_retired = [s for s in (cur.get("retired_sessions") or []) if s != sid]
-            if kept_retired:
-                cur["retired_sessions"] = kept_retired
-            else:
-                cur.pop("retired_sessions", None)
-            return cur
-
-        c.store.change_registration(project_slug(repo), _restore_session)
-        said = tr(f"The new PM session could not start ({reason}), so the previous {prev_kind} session ({sid}) was "
-                  "resumed in the PM seat.",
-                  f"新的 PM 会话没能启动（{reason}），已在 PM 座位里恢复原来的 {prev_kind} 会话（{sid}）接着做。")
-        Conversation(c, repo).record("pm", text=said, by=by_pane, notice=True)
-        return {"argv": resumed_argv, "kind": prev_kind, "prompt": send_after,
-                "rotated_in": False, "is_fallback": True}
-
-    handover = f"{c.procs.pm_script()} handover"
-    fresh_prompt = "[from pm.py rotate] " + tr(
-        f"You are the PM of {name} (pm skill). The rotated-in PM session could not start ({reason}) and no resumable "
-        f"{prev_kind} session was available, so a fresh session was started in the PM seat. First run `{handover}` "
-        "and take over from what it prints.",
-        f"你是 {name} 项目的 PM（pm skill）。刚轮换上来的会话没能启动（{reason}），且原来的 {prev_kind} 会话没法恢复，"
-        f"已在 PM 座位里重开新会话。先运行 `{handover}`，按它给出的内容接手。")
-    fresh_argv = pm_start_argv(repo, prev_kind, pm_model(prev_kind, ctx=c), fresh_prompt, ctx=c)
-
-    def _clear_session(cur: dict[str, Any] | None) -> dict[str, Any] | None:
-        if cur is None:
-            return None
-        cur["agent_session"] = None
-        cur["agent"] = prev_kind
-        return cur
-
-    c.store.change_registration(project_slug(repo), _clear_session)
-    said = tr(f"The new PM session could not start ({reason}) and no resumable {prev_kind} session was found, so a "
-              "fresh PM session was started from handover.",
-              f"新的 PM 会话没能启动（{reason}），且没有可恢复的 {prev_kind} 会话，已在 PM 座位里凭 handover 重开新会话。")
-    Conversation(c, repo).record("pm", text=said, by=by_pane, notice=True)
-    return {"argv": fresh_argv, "kind": prev_kind,
-            "prompt": "" if c.agents.takes_prompt(prev_kind) else fresh_prompt,
+    if not failed_spec.get("rotation_id"):
+        retire_session_for_fallback(
+            c,
+            repo,
+            eff_slug,
+            kind=prev_kind,
+            rec=rec,
+            extra_sids=(prev_sess.get("id") if isinstance(prev_sess, Mapping) else None,),
+            agent_override=prev_kind,
+        )
+    said = tr(f"After rotation failed ({reason}), a {prev_kind} seat was requested from handover.",
+              f"轮换失败（{reason}），已请求由 {prev_kind} 席位从交接继续。")
+    Conversation(c, repo, slug=eff_slug).record("pm", text=said, by=by_pane, notice=True)
+    return {**{k: failed_spec[k] for k in ("project", "rotation_id") if k in failed_spec},
+            "argv": fresh_argv, "kind": prev_kind,
+            "prompt": seat_prompt(prev_kind, fresh_argv, fresh_prompt, c),
             "rotated_in": False, "is_fallback": True}
 
 
@@ -381,6 +430,7 @@ def _end_session_later_impl(
     kill_terminal: bool = False,
     *,
     force: bool = False,
+    after_migration: tuple[str, str] | None = None,
     ctx: Context,
 ) -> str | None:
     """End the outgoing PM session from a detached background process once its turn and background work finish.
@@ -395,7 +445,16 @@ def _end_session_later_impl(
     if force:
         args.append("--force")
     cwd = ctx.home.root if ctx.home.root.is_dir() else None
-    if ctx.procs.spawn_pm(args, cwd=cwd) is None:
+    if ctx.env.get("HC_SCOPE"):
+        if after_migration:
+            args.extend(["--after-migration", *after_migration])
+        address = start_hc_retirement(ctx, args)
+        if after_migration and terminal_root_pid(ctx, address) is None:
+            raise Refused("legacy end-session could not start; keeping the registered PM")
+        started = bool(address)
+    else:
+        started = ctx.procs.spawn_pm(args, cwd=cwd) is not None
+    if not started:
         tr = ctx.config.tr
         if kill_terminal:
             return tr(f"hc:{term} could not be ended for you; end it once it is idle: hc kill {term}",
@@ -420,75 +479,40 @@ def end_session_later(
 _DEFAULT_END_SESSION_LATER = end_session_later
 
 
-def restore_cancelled_rotation(repo: str, terminal: str, *, ctx: Context | None = None) -> None:
-    """When `end-session` cancels an in-seat rotation after `timeout`, unlink `next-session.json` and restore
-    the staying PM session's `agent_session` (removing its id from `retired_sessions` so hooks and later
-    rotations/reattaches can track it again)."""
-    c = Context.from_env() if ctx is None else ctx
-    nxt_path = c.home.project_for(repo).next_session
-    nxt_prev: dict[str, Any] = {}
-    try:
-        if nxt_path.exists():
-            raw = json.loads(nxt_path.read_text())
-            if isinstance(raw, dict) and isinstance(raw.get("previous"), dict):
-                nxt_prev = raw["previous"]
-    except (OSError, ValueError):
-        pass
-    nxt_path.unlink(missing_ok=True)
-
-    def _restore(cur: dict[str, Any] | None) -> dict[str, Any] | None:
-        if cur is None or cur.get("terminal") != terminal:
-            return None
-        prev = nxt_prev or (cur.get("previous") if isinstance(cur.get("previous"), dict) else {})
-        restored = prev.get("agent_session") if isinstance(prev.get("agent_session"), dict) else None
-        prev_kind = prev.get("agent") or (restored or {}).get("kind") or cur.get("agent") or "claude"
-        transcript = str((restored or {}).get("path") or prev.get("transcript") or "")
-        if not restored and prev_kind == "claude" and transcript and Path(transcript).suffix == ".jsonl":
-            restored = {"kind": "claude", "id": Path(transcript).stem, "path": transcript}
-        if not restored and prev_kind in ("claude", "codex"):
-            found = find_pm_session(repo, prev_kind, ctx=c)
-            if found:
-                restored = {"kind": found["kind"], "id": found["id"], "path": found["path"]}
-        sid = (restored or {}).get("id") or ""
-        retired_list = [s for s in (cur.get("retired_sessions") or []) if isinstance(s, str)]
-        if sid:
-            retired_list = [s for s in retired_list if s != sid]
-        elif retired_list and cur.get("agent_session") is None:
-            retired_list = retired_list[:-1]
-        if retired_list:
-            cur["retired_sessions"] = retired_list
-        else:
-            cur.pop("retired_sessions", None)
-        if isinstance(restored, dict) and cur.get("agent_session") is None:
-            cur["agent_session"] = restored
-        return cur
-
-    c.store.change_registration(project_slug(repo), _restore)
-
-
 _DEFAULT_BACKGROUND_WORK = background_work
 
 
-def still_running(old: str, work: list[str], *, ctx: Context | None = None) -> None:
-    """A legacy retired PM terminal still works after RETIRE_WAIT: it is left running, and the PM now in charge is
-    told, so the work is not cut off and the session is not forgotten."""
+def still_running(old: str, work: list[str], *, ctx: Context | None = None, services: bool = False) -> None:
+    """A legacy retired PM terminal still works after RETIRE_WAIT, or (`services`) hosts resident services that will
+    never finish: it is left running, and the PM now in charge is told, so neither the work nor the services are cut
+    off and the session is not forgotten."""
     c = Context.from_env() if ctx is None else ctx
     rec = next((r for r in ProjectRegistry(c).pm_records() if (r.get("previous") or {}).get("terminal") == old), None)
     if not rec or not rec.get("terminal"):
         return
     tr = c.config.tr
     what = "; ".join(work) or tr("its turn", "它这一轮")
-    msg = "[from pm.py end-session] " + tr(
-        f"The previous PM session hc:{old} still runs ({what}) {RETIRE_WAIT // 60} min after the rotation, so it was "
-        f"not ended. Once that is done, end it: `hc kill {old}`.",
-        f"上一任 PM 会话 hc:{old} 轮换 {RETIRE_WAIT // 60} 分钟后还在跑（{what}），所以没有关掉它。"
-        f"那些活做完后再关：`hc kill {old}`。",
-    )
+    if services:
+        cmd = c.procs.pm_command()
+        msg = "[from pm.py end-session] " + tr(
+            f"The previous PM session hc:{old} hosts resident services ({what}), so it was not ended: ending it would "
+            f"take them down. Have a worker restart them with `{cmd} service start <name> -- <command>`, then end it: "
+            f"`hc kill {old}`.",
+            f"上一任 PM 会话 hc:{old} 下挂着常驻服务（{what}），关掉它会连带结束这些服务，所以没有关。"
+            f"请让 worker 用 `{cmd} service start <名称> -- <命令>` 在独立终端重启后，再关：`hc kill {old}`。",
+        )
+    else:
+        msg = "[from pm.py end-session] " + tr(
+            f"The previous PM session hc:{old} still runs ({what}) {RETIRE_WAIT // 60} min after the rotation, so it "
+            f"was not ended. Once that is done, end it: `hc kill {old}`.",
+            f"上一任 PM 会话 hc:{old} 轮换 {RETIRE_WAIT // 60} 分钟后还在跑（{what}），所以没有关掉它。"
+            f"那些活做完后再关：`hc kill {old}`。",
+        )
     ep = record_endpoint(rec) or parse_legacy_endpoint(str(rec["terminal"]), runtime_hint="hc")
     if ep is None:
         return
     now_ms = int(float(c.clock.time()) * 1000)
-    proj_slug = project_slug(rec.get("repo") or rec.get("name") or "project")
+    proj_slug = registration_slug(rec) or project_slug(rec.get("repo") or rec.get("name") or "project")
     env = Envelope(
         env_id=new_env_id(now_ms),
         idempotency_key="",

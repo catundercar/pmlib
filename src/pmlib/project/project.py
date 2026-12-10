@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping
 
 from ..context import Context
 from ..home import project_slug
-from ..store import SLUG_RE, StoreError, project_folders, registration_slug, valid_slug
+from ..store import SLUG_RE, StoreError, _clone_json, project_folders, registration_slug, valid_slug
 from .turn_reducer import Endpoint, record_endpoint
 
 
@@ -278,62 +278,147 @@ class ProjectRegistry:
         self._seat_alive = seat_alive if seat_alive is not None else (ctx.seat_alive or _every_seat_alive)
         self._hc_pm_fn = _hc_pm_fn
         self._pm_record_fn = _pm_record_fn
+        self.last_hc_raw: dict[str, dict[str, Any]] = {}
 
     def seat_says_alive(self, repo: Any, rec: Any, term: Any = None) -> bool:
         """What the injected seat check says of a seated PM's registration."""
         return bool(self._seat_alive(repo, rec, term))
 
-    def _folder_match_registration(self, root: str | Path, *, active_only: bool = False) -> dict[str, Any] | None:
-        """Find the registration owning `root` (checking `folders[]` and legacy `repo`, exact then nested)."""
-        if not root:
+    def _best_folder_match(
+        self,
+        path: str | Path,
+        *,
+        active_only: bool = False,
+        exact_only: bool = False,
+    ) -> tuple[dict[str, Any], str] | None:
+        """Find `(registration, matched_folder_path)` owning `path` by real folder paths (exact, then deepest nested),
+        preferring active registrations over archived ones. Never falls back to basename slug guesses."""
+        if not path:
             return None
         try:
-            resolved_root = str(Path(root).resolve())
+            resolved_root = str(Path(path).resolve())
         except OSError:
-            resolved_root = str(root)
+            resolved_root = str(path)
+        archived_exact: tuple[dict[str, Any], str] | None = None
+        nested: list[tuple[dict[str, Any], str]] = []
+        for _stem, dslug, is_arch, fps, rec in self.ctx.store._reg_folder_index_full():
+            if active_only and is_arch:
+                continue
+            for fp in fps:
+                if fp == resolved_root:
+                    if not is_arch:
+                        return _clone_json(rec), fp
+                    if archived_exact is None:
+                        archived_exact = (rec, fp)
+                elif not exact_only and (
+                    resolved_root.startswith(fp + "/") or resolved_root.startswith(fp + os.sep)
+                ):
+                    nested.append((rec, fp))
+            if not fps and dslug:
+                with contextlib.suppress(OSError):
+                    pdir = str(self.ctx.home.project(dslug).root.resolve())
+                    if pdir == resolved_root:
+                        if not is_arch:
+                            return _clone_json(rec), pdir
+                        if archived_exact is None:
+                            archived_exact = (rec, pdir)
+        if archived_exact is not None:
+            return _clone_json(archived_exact[0]), archived_exact[1]
+        if nested:
+            best_rec, best_fp = min(nested, key=lambda item: (bool(item[0].get("archived")), -len(item[1])))
+            return _clone_json(best_rec), best_fp
+        return None
+
+    def exact_folder_registration(self, folder: str | Path, *, active_only: bool = False) -> dict[str, Any] | None:
+        """Return a registration explicitly bound to `folder` itself, without climbing to an enclosing Git root."""
+        hit = self._best_folder_match(folder, active_only=active_only, exact_only=True)
+        return hit[0] if hit is not None else None
+
+    def project_root_for(self, path: str | Path, *, slug: str | None = None) -> str | None:
+        """Resolve the project working directory for `path` without climbing out of an explicitly identified or
+        registered subdirectory project to an enclosing Git repository's toplevel."""
+        eff_slug = str(slug or "").strip() if (slug and valid_slug(str(slug).strip())) else ""
+        path_obj = Path(path)
+        is_dir = False
+        resolved_str = ""
+        with contextlib.suppress(OSError):
+            is_dir = path_obj.is_dir()
+            if is_dir:
+                resolved_str = str(path_obj.resolve())
+        if eff_slug:
+            rec = self.ctx.store.registration(eff_slug)
+            if isinstance(rec, dict):
+                rec_folders = project_folders(rec)
+                if is_dir:
+                    best_nested = ""
+                    for f in rec_folders:
+                        with contextlib.suppress(OSError):
+                            fp = str(Path(f["path"]).resolve())
+                            if fp == resolved_str:
+                                return fp
+                            if resolved_str.startswith(fp + "/") or resolved_str.startswith(fp + os.sep):
+                                if len(fp) > len(best_nested):
+                                    best_nested = fp
+                    if best_nested:
+                        return best_nested
+                    git_root = self.ctx.git.project_root(path)
+                    if git_root:
+                        with contextlib.suppress(OSError):
+                            gr = str(Path(git_root).resolve())
+                            for f in rec_folders:
+                                if str(Path(f["path"]).resolve()) == gr:
+                                    return gr
+                    return resolved_str
+                if rec_folders:
+                    return rec_folders[0]["path"]
+                if rec.get("repo"):
+                    return str(rec["repo"])
+            if is_dir:
+                return resolved_str
+            return self.ctx.git.project_root(path)
+
+        if is_dir:
+            exact = self._best_folder_match(resolved_str, exact_only=True)
+            if exact is not None:
+                return exact[1]
+            git_root = self.ctx.git.project_root(path)
+            if git_root:
+                with contextlib.suppress(OSError):
+                    gr = str(Path(git_root).resolve())
+                    nested = self._best_folder_match(resolved_str, active_only=True)
+                    if nested is not None:
+                        fp = nested[1]
+                        if fp != gr and not (gr.startswith(fp + "/") or gr.startswith(fp + os.sep)):
+                            return fp
+            return git_root
+        return self.ctx.git.project_root(path)
+
+    def _folder_match_registration(self, root: str | Path, *, active_only: bool = False) -> dict[str, Any] | None:
+        """Find the registration owning `root` (checking `folders[]` and legacy `repo`, exact then deepest nested)."""
+        if not root:
+            return None
+        hit = self._best_folder_match(root, active_only=active_only)
+        if hit is not None:
+            return hit[0]
         slug_cand = project_slug(root)
         direct = self.ctx.store.registration(slug_cand)
         if direct and direct.get("archived") and active_only:
             direct = None
-        archived_exact = None
-        if isinstance(direct, dict):
-            direct_folders = project_folders(direct)
-            if any(str(Path(f["path"]).resolve()) == resolved_root for f in direct_folders):
-                if not direct.get("archived"):
-                    return direct
-                archived_exact = direct
-            if not direct_folders and str(direct.get("repo") or "") == str(root):
-                return direct
-            dslug = registration_slug(direct)
-            if dslug:
-                try:
-                    if str(self.ctx.home.project(dslug).root.resolve()) == resolved_root:
-                        return direct
-                except OSError:
-                    pass
-        nested: list[dict[str, Any]] = []
-        for rec in self.ctx.store.registrations():
-            if active_only and rec.get("archived"):
-                continue
-            for f in project_folders(rec):
-                try:
-                    fp = str(Path(f["path"]).resolve())
-                except OSError:
-                    fp = str(f["path"])
-                if fp == resolved_root:
-                    if not rec.get("archived"):
-                        return rec
-                    archived_exact = archived_exact or rec
-                if resolved_root.startswith(fp + "/") or resolved_root.startswith(fp + os.sep):
-                    nested.append(rec)
-        return archived_exact or min(nested, key=lambda rec: bool(rec.get("archived")), default=direct)
+        return direct
 
-    def registration_for_start(self, folder: str, *, slug: str | None, name: str) -> dict[str, Any] | None:
+    def registration_for_start(
+        self,
+        folder: str,
+        *,
+        slug: str | None,
+        name: str,
+        exact_folder: bool = False,
+    ) -> dict[str, Any] | None:
         """Resolve an explicit slug or folder for start. Archived folders only identify an unnamed exact restart."""
         if slug:
-            named = self.ctx.store.registration(slug)
-            if named:
-                return named
+            return self.ctx.store.registration(slug)
+        if exact_folder:
+            return self.exact_folder_registration(folder, active_only=bool(name))
         owner = self.pm_record(folder)
         if not owner or not owner.get("archived"):
             return owner
@@ -350,6 +435,23 @@ class ProjectRegistry:
                 return candidate
         return None
 
+    def owns_pm_label(self, rec: Mapping[str, Any], labels: Any) -> bool:
+        """Match hc's PM label to this registration, including unambiguous legacy folder-name labels."""
+        label = labels.get("pm") if isinstance(labels, Mapping) else None
+        if not isinstance(label, str) or not label:
+            return False
+        slug = registration_slug(rec)
+        if label == slug:
+            return True
+        if label != Path(str(rec.get("repo") or "")).name:
+            return False
+        # Older seat processes label themselves with the repository basename, even for a custom slug.
+        return not any(
+            registration_slug(other) != slug and not other.get("archived")
+            and label in (registration_slug(other), Path(str(other.get("repo") or "")).name)
+            for other in self.ctx.store.registrations()
+        )
+
     def _hc_pm_impl(self, root: str | Path | None) -> dict[str, Any] | None:
         if not root:
             return None
@@ -362,9 +464,9 @@ class ProjectRegistry:
         info = self.ctx.hc.get(rec["terminal"])
         if info is None:
             return None
-        slug = registration_slug(rec) or project_slug(root)
-        expected_labels = {x for x in (Path(str(root)).name, slug) if x}
-        if info.state != "live" or info.labels.get("pm") not in expected_labels:
+        if isinstance(info.raw, Mapping) and info.raw:
+            self.last_hc_raw[str(rec["terminal"])] = dict(info.raw)
+        if info.state != "live" or not self.owns_pm_label(rec, info.labels):
             return None
         term = dict(info.raw) if isinstance(info.raw, Mapping) and info.raw else {
             "address": info.address,
@@ -394,7 +496,9 @@ class ProjectRegistry:
 
     def _find_pm_impl(self, listing: list[dict[str, Any]] | None = None, repo: str | Path | None = None) -> dict[str, Any] | None:
         listing = self.ctx.tui.agents() if listing is None else listing
-        if isinstance(repo, str) and SLUG_RE.match(repo) and not Path(repo).is_dir():
+        if isinstance(repo, str) and SLUG_RE.match(repo) and (
+            self.ctx.store.registration(repo) is not None or not Path(repo).is_dir()
+        ):
             in_hc = self.hc_pm(repo)
             if in_hc:
                 return in_hc
@@ -402,13 +506,15 @@ class ProjectRegistry:
             pms = [a for a in listing if a.get("name") == want]
             pms.sort(key=lambda a: a.get("workspace_id") != self.ctx.workspace)
             return pms[0] if pms else None
-        root = self.ctx.git.project_root(repo or ".")
+        root = self.project_root_for(repo or ".")
         if not root:
             return None
         in_hc = self.hc_pm(root)
         if in_hc:
             return in_hc
-        want = pm_name(root)
+        rec = self.pm_record(root)
+        slug = registration_slug(rec) if isinstance(rec, Mapping) else ""
+        want = f"pm-{slug}" if slug else pm_name(root)
         pms = [a for a in listing if a.get("name") == want]
         pms.sort(key=lambda a: a.get("workspace_id") != self.ctx.workspace)
         return pms[0] if pms else None
@@ -430,11 +536,11 @@ class ProjectRegistry:
         return self._find_pm_impl(listing=listing, repo=repo)
 
     def _pm_record_impl(self, repo: str | Path | None) -> dict[str, Any] | None:
-        if isinstance(repo, str) and SLUG_RE.match(repo) and not Path(repo).is_dir():
+        if isinstance(repo, str) and SLUG_RE.match(repo):
             direct = self.ctx.store.registration(repo)
             if direct is not None:
                 return direct
-        root = self.ctx.git.project_root(repo or ".")
+        root = self.project_root_for(repo or ".")
         if not root:
             return None
         return self._folder_match_registration(root)
@@ -511,7 +617,7 @@ class ProjectRegistry:
     def registered_repo(self, project: str | Path) -> str | None:
         """The folder of a project given as its folder, or as the name it is registered under."""
         if Path(project).is_dir():
-            return self.ctx.git.project_root(project)
+            return self.project_root_for(project)
         regs = self.ctx.home.registrations
         for path in sorted(regs.glob("*.json")) if regs.exists() else []:
             with contextlib.suppress(OSError, ValueError):
@@ -544,15 +650,6 @@ class ProjectRegistry:
                             "repo": rec.get("repo") or ""})
         return out
 
-    def all_projects(self) -> list[Project]:
-        out: list[Project] = []
-        regs = self.ctx.home.registrations
-        for path in sorted(regs.glob("*.json")) if regs.exists() else []:
-            with contextlib.suppress(OSError, ValueError):
-                rec = json.loads(path.read_text())
-                if isinstance(rec, dict):
-                    out.append(Project(path.stem, rec))
-        return out
 
     def pm_record_for_project(self, project: str) -> dict[str, Any] | None:
         regs = self.ctx.home.registrations
@@ -576,7 +673,7 @@ class ProjectRegistry:
                 return target[3:]
         with contextlib.suppress(OSError):
             if Path(target).is_dir():
-                root = self.ctx.git.project_root(target)
+                root = self.project_root_for(target)
                 if root:
                     hit = self._folder_match_registration(root)
                     if hit:

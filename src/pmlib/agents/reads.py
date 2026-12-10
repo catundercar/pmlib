@@ -16,7 +16,22 @@ from . import base as base_mod
 
 # Herdr's mod API docs (herdr.d.ts, AGENTS.md); the running app keeps its state here too, so workers only read it.
 HERDR_DOCS = Path.home() / ".config" / "herdr-app"
-_DEFAULT_HERDR_DOCS = HERDR_DOCS
+
+SECRET_DENY_READS: tuple[str, ...] = (
+    "Read(**/.env)",
+    "Read(**/.env.local)",
+    "Read(**/.env.production)",
+    "Read(**/.env.development)",
+    "Read(**/.env.staging)",
+    "Read(**/.env.test)",
+    "Read(**/.env.secret)",
+    "Read(**/.env.secrets)",
+    "Read(**/.env.*.local)",
+    "Read(~/.dudu/secrets/**)",
+)
+SECRET_ALLOW_READS: tuple[str, ...] = (
+    "Read(**/.env.example)",
+)
 
 
 def docs_line(
@@ -125,15 +140,20 @@ def read_settings(
             for s in dict.fromkeys((str(pw.absolute()), str(pw.resolve()))):
                 if s not in w_paths:
                     w_paths.append(s)
-    if not (r_paths or w_paths or extra_dict) or program != "claude":
+    if program != "claude":
         return []
     allow = [f"Read({_rule_path(p)}/**)" if Path(p).is_dir() else f"Read({_rule_path(p)})" for p in r_paths]
     for w in w_paths:
         allow.append(f"Read({_rule_path(w)})")
         allow.append(f"Write({_rule_path(w)})")
+    allow.extend(SECRET_ALLOW_READS)
     allow = list(dict.fromkeys(allow))
+    deny = list(SECRET_DENY_READS)
     exempt = list(dict.fromkeys([*r_paths, *(str(Path(w).parent) for w in w_paths)]))
-    perms = {"permissions": {"allow": allow, "blockReadsExemptPaths": exempt}} if (r_paths or w_paths) else {}
+    permissions: dict[str, Any] = {"allow": allow, "deny": deny}
+    if exempt:
+        permissions["blockReadsExemptPaths"] = exempt
+    perms = {"permissions": permissions}
     text = json.dumps({**perms, **extra_dict}, indent=1, ensure_ascii=False) + "\n"
     ledger_home = pmlib.home.current() if home is None else home
     path = ledger_home.reads / f"{hashlib.sha1(text.encode()).hexdigest()[:12]}.json"

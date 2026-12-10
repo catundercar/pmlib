@@ -24,7 +24,6 @@ from .memory.layer import (
     FOLDED_TOPICS,
     MEMORY_TYPES,
     PERSONAL_TYPES,
-    SECRET,
     STALE_DAYS,
     TOPICS,
     TYPE_TOPIC,
@@ -37,6 +36,7 @@ from .memory.layer import (
     scalar,
 )
 from .project.conversation import Conversation
+from .secrets.scan import SECRET
 from .store import (
     DOCS_FOLDER,
     DOCS_RESEARCH,

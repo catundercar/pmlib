@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import os
 from pathlib import Path
@@ -12,24 +13,37 @@ from typing import Any, Callable, Mapping
 
 from ..agents.turn_adapters import adapter_for, summarize_tool_input
 from ..context import Context
-from ..errors import NotFound, Refused
+from ..errors import NotFound, Refused, SecretDetected, VersionConflict
 from ..home import project_slug
 from ..messaging.address import Endpoint, LogicalAddress, parse_legacy_endpoint, safe_endpoint_uid
-from ..messaging.envelope import P1_USER, Envelope, extract_env_id, new_env_id
-from ..messaging.mailbox import PENDING_TURN, MailboxStore, merge_receipts_compat
-from ..messaging.principal import Principal
+from ..messaging.envelope import (
+    _ENV_ID,
+    P1_USER,
+    Envelope,
+    extract_env_id,
+    new_env_id,
+    split_trailing_internal_block,
+    user_anchors,
+)
+from ..messaging.mailbox import PENDING_TURN, MailboxItem, MailboxStore, merge_receipts_compat
+from ..messaging.principal import Principal, resolve_local_principal
+from ..messaging.transport import PM_SEND_TIMEOUT_S
 from ..messaging.transports.local_hc import LocalHcTransport
+from ..project.rotation_marker import waiting as rotation_waiting
+from ..secrets.scan import scan_text
 from ..store import (
+    _clone_json,
+    _read_json_dict_cached,
     file_lock,
     local_tz_offset,
     lock_file,
     replace_task_file,
     unlock_file,
     valid_slug,
-    valid_task_number,
     write_atomic,
 )
 from .conversation import Conversation, read_receipts
+from .operations import Operations, input_category, seat_snapshot, submitted_intent
 from .project import ProjectRegistry
 from .turn_reducer import (
     OCCUPATION_HINT_COOLDOWN_MS,
@@ -50,13 +64,16 @@ HARD_STALL_MS = 300_000         # legacy v1 constant kept for Phase 0 callers/te
 RECENT_MSG_LIMIT = 64           # bounded idempotency table size in pm-turn.json
 UNHOOKED_UI_LIMIT = 24          # bounded list of UI-logged prompts awaiting hook/transcript consumption
 UNHOOKED_TTL_MS = 15 * 60_000   # 15 min TTL on unconsumed UI prompt markers
+DIRECT_ECHO_WINDOW_MS = 15_000  # live prompt hook; queued input may be read later at a tool boundary
+PREFIX_ECHO_WINDOW_MS = 5_000  # short-lived evidence for a terminal draft fragment before the payload
 OUTBOX_LIMIT = 40               # max queued user messages per project
 TURN_CAUSE_LIMIT = 8            # recent turn_seq -> deliver-batch cause map
 TRANSCRIPT_TAIL_BYTES = 65_536  # 64 KiB tail probe for live tool-call observability
 JOURNAL_ROTATE_BYTES = 1 << 20  # 1 MiB rotation threshold for pm-turn-journal.jsonl (§3.3)
 
 MSG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_IMAGE_MARK_RE = re.compile(r"\[Image #\d+\]\s*")
+_IMAGE_MARK_RE = re.compile(r"(?:\[Image #\d+\]\s*)+")
+_GLUED_NEXT_ANCHOR_RE = re.compile(rf"^#({_ENV_ID})(?:\r?\n|$)")
 _BG_SHELL_MSG_RE = re.compile(r"(?:(\d+)\s+)?shells?\s+still\s+running\b", re.I)
 _FILES_HEADER_SET = frozenset({"Attachments:", "附件："})
 _OCCUPATION_HINT_RE = re.compile(r"^(?:〔占用提示〕|\[Occupation hint\])[^\n]*(?:\n+|$)")
@@ -85,50 +102,64 @@ def _is_path_line(line: str) -> bool:
     return s.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", s)) or s.startswith("\\\\")
 
 
-def _words_of_prompt(text: str) -> tuple[str, bool]:
-    """Return `(normalized_words, had_trailing_files)` matching `pm-project/model.js`'s `wordsOf`."""
-    cleaned = _IMAGE_MARK_RE.sub("", str(text or ""))
-    lines = cleaned.replace("\r\n", "\n").split("\n")
-    had_files = False
-    while lines and (not lines[-1].strip() or _is_path_line(lines[-1])):
-        if _is_path_line(lines[-1]):
-            had_files = True
+def _prompt_parts(text: str) -> tuple[str, tuple[str, ...]]:
+    """Keep attachment paths and image markers literal, including spaces inside filenames."""
+    lines = text.splitlines()
+    attachments = []
+    while lines:
+        line = lines[-1].strip()
+        if line and not (_is_path_line(line) or _IMAGE_MARK_RE.fullmatch(line)):
+            break
         lines.pop()
-    if lines and lines[-1].strip() in _FILES_HEADER_SET:
-        had_files = True
+        if line:
+            attachments.append(line)
+    if attachments and lines and lines[-1].strip() in _FILES_HEADER_SET:
         lines.pop()
-    words = _squash("\n".join(lines))
-    return ("" if words in _FILES_HEADER_SET else words), had_files
+    return _squash("\n".join(lines)), tuple(reversed(attachments))
 
 
 def same_user_prompt(logged_text: str, sent_text: str) -> bool:
-    """True when `logged_text` observed by an agent hook/transcript represents `sent_text` from the UI."""
-    logged_clean = _strip_occupation_hint(logged_text)
-    sent_clean = _strip_occupation_hint(sent_text)
-    a, b = _squash(logged_clean), _squash(sent_clean)
-    if not a or not b:
+    """Match an entire UI prompt, preserving the number, type and identity of its attachments."""
+    logged = _strip_occupation_hint(logged_text).strip()
+    sent = _strip_occupation_hint(sent_text).strip()
+    return bool(logged and sent) and (logged == sent or _prompt_parts(logged) == _prompt_parts(sent))
+
+
+def _has_terminal_prefix(text: str, sent: str) -> bool:
+    """A short fragment on the same input line, followed by the entire unmodified payload."""
+    text = text.replace("\r\n", "\n")
+    sent = sent.replace("\r\n", "\n")
+    extra = len(text) - len(sent)
+    if not (1 <= extra <= 2 and text[:extra].isprintable() and text.endswith(sent)):
         return False
-    if a == b:
-        return True
-    words_a, _ = _words_of_prompt(logged_clean)
-    words_b, sent_files = _words_of_prompt(sent_clean)
-    if sent_files and words_a == words_b:
-        return True
-    if _squash(_IMAGE_MARK_RE.sub("", logged_clean)) == _squash(_IMAGE_MARK_RE.sub("", sent_clean)):
-        return True
-    return False
+    # A leading "C:" before a POSIX path changes the attachment itself.
+    return _prompt_parts(text)[1] == _prompt_parts(sent)[1]
 
 
 def match_coalesced_prompt_prefix(
     raw_text: str,
     candidates: list[dict[str, Any]],
+    *,
+    prefix_candidates: tuple[int, ...] = (),
 ) -> tuple[list[int], str] | None:
-    """Match `raw_text` against an ordered subsequence of `candidates` (`[{"msg_id", "text", ...}]`)."""
+    """Match delivered segments in order. Only the first can start with an anchored draft fragment."""
     if not raw_text or not candidates:
         return None
-    for idx, item in enumerate(candidates):
-        if same_user_prompt(raw_text, str(item.get("text") or "")):
-            return [idx], ""
+    texts = [str(item.get("text") or "") for item in candidates]
+
+    def matches(segment: str, start: int, first: bool) -> list[int]:
+        hits = [i for i in range(start, len(texts)) if same_user_prompt(segment, texts[i])]
+        if hits:
+            return [i for i in hits if segment == texts[i]] or hits
+        if first:
+            noisy = [i for i in prefix_candidates if _has_terminal_prefix(segment, texts[i])]
+            if len(noisy) == 1:
+                return noisy
+        return []
+
+    whole = matches(raw_text, 0, True)
+    if whole:
+        return [whole[0]], ""
 
     norm_lines = [ln for ln in raw_text.replace("\r\n", "\n").split("\n")]
     while norm_lines and not norm_lines[0].strip():
@@ -138,6 +169,13 @@ def match_coalesced_prompt_prefix(
     n = len(norm_lines)
     if n < 2 or n > 240:
         return None
+
+    # Splitting just before a path could consume a caption and leave a different attachment as loose text.
+    boundaries = {n}
+    for idx, line in enumerate(norm_lines):
+        if (line.strip() and not _is_path_line(line) and line.strip() not in _FILES_HEADER_SET
+                and not _IMAGE_MARK_RE.match(line.strip())):
+            boundaries.add(idx)
 
     memo: dict[tuple[int, int], list[int] | None] = {}
 
@@ -153,13 +191,12 @@ def match_coalesced_prompt_prefix(
             seg = "\n".join(norm_lines[line_idx:end_line]).strip()
             if not seg:
                 continue
-            for ci in range(cand_start, len(candidates)):
-                if same_user_prompt(seg, str(candidates[ci].get("text") or "")):
-                    rest = solve_exact(end_line, ci + 1)
-                    if rest is not None:
-                        ans = [ci, *rest]
-                        memo[state] = ans
-                        return ans
+            for ci in matches(seg, cand_start, line_idx == 0):
+                rest = solve_exact(end_line, ci + 1)
+                if rest is not None:
+                    ans = [ci, *rest]
+                    memo[state] = ans
+                    return ans
         memo[state] = None
         return None
 
@@ -178,15 +215,14 @@ def match_coalesced_prompt_prefix(
             break
         matched_here = False
         for end_line in range(n, cur_line, -1):
+            if end_line not in boundaries:
+                continue
             seg = "\n".join(norm_lines[cur_line:end_line]).strip()
             if not seg:
                 continue
-            hit_ci = next(
-                (ci for ci in range(cand_from, len(candidates))
-                 if same_user_prompt(seg, str(candidates[ci].get("text") or ""))),
-                None,
-            )
-            if hit_ci is not None:
+            hits = matches(seg, cand_from, cur_line == 0)
+            if hits:
+                hit_ci = hits[0]
                 best_indices.append(hit_ci)
                 best_end_line = end_line
                 cur_line = end_line
@@ -395,6 +431,109 @@ def _read_jsonl_lines_from(path: Path, offset: int) -> tuple[list[dict[str, Any]
     return rows, new_offset
 
 
+def _read_jsonl_tail_rows(
+    path: Path,
+    *,
+    limit: int,
+    since_ms: int | None,
+    seen_seq: set[int],
+) -> list[dict[str, Any]]:
+    """Read up to `limit` newest matching JSONL object rows from `path` by scanning backwards in 64 KiB chunks."""
+    if limit <= 0:
+        return []
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= 0:
+        return []
+    out: list[dict[str, Any]] = []
+    chunk_size = 65_536
+    pos = size
+    carry = b""
+    found_eol = False
+    try:
+        with open(path, "rb") as f:
+            while pos > 0 and len(out) < limit:
+                read_len = min(chunk_size, pos)
+                pos -= read_len
+                f.seek(pos)
+                buf = f.read(read_len) + carry
+                if not found_eol:
+                    nl = buf.rfind(b"\n")
+                    if nl < 0:
+                        # Incomplete final line spans past this chunk: keep searching earlier for a newline.
+                        carry = b""
+                        continue
+                    found_eol = True
+                    buf = buf[:nl]
+                parts = buf.split(b"\n")
+                if pos > 0:
+                    carry = parts[0]
+                    lines = parts[1:]
+                else:
+                    carry = b""
+                    lines = parts
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    seq = obj.get("seq")
+                    if isinstance(seq, int) and not isinstance(seq, bool):
+                        if seq in seen_seq:
+                            continue
+                        seen_seq.add(seq)
+                    if since_ms is not None:
+                        t_val = obj.get("t")
+                        if isinstance(t_val, (int, float)) and not isinstance(t_val, bool) and int(t_val) < since_ms:
+                            continue
+                    out.append(obj)
+                    if len(out) >= limit:
+                        break
+    except OSError:
+        return out
+    return out
+
+
+def _read_journal_entries(
+    prev_path: Path,
+    cur_path: Path,
+    *,
+    since_ms: int | None = None,
+    limit: int = 2000,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    seen_seq: set[int] = set()
+    if limit > 0:
+        entries.extend(_read_jsonl_tail_rows(cur_path, limit=limit, since_ms=since_ms, seen_seq=seen_seq))
+        rem = limit - len(entries)
+        if rem > 0:
+            entries.extend(_read_jsonl_tail_rows(prev_path, limit=rem, since_ms=since_ms, seen_seq=seen_seq))
+    else:
+        for path in (prev_path, cur_path):
+            rows, _ = _read_jsonl_lines_from(path, 0)
+            for row in rows:
+                seq = row.get("seq")
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    if seq in seen_seq:
+                        continue
+                    seen_seq.add(seq)
+                if since_ms is not None:
+                    t_val = row.get("t")
+                    if isinstance(t_val, (int, float)) and not isinstance(t_val, bool) and int(t_val) < since_ms:
+                        continue
+                entries.append(row)
+    entries.sort(key=lambda r: (int(r.get("seq") or 0), int(r.get("t") or 0)))
+    if limit > 0 and len(entries) > limit:
+        entries = entries[-limit:]
+    return entries
+
+
 def _last_journal_seq(path: Path) -> int:
     try:
         size = path.stat().st_size
@@ -429,6 +568,62 @@ def stored_undelivered(summary: Mapping[str, Any] | None) -> dict[str, Any] | No
     return {k: v for k, v in summary.items() if k != "waiting_seconds"}
 
 
+def _tick_signature(state: Mapping[str, Any]) -> tuple[Any, ...]:
+    t = state.get("turn") or {}
+    return (t.get("health"), t.get("health_reason"), t.get("phase"), (t.get("budget") or {}).get("over"), state.get("incident"))
+
+
+def _append_journal_entry_unlocked(
+    cur: dict[str, Any],
+    jpath: Path,
+    prev_jpath: Path,
+    obs: Mapping[str, Any],
+    now_ms: int,
+    default_src: str,
+) -> tuple[dict[str, Any], bool]:
+    """Rotate journal at 1 MiB if needed, assign strictly monotonic seq, and append one JSONL record."""
+    rotated = False
+    last_seq = max(int(cur.get("journal_seq") or 0), _last_journal_seq(jpath))
+    if jpath.is_file():
+        try:
+            jsize = jpath.stat().st_size
+        except OSError:
+            jsize = 0
+        if jsize >= JOURNAL_ROTATE_BYTES:
+            replace_task_file(jpath, prev_jpath)
+            cur["journal_offset"] = 0
+            rotated = True
+    record: dict[str, Any] = {"seq": last_seq + 1, "t": now_ms, "src": str(obs.get("src") or default_src)}
+    for k, v in obs.items():
+        if k not in ("seq", "t", "src"):
+            record[k] = v
+    with open(jpath, "ab") as f:
+        f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+    return record, rotated
+
+
+def _catch_up_journal_file(
+    jpath: Path,
+    st: dict[str, Any],
+    cfg: TurnConfig,
+    *,
+    post_row: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    if not jpath.is_file():
+        return st, False
+    offset = int(st.get("journal_offset") or 0)
+    rows, new_offset = _read_jsonl_lines_from(jpath, offset)
+    if not rows and new_offset == offset:
+        return st, False
+    cur = st
+    for row in rows:
+        cur = reduce_observation(cur, row, cfg)
+        if post_row is not None:
+            post_row(cur, row)
+    cur["journal_offset"] = new_offset
+    return cur, True
+
+
 class TurnTracker:
     """Storage & facade for per-project PM turn snapshots (`pm-turn.json` v2) and observation journal."""
 
@@ -439,10 +634,9 @@ class TurnTracker:
             self.slug = slug
             reg = ctx.store.registration(slug) or {}
             self.repo = str(reg.get("repo") or (raw if raw != slug else "") or "")
-        elif valid_slug(raw) and (ctx.store.registration(raw) is not None or ctx.home.project(raw).root.is_dir()):
+        elif valid_slug(raw) and ((reg := ctx.store.registration(raw)) is not None or ctx.home.project(raw).root.is_dir()):
             self.slug = raw
-            reg = ctx.store.registration(raw) or {}
-            self.repo = str(reg.get("repo") or "")
+            self.repo = str((reg or {}).get("repo") or "")
         else:
             self.repo = raw
             self.slug = (ctx.store.folder_project_slug(raw) or project_slug(raw)) if raw else "project"
@@ -458,13 +652,9 @@ class TurnTracker:
         return cand if cand.is_file() else None
 
     def ensure_mailbox_migrated(self) -> int:
-        if self.pm_mailbox.state_path.is_file():
-            try:
-                snap = json.loads(self.pm_mailbox.state_path.read_text(encoding="utf-8"))
-                if isinstance(snap, dict) and snap.get("legacy_migrated"):
-                    return 0
-            except (OSError, ValueError):
-                pass
+        snap = _read_json_dict_cached(self.pm_mailbox.state_path, copy=False)
+        if isinstance(snap, dict) and snap.get("legacy_migrated"):
+            return 0
         return self.pm_mailbox.migrate_legacy_pm_state(
             self.files.pm_turn,
             self._legacy_inbox_path(),
@@ -474,14 +664,24 @@ class TurnTracker:
 
     def sync_mailbox_projection(self, now_ms: int | None = None) -> None:
         ts = self._now_ms() if now_ms is None else int(now_ms)
-        inbox = self.pm_mailbox.inbox_projection(limit=32)
-        undelivered = stored_undelivered(self.pm_mailbox.undelivered_summary(now_ms=ts))
+        inbox, summary, _ = self.pm_mailbox.turn_projection(ts)
+        undelivered = stored_undelivered(summary)
+        cur_cached = _read_json_dict_cached(self.files.pm_turn, copy=False)
+        if (
+            isinstance(cur_cached, dict)
+            and cur_cached.get("version") == 2
+            and cur_cached.get("inbox") == inbox
+            and cur_cached.get("undelivered") == undelivered
+        ):
+            return
 
         def _sync(st: dict[str, Any]) -> dict[str, Any] | None:
-            if st.get("inbox") == inbox and st.get("undelivered") == undelivered:
+            inbox2, summary2, _ = self.pm_mailbox.turn_projection(ts)
+            undelivered2 = stored_undelivered(summary2)
+            if st.get("inbox") == inbox2 and st.get("undelivered") == undelivered2:
                 return None
-            st["inbox"] = inbox
-            st["undelivered"] = undelivered
+            st["inbox"] = inbox2
+            st["undelivered"] = undelivered2
             return st
 
         self._mutate(_sync)
@@ -513,13 +713,12 @@ class TurnTracker:
     def _read_raw_unlocked(self) -> tuple[dict[str, Any], bool]:
         """Read `pm-turn.json` and normalize/upgrade to v2 in memory, returning `(state, needs_write)`."""
         path = self.files.pm_turn
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return self._default_state(), False
+        raw = _read_json_dict_cached(path, copy=False)
         if not isinstance(raw, dict):
             return self._default_state(), False
         needs_upgrade = raw.get("version") != 2
+        if not needs_upgrade and isinstance(raw.get("turn"), dict) and isinstance(raw["turn"].get("evidence"), dict):
+            return _clone_json(raw), False
         return upgrade_state_v1_to_v2(raw, cfg=self.turn_config()), needs_upgrade
 
     def _bound_collections(self, nxt: dict[str, Any], now_ms: int) -> dict[str, Any]:
@@ -599,8 +798,9 @@ class TurnTracker:
         if not self.files.pm_mailbox.is_dir():
             return
         with contextlib.suppress(Exception):
-            st["inbox"] = self.pm_mailbox.inbox_projection(limit=32)
-            st["undelivered"] = stored_undelivered(self.pm_mailbox.undelivered_summary(now_ms=now_ms))
+            inbox, summary, _ = self.pm_mailbox.turn_projection(now_ms)
+            st["inbox"] = inbox
+            st["undelivered"] = stored_undelivered(summary)
 
     def _lacks_prompt_receipt(self, agent_kind: str, hook_confirmed: bool) -> bool:
         eff_kind = str(agent_kind or "").strip().lower()
@@ -759,38 +959,13 @@ class TurnTracker:
         with file_lock(self.lock_path, timeout=timeout, lock_fn=lock_file, unlock_fn=unlock_file):
             cur, upgraded = self._read_raw_unlocked()
             cur, caught_up = self._catch_up_journal_unlocked(cur, cfg)
-
-            jpath = self.files.pm_turn_journal
-            last_seq = max(int(cur.get("journal_seq") or 0), _last_journal_seq(jpath))
-            # Rotate journal at 1 MiB after draining all unread lines so no observation is lost (§3.3).
-            if jpath.is_file():
-                try:
-                    jsize = jpath.stat().st_size
-                except OSError:
-                    jsize = 0
-                if jsize >= JOURNAL_ROTATE_BYTES:
-                    replace_task_file(jpath, self.files.pm_turn_journal_prev)
-                    cur["journal_offset"] = 0
-                    caught_up = True
-
-            next_seq = last_seq + 1
-            record: dict[str, Any] = {
-                "seq": next_seq,
-                "t": now_ms,
-                "src": str(obs.get("src") or "pm"),
-            }
-            for k, v in obs.items():
-                if k not in ("seq", "t", "src"):
-                    record[k] = v
-
-            line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-            with open(jpath, "ab") as f:
-                f.write(line_bytes)
-
+            record, rotated = _append_journal_entry_unlocked(
+                cur, self.files.pm_turn_journal, self.files.pm_turn_journal_prev, obs, now_ms, "pm",
+            )
             if reduce_now:
                 cur, _ = self._catch_up_journal_unlocked(cur, cfg)
                 self._write_state_unlocked(cur, now_ms)
-            elif upgraded or caught_up:
+            elif upgraded or caught_up or rotated:
                 self._write_state_unlocked(cur, now_ms)
             return record
 
@@ -802,30 +977,45 @@ class TurnTracker:
         timeout: float = 5.0,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Catch up any unreduced lines in `pm-turn-journal.jsonl` and optionally advance `tick()`."""
-        c = cfg or self.turn_config()
-        if not self.files.pm_turn.is_file() and not self.files.pm_turn_journal.is_file():
+        pm_turn = self.files.pm_turn
+        jpath = self.files.pm_turn_journal
+        raw_cached = _read_json_dict_cached(pm_turn, copy=False)
+        try:
+            j_size = os.stat(jpath).st_size
+        except OSError:
+            j_size = -1
+        if raw_cached is None and j_size < 0:
             return self._default_state(), []
         now_ms = self._now_ms()
+        if (
+            isinstance(raw_cached, dict)
+            and raw_cached.get("version") == 2
+            and isinstance(raw_cached.get("turn"), dict)
+            and isinstance(raw_cached["turn"].get("evidence"), dict)
+            and raw_cached["turn"].get("phase") == "idle"
+            and raw_cached["turn"].get("health") == "ok"
+            and not raw_cached["turn"].get("health_reason")
+            and not raw_cached["turn"].get("suspect_since_ms")
+            and raw_cached.get("incident") is None
+            and (j_size < 0 or j_size == int(raw_cached.get("journal_offset") or 0))
+        ):
+            lt = raw_cached.get("last_turn")
+            lt_seq = int(lt.get("seq") or 0) if isinstance(lt, dict) else 0
+            if lt_seq <= int(raw_cached.get("last_summary_seq") or 0):
+                cur_fast = _clone_json(raw_cached)
+                if tick_now:
+                    cur_fast["updated_ms"] = max(int(cur_fast.get("updated_ms") or 0), now_ms)
+                return cur_fast, []
+        c = cfg or self.turn_config()
         with file_lock(self.lock_path, timeout=timeout, lock_fn=lock_file, unlock_fn=unlock_file):
             cur, upgraded = self._read_raw_unlocked()
             cur, caught_up = self._catch_up_journal_unlocked(cur, c)
             due_actions: list[dict[str, Any]] = []
             tick_changed = False
             if tick_now:
-                prev_health = (cur.get("turn") or {}).get("health")
-                prev_reason = (cur.get("turn") or {}).get("health_reason")
-                prev_phase = (cur.get("turn") or {}).get("phase")
-                prev_over = ((cur.get("turn") or {}).get("budget") or {}).get("over")
-                prev_inc = cur.get("incident")
+                prev_sig = _tick_signature(cur)
                 cur, due_actions = tick_state(cur, now_ms, c)
-                t_after = cur.get("turn") or {}
-                tick_changed = (
-                    t_after.get("health") != prev_health
-                    or t_after.get("health_reason") != prev_reason
-                    or t_after.get("phase") != prev_phase
-                    or (t_after.get("budget") or {}).get("over") != prev_over
-                    or cur.get("incident") != prev_inc
-                )
+                tick_changed = _tick_signature(cur) != prev_sig
                 if self._append_summary_if_new_unlocked(cur, now_ms):
                     tick_changed = True
             if upgraded or caught_up or tick_changed:
@@ -862,25 +1052,12 @@ class TurnTracker:
         limit: int = 2000,
     ) -> list[dict[str, Any]]:
         """Read journal entries across rotated `.1.jsonl` + active `.jsonl`, filtered by `since_ms`."""
-        entries: list[dict[str, Any]] = []
-        seen_seq: set[int] = set()
-        for path in (self.files.pm_turn_journal_prev, self.files.pm_turn_journal):
-            rows, _ = _read_jsonl_lines_from(path, 0)
-            for row in rows:
-                seq = row.get("seq")
-                if isinstance(seq, int) and not isinstance(seq, bool):
-                    if seq in seen_seq:
-                        continue
-                    seen_seq.add(seq)
-                if since_ms is not None:
-                    t_val = row.get("t")
-                    if isinstance(t_val, (int, float)) and not isinstance(t_val, bool) and int(t_val) < since_ms:
-                        continue
-                entries.append(row)
-        entries.sort(key=lambda r: (int(r.get("seq") or 0), int(r.get("t") or 0)))
-        if limit > 0 and len(entries) > limit:
-            entries = entries[-limit:]
-        return entries
+        return _read_journal_entries(
+            self.files.pm_turn_journal_prev,
+            self.files.pm_turn_journal,
+            since_ms=since_ms,
+            limit=limit,
+        )
 
     def begin_turn(
         self,
@@ -967,6 +1144,15 @@ class TurnTracker:
             obs = {"src": src, "kind": "step_tool_end", "t": now_ms}
         self.append_observation(obs, reduce_now=True)
 
+    @staticmethod
+    def reply_cause(st: Mapping[str, Any], seq: int, *, current: bool) -> dict[str, Any]:
+        cause = (st.get("turn_causes") or {}).get(str(seq))
+        if isinstance(cause, dict):
+            return {k: cause[k] for k in ("after", "batch") if k in cause}
+        if current and st.get("cause") == "deliver" and st.get("batch"):
+            return {"after": "deliver", "batch": list(st["batch"])}
+        return {}
+
     def end_turn(self, *, expected_seq: int | None = None, has_reply: bool | None = None) -> dict[str, Any]:
         """Close the active turn (unless a newer `turn_seq` already started) and return any `after`/`batch` cause."""
         if not self.files.pm_turn.is_file() and not self.files.pm_turn_journal.is_file():
@@ -978,11 +1164,8 @@ class TurnTracker:
             cur_seq = int(st.get("turn_seq") or 0)
             target_seq = cur_seq if expected_seq is None else int(expected_seq)
             causes = dict(st.get("turn_causes") or {})
-            popped = causes.pop(str(target_seq), None)
-            if isinstance(popped, dict):
-                cause_out = {k: popped[k] for k in ("after", "batch") if k in popped}
-            elif expected_seq is None and st.get("cause") == "deliver" and st.get("batch"):
-                cause_out = {"after": "deliver", "batch": list(st["batch"])}
+            cause_out = self.reply_cause(st, target_seq, current=expected_seq is None)
+            causes.pop(str(target_seq), None)
             st["turn_causes"] = causes
             return st
 
@@ -1023,109 +1206,205 @@ class TurnTracker:
         """True when `pm-turn.json` has explicitly observed at least one completed turn for `term` and is now `idle`."""
         return self.turn_state(term)[0] == "stopped"
 
-    def consume_ui_prompt(self, raw_text: str, *, turn_id: str = "") -> tuple[bool, list[str], str]:
-        """Deduplicate a hook/transcript user prompt against prompts already logged by `pm.py project send`."""
+    def _consume_anchored_prompts(self, text: str, turn_id: str, env_id: str, msg_id: str) -> list[tuple[str, str]]:
+        """Return (matched message ID, unmatched text) parts in transcript order, or [] for no anchors."""
+        remaining = text.replace("\r\n", "\n")
+        parts: list[tuple[str, str]] = []
+        archived = None
+        markers = user_anchors(remaining)
+        while marker := next(markers, None):
+            anchor = marker.group(1)
+            if env_id and env_id != anchor:
+                continue
+            item = self.pm_mailbox.get(anchor)
+            if item is None:
+                # Completed envelope bodies age out of the mailbox. The original conversation row is durable.
+                if archived is None:
+                    archived = {e["env_id"]: e for e in self.ctx.store.all_events(self.slug)
+                                if e.get("type") == "user" and e.get("env_id") and e.get("msg_id")}
+                body = archived.get(anchor)
+            elif item.envelope.kind == "chat.user":
+                body = item.envelope.body
+            else:
+                continue
+            if not body or not body.get("msg_id") or (msg_id and msg_id != body["msg_id"]):
+                continue
+            payload = remaining[marker.end():].strip()
+            sent = str(body["text"]).replace("\r\n", "\n").strip()
+            # Match the complete literal body first, even when a coalesced turn spans hundreds of lines.
+            if payload.startswith(sent + "\n"):
+                rest = payload[len(sent):].strip()
+                first = rest.partition("\n")[0]
+                if _is_path_line(first) or _IMAGE_MARK_RE.fullmatch(first) or first in _FILES_HEADER_SET:
+                    continue
+            elif payload.startswith(sent) and _GLUED_NEXT_ANCHOR_RE.match(payload[len(sent):]):
+                # A second user envelope was pasted onto the end of this line without a newline.
+                rest = payload[len(sent):].strip()
+            elif (
+                payload.startswith(sent)
+                and payload[len(sent):]
+                and not split_trailing_internal_block(payload[len(sent):])[0].strip()
+                and bool(split_trailing_internal_block(payload[len(sent):])[1])
+            ):
+                # An internal `[from pm.py supervisor|deliver ...]` block was glued directly to the end of this line.
+                rest = ""
+            else:
+                match = match_coalesced_prompt_prefix(payload, [body])
+                if not match:
+                    continue
+                _, rest = match
+            if item and item.state in ("accepted", "typed"):
+                if item.state == "accepted" and not (item.intent or item.meta.get("user_anchor")):
+                    continue
+                self.pm_mailbox.transition(anchor, "consumed", from_states=("accepted", "typed"),
+                                           turn_id=turn_id or PENDING_TURN, clear_intent=True)
+            before = remaining[:marker.start()].strip()
+            if before:
+                parts.append(("", before))
+            parts.append((str(body["msg_id"]), ""))
+            remaining = rest
+            markers = user_anchors(remaining)
+        if parts and remaining:
+            parts.append(("", remaining))
+        return parts
+
+    def consume_ui_prompt(
+        self, raw_text: str, *, turn_id: str = "", env_id: str = "", msg_id: str = "",
+        observed_ms: int | None = None, observed_precision_ms: int = 1,
+    ) -> tuple[bool, list[str], str]:
+        """Associate a hook/transcript prompt with already logged UI sends and return any terminal remainder."""
         text = str(raw_text or "").strip()
         if not text:
             return False, [], text
+        parts = []
+        if "#env_" in text and self.files.pm_mailbox.is_dir():
+            parts = self._consume_anchored_prompts(text, turn_id, env_id, msg_id)
+        if parts:
+            # Structured IDs describe the anchored send. A neighbouring plain segment can be an older send.
+            env_id = msg_id = ""
+        ids = []
+        remainder = []
+        for anchored_id, fragment in parts or [("", text)]:
+            if anchored_id:
+                ids.append(anchored_id)
+            else:
+                matched, rest = self._consume_unmarked_prompt(
+                    fragment, turn_id, env_id, msg_id, observed_ms, observed_precision_ms,
+                )
+                ids.extend(matched)
+                if rest:
+                    remainder.append(rest)
+        return not remainder, ids, "\n".join(remainder)
 
-        fully_consumed = False
-        matched_ids: list[str] = []
-        remainder_out = text
+    def _consume_unmarked_prompt(
+        self, text: str, turn_id: str, env_id: str, msg_id: str,
+        observed_ms: int | None, observed_precision_ms: int,
+    ) -> tuple[list[str], str]:
         now_ms = self._now_ms()
+        seen_ms = now_ms if observed_ms is None else observed_ms
+        remainder = text
+        matched_ids: list[str] = []
+        mailbox = self.pm_mailbox
+        anchor_match = None
+        if not env_id and not msg_id and self.files.pm_mailbox.is_dir():
+            # A standalone terminal anchor must accompany its own payload. A reference to an envelope
+            # in an ordinary user question must still be logged.
+            anchor = extract_env_id(text)
+            token = "#" + anchor
+            if anchor and token in (text.split(maxsplit=1)[0], text.rsplit(maxsplit=1)[-1]):
+                entry = mailbox.get(anchor)
+                if entry and entry.envelope.kind == "chat.user":
+                    payload = (text[len(token):] if text.startswith(token) else text[:-len(token)]).strip()
+                    anchor_match = match_coalesced_prompt_prefix(payload, [entry.envelope.body], prefix_candidates=(0,))
+                    if anchor_match:
+                        env_id = anchor
+
+        hits = []
+        if env_id or msg_id:
+            if not self.files.pm_mailbox.is_dir():
+                return [], text
+            item = mailbox.get(env_id) if env_id else mailbox.get_by_key(f"ui:{self.slug}:{msg_id}")
+            if item is None or item.envelope.kind != "chat.user":
+                return [], text
+            mid = str(item.envelope.body.get("msg_id") or "")
+            if msg_id and mid != msg_id:
+                return [], text
+            match = anchor_match or match_coalesced_prompt_prefix(text, [item.envelope.body], prefix_candidates=(0,))
+            if match is None:
+                return [], text
+            _, remainder = match
+            if item.state in ("consumed", "answered"):
+                return [mid], remainder
+            if item.state != "typed" and not (item.state == "accepted" and item.intent):
+                return [], text
+            hits = [item]
+        elif self.files.pm_mailbox.is_dir():
+            items = []
+            recent = []
+            # An older unmarked prompt may have a timestamp truncated to a whole second.
+            latest_ms = seen_ms + observed_precision_ms - 1
+            for item in mailbox.active_items(("typed", "accepted")):
+                if item.envelope.kind != "chat.user" or item.meta.get("user_anchor"):
+                    continue
+                sent_ms = item.typed_ms or int((item.intent or {}).get("at_ms") or 0)
+                age = seen_ms - sent_ms
+                deferred = turn_id or item.intent or item.meta.get("typed_while_working")
+                window = UNHOOKED_TTL_MS if deferred else DIRECT_ECHO_WINDOW_MS
+                if (not sent_ms or latest_ms < item.accepted_ms
+                        or latest_ms < sent_ms - PREFIX_ECHO_WINDOW_MS or age > window):
+                    continue
+                # While hc is waiting on a draft the paste can occur anywhere in this send attempt.
+                # Once hc acknowledges it, measure from completion, including a hook just before the ack.
+                if item.state == "accepted":
+                    if latest_ms < sent_ms:
+                        continue
+                    near_paste = age <= PM_SEND_TIMEOUT_S * 1000
+                else:
+                    near_paste = abs(age) <= PREFIX_ECHO_WINDOW_MS
+                if near_paste:
+                    recent.append(len(items))
+                items.append(item)
+            bodies = [it.envelope.body for it in items]
+            # Only a concrete path unique to one pending message anchors a noisy echo without an ID.
+            owners: dict[str, set[int]] = {}
+            for i, body in enumerate(bodies):
+                for path in _prompt_parts(str(body.get("text") or ""))[1]:
+                    if _is_path_line(path):
+                        owners.setdefault(path, set()).add(i)
+            unique = {next(iter(indices)) for indices in owners.values() if len(indices) == 1}
+            match = match_coalesced_prompt_prefix(text, bodies, prefix_candidates=tuple(i for i in recent if i in unique))
+            if match is not None:
+                indices, remainder = match
+                hits = [items[i] for i in indices]
+
+        for item in hits:
+            mailbox.transition(item.envelope.env_id, "consumed", now_ms=now_ms,
+                               from_states=("accepted", "typed"), turn_id=turn_id or PENDING_TURN, clear_intent=True)
+            mid = item.envelope.body.get("msg_id")
+            if mid:
+                matched_ids.append(str(mid))
 
         if self.files.pm_turn.is_file():
             def _apply(st: dict[str, Any]) -> dict[str, Any] | None:
-                nonlocal fully_consumed, matched_ids, remainder_out
-                cutoff = now_ms - UNHOOKED_TTL_MS
-                pool = [
-                    p for p in (st.get("unhooked_ui_prompts") or [])
-                    if isinstance(p, dict) and int(p.get("at_ms") or 0) >= cutoff
-                ]
-                if not pool:
+                nonlocal matched_ids, remainder
+                pool = [p for p in st.get("unhooked_ui_prompts") or [] if isinstance(p, dict)
+                        and int(p.get("at_ms") or 0) >= now_ms - UNHOOKED_TTL_MS]
+                # Older installations tracked sends in pm-turn.json. Retire only the corresponding markers.
+                if hits:
+                    indices = [i for i, p in enumerate(pool) if p.get("msg_id") in matched_ids]
+                else:
+                    match = match_coalesced_prompt_prefix(text, pool)
+                    if not match:
+                        return None
+                    indices, remainder = match
+                    matched_ids = [str(pool[i]["msg_id"]) for i in indices if pool[i].get("msg_id")]
+                if not indices:
                     return None
-                hit = match_coalesced_prompt_prefix(text, pool)
-                if hit is None:
-                    return None
-                indices, remainder = hit
-                idx_set = set(indices)
-                matched_ids = [str(pool[i].get("msg_id") or "") for i in indices if pool[i].get("msg_id")]
-                st["unhooked_ui_prompts"] = [p for i, p in enumerate(pool) if i not in idx_set]
-                fully_consumed = not bool(remainder)
-                remainder_out = remainder
+                st["unhooked_ui_prompts"] = [p for i, p in enumerate(pool) if i not in indices]
                 return st
 
             self._mutate(_apply)
-
-        env_hit = extract_env_id(text)
-        id_set = set(matched_ids)
-        norm_in = _squash(text)
-        if self.files.pm_mailbox.is_dir():
-            # Only input that may be on the terminal: `typed`, or `accepted` with a send `intent` (an async
-            # `hc send` still in flight, or one that came back `timeout_uncertain` and is not reconciled yet).
-            # An `accepted` item with no intent was never sent and must never be consumed (it would be lost).
-            typed_items = [
-                item for item in self.pm_mailbox.active_items(("typed", "accepted"))
-                if item.envelope.kind == "chat.user" and (item.state == "typed" or item.intent is not None)
-            ]
-            direct_hits: list[tuple[Any, str]] = []
-            for item in typed_items:
-                body = item.envelope.body if isinstance(item.envelope.body, Mapping) else {}
-                mid = str(body.get("msg_id") or "")
-                raw_btxt = str(body.get("text") or "")
-                btxt = _squash(raw_btxt)
-                if (
-                    (env_hit and item.envelope.env_id == env_hit)
-                    or (mid and mid in id_set)
-                    or (btxt and (btxt == norm_in or same_user_prompt(text, raw_btxt)))
-                ):
-                    direct_hits.append((item, raw_btxt))
-
-            if direct_hits:
-                for item, raw_btxt in direct_hits:
-                    body = item.envelope.body if isinstance(item.envelope.body, Mapping) else {}
-                    mid = str(body.get("msg_id") or "")
-                    self.pm_mailbox.transition(
-                        item.envelope.env_id,
-                        "consumed",
-                        now_ms=now_ms,
-                        turn_id=turn_id or PENDING_TURN,
-                        clear_intent=True,
-                    )
-                    if mid and mid not in id_set:
-                        matched_ids.append(mid)
-                        id_set.add(mid)
-                    if _squash(raw_btxt) == norm_in or same_user_prompt(text, raw_btxt):
-                        fully_consumed = True
-                        remainder_out = ""
-            else:
-                typed_pool = [
-                    {
-                        "env_id": it.envelope.env_id,
-                        "msg_id": str((it.envelope.body or {}).get("msg_id") or ""),
-                        "text": str((it.envelope.body or {}).get("text") or ""),
-                    }
-                    for it in typed_items
-                ]
-                chit = match_coalesced_prompt_prefix(text, typed_pool)
-                if chit is not None:
-                    indices, remainder = chit
-                    for idx in indices:
-                        entry = typed_pool[idx]
-                        self.pm_mailbox.transition(
-                            entry["env_id"],
-                            "consumed",
-                            now_ms=now_ms,
-                            turn_id=turn_id or PENDING_TURN,
-                            clear_intent=True,
-                        )
-                        mid = entry["msg_id"]
-                        if mid and mid not in id_set:
-                            matched_ids.append(mid)
-                            id_set.add(mid)
-                    fully_consumed = not bool(remainder)
-                    remainder_out = remainder
-        return fully_consumed, matched_ids, remainder_out
+        return matched_ids, remainder
 
     def bind_turn_to_consumed(self, turn_id: str, *, turn_seq: int = 0) -> None:
         """Bind `turn_id` onto any recently `consumed` mailbox items lacking a `bound_turn_id`."""
@@ -1143,6 +1422,24 @@ class TurnTracker:
                 meta={**item.meta, **({"turn_seq": int(turn_seq)} if turn_seq > 0 else {})},
             )
 
+    def _user_event_receipt(self, item: MailboxItem, msg_id: str, now_ms: int) -> dict[str, Any]:
+        """Publish the original envelope, or recover its event if a concurrent/retried send wrote it."""
+        accepted_ms = item.envelope.created_ms or now_ms
+        stamp = datetime.datetime.fromtimestamp(accepted_ms / 1000).astimezone()
+        fields = {
+            "at": stamp.strftime("%Y-%m-%d %H:%M:%S"), "at_ms": accepted_ms, "tz": local_tz_offset(stamp),
+            "type": "user", "source": "ui", "msg_id": msg_id, "env_id": item.envelope.env_id,
+            "text": item.envelope.body.get("text", ""),
+        }
+        if item.envelope.body.get("question"):
+            fields["question"] = item.envelope.body["question"]
+        offset, stored = self.ctx.store.append_event_receipt(
+            self.slug, fields, dedup_since=0, dedup_field="msg_id", lookup_only=bool(item.meta.get("compacted")),
+        )
+        if offset:
+            return {"offset": offset, **{k: stored[k] for k in ("seq", "at_ms") if k in stored}}
+        return {k: item.meta[k] for k in ("seq", "offset", "at_ms") if k in item.meta}
+
     def send_user_message(
         self,
         *,
@@ -1158,6 +1455,22 @@ class TurnTracker:
         body = str(text or "").strip()
         if not body:
             raise ValueError("message text must not be empty")
+        scope = f"project:{self.slug}"
+        findings = scan_text(body, scope=scope)
+        if not findings and question:
+            findings = scan_text(str(question), scope=scope)
+        if findings:
+            refs = ", ".join(dict.fromkeys(str(f["suggested_ref"]) for f in findings))
+            raise SecretDetected(
+                findings,
+                self.ctx.config.tr(
+                    f"suspected secret detected ({len(findings)} match(es); suggested: {refs}). "
+                    "Use `pm.py secret set` or the app secret form instead.",
+                    f"检测到疑似密钥（{len(findings)} 处；建议句柄：{refs}）。"
+                    "请改用 `pm.py secret set` 或 app 安全表单录入后再用句柄引用。",
+                ),
+                stream="stdout",
+            )
 
         reg = self.ctx.store.registration(self.slug)
         if reg is None:
@@ -1169,7 +1482,7 @@ class TurnTracker:
         ep = record_endpoint(reg)
         pane = str(reg.get("pane") or "")
         term = str((ep.hc_target if ep else "") or reg.get("terminal") or (pane[3:] if pane.startswith("hc:") else ""))
-        if expected_target and not term:
+        if expected_target and not term and reg.get("runtime") != "tui":
             term = expected_target[3:] if expected_target.startswith("hc:") else expected_target
         if ep is None and term:
             ep = parse_legacy_endpoint(term, runtime_hint="hc")
@@ -1178,112 +1491,156 @@ class TurnTracker:
         self.ensure_mailbox_migrated()
 
         should_queue_reason = ""
-        info = self.ctx.hc.get_raw(term, errors=True) if term else None
+        seat = seat_snapshot(self.ctx, self.slug, reg)
+        managed = bool(seat.get("foreground_host") and seat.get("agent_pid")
+                       and seat.get("terminal") == (term or pane) and not reg.get("machine"))
+        info = None if managed or not term else self.ctx.hc.get_raw(term, errors=True)
         term_live = isinstance(info, Mapping) and info.get("state") == "live"
         raw_status = info.get("status") if isinstance(info, Mapping) else None
         live_state = str(raw_status.get("state") or "") if isinstance(raw_status, Mapping) else str(raw_status or "")
-        seat_busy = self.files.next_session.is_file()
+        seat_busy = rotation_waiting(self.files, self.ctx.clock.time())
 
-        if not term_live:
-            if seat_busy or (term and self.files.seat_state.is_file()):
-                should_queue_reason = "starting"
-            else:
-                raise Refused("PM session is offline")
+        idem_key = f"ui:{self.slug}:{clean_id}"
+        offline_retry = None
+        if not term_live and not managed:
+            err = info.get("error") if isinstance(info, Mapping) else None
+            gone = isinstance(info, Mapping) and (
+                info.get("state") in ("finished", "exited", "removed")
+                or isinstance(err, Mapping) and err.get("kind") in ("finished", "not_found")
+            )
+            should_queue_reason = "endpoint_gone" if gone and not seat_busy else "starting"
+            if not (seat_busy or (term and self.files.seat_state.is_file())):
+                offline_retry = self.pm_mailbox.get_by_key(idem_key)
+                if offline_retry is None:
+                    raise Refused("PM session is offline")
+        elif live_state == "working" and info.get("reported") is not False:
+            should_queue_reason = "pre_working"
         elif live_state == "blocked":
             should_queue_reason = "blocked_prompt"
         elif live_state == "error":
             should_queue_reason = "pm is error"
 
-        idem_key = f"ui:{self.slug}:{clean_id}"
+        sender = Principal.user(self.slug)
+        if managed and (self.ctx.pane or self.ctx.hc_terminal):
+            sender = resolve_local_principal(self.ctx, self.slug)
         env = Envelope(
             env_id=new_env_id(now_ms),
             idempotency_key=idem_key,
             schema_version=1,
             created_ms=now_ms,
             kind="chat.user",
-            sender=Principal.user(self.slug),
+            sender=sender,
             recipient=LogicalAddress.pm(self.slug),
             project=self.slug,
-            cause={"kind": "ui_composer", "msg_id": clean_id, "question": question},
+            cause={"kind": "ui_composer", "msg_id": clean_id, "question": question,
+                   "local_user": not (self.ctx.pane or self.ctx.hc_terminal)},
             priority=P1_USER,
             body={"text": body, "msg_id": clean_id, "question": question},
             require_reply=True,
         )
-        item, created = self.pm_mailbox.enqueue(
-            env,
-            initial_state="accepted",
-            now_ms=now_ms,
-            hold_reason=should_queue_reason,
-            target_endpoint_uid=ep.uid if ep is not None else "",
-            endpoint_epoch=int(ep.epoch or 1) if ep is not None else 1,
-        )
-        queued_count = len(self.pm_mailbox.active_items(("accepted",)))
+        if offline_retry is not None:
+            item, created = offline_retry, False
+        else:
+            item, created = self.pm_mailbox.enqueue(
+                env,
+                initial_state="accepted",
+                now_ms=now_ms,
+                hold_reason=should_queue_reason,
+                target_endpoint_uid=ep.uid if ep is not None else "",
+                endpoint_epoch=int(ep.epoch or 1) if ep is not None else 1,
+                meta={"event_floor": self.files.conversation.stat().st_size if self.files.conversation.exists() else 0}
+                if managed else None,
+            )
+        if managed:
+            Operations(self.ctx, self.slug).record_ingress(clean_id, reg.get("agent"),
+                input_category(item.envelope.body.get("text", body), self.slug), item.envelope.created_ms)
 
         if not created:
-            cur_st = self.read()
-            recent_meta = (cur_st.get("recent_msg_ids") or {}).get(clean_id)
-            meta_dict = dict(recent_meta) if isinstance(recent_meta, Mapping) else {}
-            return {
-                "ok": True,
-                "status": "queued" if item.hold_reason else ("delivered" if item.state in ("typed", "consumed", "answered") else "accepted"),
-                "state": item.state,
-                "deduped": True,
-                "env_id": item.envelope.env_id,
-                "mailbox_seq": item.seq,
-                "msg_id": clean_id,
-                "reason": item.hold_reason or item.last_error,
-                "queued_count": queued_count,
-                **meta_dict,
-                "server_now_ms": now_ms,
-            }
+            if managed or (self.files.root / "operations.sqlite3").exists():
+                previous = item.envelope.body.get("text")
+                if previous != body:
+                    try:
+                        parsed = json.loads(body)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("action") == "submit":
+                        requested = submitted_intent(parsed, clean_id)
+                        ops = Operations(self.ctx, self.slug)
+                        saved = ops.row(ops.operation_id(clean_id))
+                        if saved is not None and json.loads(saved["intent"]) != requested:
+                            raise VersionConflict("idempotency_conflict")
+                        if previous and not saved:
+                            try:
+                                equivalent = json.loads(previous) == parsed
+                            except ValueError:
+                                equivalent = False
+                            if not equivalent:
+                                raise VersionConflict("idempotency_conflict")
+                    elif previous:
+                        raise VersionConflict("idempotency_conflict")
+        # A retry can arrive between the durable enqueue and the first sender's turn commit.
+        # Publish the original envelope under turn -> event/mailbox locks. On recovery its
+        # project msg_id identifies the same user row across envelope migrations.
+        receipt = {}
+        queued_count = 0
 
-        stamp = self.ctx.clock.now_sec()
-        event_fields: dict[str, Any] = {
-            "at": stamp,
-            "at_ms": now_ms,
-            "tz": local_tz_offset(self.ctx.clock.datetime_now()),
-            "type": "user",
-            "msg_id": clean_id,
-            "env_id": item.envelope.env_id,
-            "source": "ui",
-            "text": body,
-        }
-        if question:
-            event_fields["question"] = question
-        offset = self.ctx.store.append_event(self.slug, event_fields)
-        last_events = self.ctx.store.events(self.slug, limit=1).get("events") or []
-        seq = valid_task_number(last_events[-1].get("seq")) if last_events else None
-        if repo:
-            # No receipt here: a receipt says the PM read it (its UserPromptSubmit hook / transcript writes it).
-            # Written at accept, a message that never reached the terminal looked delivered in the project view.
-            self.files.turn_cause.unlink(missing_ok=True)
-
-        rec_meta = {"seq": seq or 1, "offset": offset, "at_ms": now_ms}
-        inbox = self.pm_mailbox.inbox_projection(limit=32)
-        undelivered = stored_undelivered(self.pm_mailbox.undelivered_summary(now_ms=now_ms))
-
-        def _commit_enqueue(st: dict[str, Any]) -> dict[str, Any]:
-            recent = dict(st.get("recent_msg_ids") or {})
-            recent[clean_id] = rec_meta
-            st["recent_msg_ids"] = recent
+        def _commit_enqueue(st: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal queued_count
+            # Wake the reader now. Its turn lock acquisition orders delivery after this publication.
+            if item.state == "accepted":
+                with contextlib.suppress(OSError):
+                    self.ctx.home.deliver_wake(self.slug).touch()
+            recent = st["recent_msg_ids"]
+            previous = recent.get(clean_id)
+            if not created and isinstance(previous, dict) and previous.get("offset"):
+                receipt.update(previous)
+                queued_count = len(self.pm_mailbox.active_items(("accepted",)))
+                return None
+            receipt.update(self._user_event_receipt(item, clean_id, now_ms))
+            if receipt:
+                recent[clean_id] = receipt
+            if repo and created:
+                self.files.turn_cause.unlink(missing_ok=True)
+            inbox, summary, queued_count = self.pm_mailbox.turn_projection(now_ms)
             st["inbox"] = inbox
-            st["undelivered"] = undelivered
+            st["undelivered"] = stored_undelivered(summary)
             return st
 
         self._mutate(_commit_enqueue)
-        status_val = "queued" if should_queue_reason else "accepted"
+        reason = item.hold_reason or item.last_error
+        if item.state == "accepted" and should_queue_reason == "endpoint_gone":
+            reason = "endpoint_gone"
+        elif item.state == "accepted" and reason in ("", "typing") and (item.intent or {}).get("pre_working"):
+            reason = "pre_working"
+        elif item.state == "typed" and item.meta.get("typed_while_working"):
+            reason = "pre_working"
+        delivered = item.state in ("typed", "consumed", "answered")
         return {
             "ok": True,
-            "status": status_val,
-            "state": "accepted",
+            "status": "delivered" if delivered else ("queued" if reason else "accepted"),
+            "state": item.state,
+            **({"deduped": True} if not created else {}),
             "env_id": item.envelope.env_id,
             "mailbox_seq": item.seq,
             "msg_id": clean_id,
-            **rec_meta,
-            "reason": should_queue_reason,
+            **receipt,
+            "reason": reason,
             "queued_count": queued_count,
             "server_now_ms": now_ms,
         }
+
+    def record_recent_receipt(self, msg_id: str, receipt: Mapping[str, Any]) -> None:
+        """Store an idempotent receipt entry in `pm-turn.json` without enqueuing or waking the PM."""
+        clean_id = str(msg_id or "").strip()
+        if not clean_id:
+            return
+        entry = dict(receipt)
+
+        def _store(st: dict[str, Any]) -> dict[str, Any]:
+            st.setdefault("recent_msg_ids", {})[clean_id] = entry
+            return st
+
+        self._mutate(_store)
 
     def interrupt_pm(self) -> dict[str, Any]:
         """Send an interrupt (`SIGINT` via `LocalHcTransport.interrupt`) to the active PM terminal."""
@@ -1438,7 +1795,7 @@ class TurnTracker:
 
         if live_status == "offline":
             return {
-                "phase": "starting" if self.files.next_session.is_file() else "offline",
+                "phase": "starting" if rotation_waiting(self.files, self.ctx.clock.time()) else "offline",
                 "turn_seq": int(st.get("turn_seq") or 0),
                 "queued_count": outbox_len,
             }
@@ -1452,9 +1809,17 @@ class TurnTracker:
             if bg_cmds:
                 bg_shells = len(bg_cmds)
 
-        if live_status in ("blocked", "error"):
+        if live_status == "blocked":
             return {
                 "phase": "blocked",
+                "turn_seq": int(st.get("turn_seq") or 0),
+                "bg_shells": bg_shells,
+                "queued_count": outbox_len,
+            }
+
+        if live_status == "error":
+            return {
+                "phase": "idle",
                 "turn_seq": int(st.get("turn_seq") or 0),
                 "bg_shells": bg_shells,
                 "queued_count": outbox_len,
@@ -1614,17 +1979,7 @@ class EndpointTurnStore:
         return st
 
     def _catch_up_journal_unlocked(self, st: dict[str, Any], cfg: TurnConfig) -> tuple[dict[str, Any], bool]:
-        if not self.journal_path.is_file():
-            return st, False
-        offset = int(st.get("journal_offset") or 0)
-        rows, new_offset = _read_jsonl_lines_from(self.journal_path, offset)
-        if not rows and new_offset == offset:
-            return st, False
-        cur = st
-        for row in rows:
-            cur = reduce_observation(cur, row, cfg)
-        cur["journal_offset"] = new_offset
-        return cur, True
+        return _catch_up_journal_file(self.journal_path, st, cfg)
 
     def read(self) -> dict[str, Any]:
         cfg = self.turn_config()
@@ -1652,32 +2007,13 @@ class EndpointTurnStore:
         with file_lock(self.lock_path, timeout=timeout, lock_fn=lock_file, unlock_fn=unlock_file):
             cur, upgraded = self._read_raw_unlocked(c)
             cur, caught_up = self._catch_up_journal_unlocked(cur, c)
-            last_seq = max(int(cur.get("journal_seq") or 0), _last_journal_seq(self.journal_path))
-            if self.journal_path.is_file():
-                try:
-                    jsize = self.journal_path.stat().st_size
-                except OSError:
-                    jsize = 0
-                if jsize >= JOURNAL_ROTATE_BYTES:
-                    replace_task_file(self.journal_path, self.journal_prev_path)
-                    cur["journal_offset"] = 0
-                    caught_up = True
-            next_seq = last_seq + 1
-            record: dict[str, Any] = {
-                "seq": next_seq,
-                "t": now_ms,
-                "src": str(obs.get("src") or "supervisor"),
-            }
-            for k, v in obs.items():
-                if k not in ("seq", "t", "src"):
-                    record[k] = v
-            line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-            with open(self.journal_path, "ab") as f:
-                f.write(line_bytes)
+            record, rotated = _append_journal_entry_unlocked(
+                cur, self.journal_path, self.journal_prev_path, obs, now_ms, "supervisor",
+            )
             if reduce_now:
                 cur, _ = self._catch_up_journal_unlocked(cur, c)
                 self._write_state_unlocked(cur, now_ms)
-            elif upgraded or caught_up:
+            elif upgraded or caught_up or rotated:
                 self._write_state_unlocked(cur, now_ms)
             return record
 
@@ -1700,24 +2036,9 @@ class EndpointTurnStore:
             due_actions: list[dict[str, Any]] = []
             tick_changed = False
             if tick_now:
-                t_before = cur.get("turn") or {}
-                prev_sig = (
-                    t_before.get("health"),
-                    t_before.get("health_reason"),
-                    t_before.get("phase"),
-                    (t_before.get("budget") or {}).get("over"),
-                    cur.get("incident"),
-                )
+                prev_sig = _tick_signature(cur)
                 cur, due_actions = tick_state(cur, ts, c)
-                t_after = cur.get("turn") or {}
-                after_sig = (
-                    t_after.get("health"),
-                    t_after.get("health_reason"),
-                    t_after.get("phase"),
-                    (t_after.get("budget") or {}).get("over"),
-                    cur.get("incident"),
-                )
-                tick_changed = after_sig != prev_sig
+                tick_changed = _tick_signature(cur) != prev_sig
             if upgraded or caught_up or tick_changed:
                 cur = self._write_state_unlocked(cur, ts)
             return cur, due_actions
@@ -1728,22 +2049,9 @@ class EndpointTurnStore:
         since_ms: int | None = None,
         limit: int = 2000,
     ) -> list[dict[str, Any]]:
-        entries: list[dict[str, Any]] = []
-        seen_seq: set[int] = set()
-        for path in (self.journal_prev_path, self.journal_path):
-            rows, _ = _read_jsonl_lines_from(path, 0)
-            for row in rows:
-                seq = row.get("seq")
-                if isinstance(seq, int) and not isinstance(seq, bool):
-                    if seq in seen_seq:
-                        continue
-                    seen_seq.add(seq)
-                if since_ms is not None:
-                    t_val = row.get("t")
-                    if isinstance(t_val, (int, float)) and not isinstance(t_val, bool) and int(t_val) < since_ms:
-                        continue
-                entries.append(row)
-        entries.sort(key=lambda r: (int(r.get("seq") or 0), int(r.get("t") or 0)))
-        if limit > 0 and len(entries) > limit:
-            entries = entries[-limit:]
-        return entries
+        return _read_journal_entries(
+            self.journal_prev_path,
+            self.journal_path,
+            since_ms=since_ms,
+            limit=limit,
+        )

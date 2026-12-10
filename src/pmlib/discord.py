@@ -18,10 +18,11 @@ from .context import Context
 from .errors import Refused
 from .ledger.ledger import Ledger
 from .ledger.task import ACTIVE
+from .messaging.envelope import strip_internal_protocol
 from .project.project import ProjectRegistry, pm_name
+from .secrets.scan import DISCORD_BLOCKED_PLACEHOLDER, has_secret
 
 DISCORD_HOME = Path(os.environ.get("DISCORD_HOME", Path.home() / ".claude" / "channels" / "discord"))
-DISCORD_TOKEN_FILE = DISCORD_HOME / "pm-token.env"
 DISCORD_PLUGIN_ROOT = Path.home() / ".claude" / "plugins" / "cache" / "claude-plugins-official" / "discord"
 MCP_SERVER = "discord-pm"
 DISCORD_API = "https://discord.com/api/v10"
@@ -316,6 +317,19 @@ class DiscordMirror:
         channel = ((rec or {}).get("discord") or {}).get("channel_id")
         if not channel or not text or self.ctx.env.get("PM_NO_DISCORD") or not self.is_on():
             return
+        if "#env_" in text or "[from" in text.lower():
+            if text.startswith("**") and "\n" in text:
+                head, body = text.split("\n", 1)
+                clean_body = strip_internal_protocol(body)
+                if not clean_body:
+                    return
+                text = f"{head}\n{clean_body}"
+            else:
+                text = strip_internal_protocol(text)
+                if not text:
+                    return
+        if has_secret(text):
+            text = DISCORD_BLOCKED_PLACEHOLDER
         for part in chunks(text):
             if not self.api("POST", f"/channels/{channel}/messages", {"content": part, "flags": 4}):  # 4: no embeds
                 self.log(f"mirror: post failed ({len(part)} chars)")
@@ -330,14 +344,6 @@ def _default_mirror() -> DiscordMirror:
     return DiscordMirror(Context.from_env(), discord_home=home_override, plugin_root_dir=plugin_override)
 
 
-def discord_on() -> bool:
-    return _default_mirror().is_on()
-
-
-def discord_needed() -> None:
-    _default_mirror().require_on()
-
-
 def discord_token() -> str | None:
     return _default_mirror().token()
 
@@ -348,14 +354,6 @@ def discord_token_file() -> Path:
 
 def discord_log(text: str) -> None:
     _default_mirror().log(text)
-
-
-def discord_cfg() -> dict[str, Any]:
-    return _default_mirror().read_cfg()
-
-
-def write_discord_cfg(cfg: dict[str, Any]) -> Path:
-    return _default_mirror().write_cfg(cfg)
 
 
 def board_text() -> str:
@@ -370,10 +368,6 @@ def discord_state_dir(repo: str | Path) -> Path:
     return _default_mirror().state_dir(repo)
 
 
-def write_discord_state(repo: str | Path, channel_id: Any, user_ids: Sequence[Any]) -> Path:
-    return _default_mirror().write_state(repo, channel_id, user_ids)
-
-
 def plugin_root() -> Path:
     return _default_mirror().plugin_root()
 
@@ -384,11 +378,3 @@ def mcp_config_path(repo: str | Path) -> Path:
 
 def write_mcp_config(repo: str | Path) -> Path:
     return _default_mirror().write_mcp_config(repo)
-
-
-def default_discord_users() -> list[Any]:
-    return _default_mirror().default_users()
-
-
-def discord_mirror(rec: dict[str, Any] | None, text: str) -> None:
-    _default_mirror().mirror(rec, text)

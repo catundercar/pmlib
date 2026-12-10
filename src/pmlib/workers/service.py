@@ -8,35 +8,41 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from ..project.task_repos import bind_dispatch, dispatch_grant, dispatch_snapshot, key, registrations, roots
 from ..agents.codex_pool import codex_args
 from ..agents.profiles import LADDER, WorkerSpec, asks_first, engine_label, fallback_said, worker_record
+from ..agents.sessions import codex_prompt_fingerprint
 from ..caller import Caller
 from ..context import Context
-from ..errors import NotFound, PmError, Refused, WaitOutcome
+from ..errors import NotFound, PmError, Refused, SecretDetected, WaitOutcome
 from ..events.deliver import deliver_later
 from ..messaging.router import wake_fields_for
 from ..events.stalls import REPORTED_STATUSES, StallWatcher
 from ..ledger.deps import evaluate_depends_on, format_dep_summary
 from ..ledger.family import parent_of
 from ..ledger.ledger import Change, Ledger
-from ..ledger.plan import parse_plan_steps, sync_plan_for_status
+from ..ledger.plan import parse_plan_steps, step_anchor, sync_plan_for_status
 from ..ledger.question import QUESTION_FIELDS
 from ..home import project_slug
 from ..ledger.task import ACTIVE, ATTACHED, CLOSED, Task, hc_terminal_of
-from ..memory.layer import MemoryLayer
+from ..memory.layer import MemoryLayer, has_memory_block
 from ..messaging.address import Endpoint
 from ..messaging.envelope import P1_USER, P3_DIRECT
 from ..messaging.principal import Principal
 from ..messaging.typist import DRAIN_WAIT_S, drain_endpoint
 from ..osutil import file_text, shell_join, slugify, stale_lock
 from ..project.conversation import Conversation
+from ..project.flywheel import dispatch_risk_hint, extract_mentioned_paths
 from ..project.project import ProjectRegistry
-from ..store import project_folders, registration_slug, valid_slug
+from ..secrets.perms import ensure_private_dir
+from ..secrets.scan import sanitize_path
+from ..store import project_folders, registration_slug, valid_slug, write_atomic
 from ..terminals.screen import classify_stuck_screen, is_hook_review_dialog
 from ..terminals.tabs import TERM_HEAD, bug_of, hc_name, not_renamed, tab_short, tab_title, task_bug
-from .brief import keep_sent_for, report_section_for, sent_repo_for
+from .brief import assert_brief_clean_for, keep_sent_for, prepare_brief_secrets_for, preview_rendered_brief_for, replace_registered_secrets_for, report_section_for, sent_repo_for, task_query
 from . import codex_pool as _codex_pool_mod
 from .codex_pool import (
     apply_codex_pool_for,
@@ -50,6 +56,7 @@ from .dispatch import (
     PREAPPROVED,
     ask_rule_for,
     assemble_thin_brief_for,
+    brief_rules_for,
     dispatch_note_for,
     held_task_for,
     hold_exited_for,
@@ -78,10 +85,12 @@ from .lifecycle import (
     close_worker_for,
     end_terminal_for,
     end_worker_for,
+    finished_worker_idle_ttl_minutes_for,
     idle_minutes_for,
     is_pane_live_for,
     live_worker_for,
     project_workers_for,
+    reap_finished_workers_for,
     retire_review_for,
     retire_workspace_for,
     term_status,
@@ -120,6 +129,7 @@ from ..messaging.outbox import TaskTokens
 from ..messaging.transports.self_hosted import SelfHostedPullTransport
 from .research import collect_research_for, retire_dirty_for
 from .send import (
+    send_tui_operation,
     SendBackResult,
     deliver_failure_reason,
     deliver_now_for,
@@ -184,9 +194,12 @@ class DispatchRequest:
     outer_plan: list[str] | None = None
     subplan: list[str] | None = None
     no_review: bool = False
+    mode: str | None = None         # with --ask: code (default), readonly, deploy or merge: the brief's rules and red lines
     async_: bool = False
+    wait: bool = False
     on: str | None = None           # a machine added to hc: the worker runs there (`<machine>/t7`, phase 6a)
     remote_repo: str | None = None  # with `on`: the project's clone there (default config.json machines.<m>.repos)
+    repo_entry: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +224,7 @@ class SendResult:
     terminal: str
     task_id: str
     message: str
+    env_id: str = ""
 
 
 @dataclass
@@ -355,11 +369,26 @@ class Workers:
         )
 
     def _round_sent(self, task_id: str, term: str, sent: bool, seen: dict[str, Any]) -> bool:
+        if seen.get("agy_dialog"):
+            self._hold_startup_dialog(task_id, term, self.agy_startup_message(term, seen["agy_dialog"]))
+            return False
         if seen.get("hook_review"):
             self._hold_hook_review(task_id, term)
             return False
         self._round_handed(task_id, term, seen.get("turn") if sent else None)
         return sent
+
+    def agy_startup_message(self, term: str, dialog: str) -> str:
+        if dialog != "trust":
+            return self.ctx.config.tr(
+                f"Agy in hc:{term} requires manual approval. Check the prompt and whether the worker received its brief.",
+                f"hc:{term} 的 Agy 正等待人工确认。请核对终端提示，处理后检查 worker 是否收到了任务书。",
+            )
+        return self.ctx.config.tr(
+            f"Agy in hc:{term} is waiting for workspace trust. Check the displayed directory and decide "
+            "whether to trust it. After confirming, resend the saved brief if it was not received.",
+            f"hc:{term} 的 Agy 正等待目录信任确认。请核对终端显示的目录并决定是否信任。确认后，若任务书尚未送达，请重发。",
+        )
 
     def _hold_hook_review(self, task_id: str, term: str) -> None:
         message = self.ctx.config.tr(
@@ -368,6 +397,9 @@ class Workers:
             f"hc:{term} 有未通过自动核验的 Codex hooks。请在终端打开 Review hooks 审核，再重发任务书。",
         )
 
+        self._hold_startup_dialog(task_id, term, message)
+
+    def _hold_startup_dialog(self, task_id: str, term: str, message: str) -> None:
         def hold(cur: Task | None, ch: Change) -> dict[str, Any]:
             assert cur is not None
             raw = cur.raw
@@ -487,6 +519,17 @@ class Workers:
     def close_reported(self, task: Any) -> str:
         return close_reported_for(self.ctx, task)
 
+    def finished_worker_idle_ttl_minutes(self) -> float:
+        return finished_worker_idle_ttl_minutes_for(self.ctx)
+
+    def reap_finished_workers(
+        self,
+        project: str | Path | None = None,
+        *,
+        candidates: Iterable[Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        return reap_finished_workers_for(self.ctx, project=project, candidates=candidates)
+
     def find_session(self, task: Any, old_cwd: str = "") -> dict[str, Any] | None:
         return find_session_for(self.ctx, task, old_cwd=old_cwd)
 
@@ -586,6 +629,18 @@ class Workers:
         if p.parent == pdir and valid_slug(p.name):
             return self.ctx.store.registration(p.name)
         return None
+
+    def _diff_cwd_grant(self, req, reg):
+        if not (req.here and req.path and reg):
+            return None
+        path = Path(req.path).expanduser().resolve()
+        state = self.ctx.home.root.resolve()
+        if path.is_relative_to(state) or state.is_relative_to(path) or path in roots({}, reg):
+            return None
+        owner = self._caller.pm_record_for_pane(self.ctx.pane) if self.ctx.pane else reg
+        if not owner or registration_slug(owner) != registration_slug(reg):
+            return None
+        return dispatch_grant(path, "cwd")
 
     def _resolve_dispatch_target(
         self, req: DispatchRequest, given: dict[str, Any] | None = None
@@ -781,11 +836,13 @@ class Workers:
         no_review: bool,
         workspace: str | None,
         pane: str | None,
+        brief_mode: str = "",
         agent: str | None = None,
         worktree: str | None = None,
         kind: str | None = None,
         options: list[str] | None = None,
         extra_fields: dict[str, Any] | None = None,
+        repo_snapshot=None,
         project_slug_val: str = "",
         folder_alias: str = "",
         project_name: str = "",
@@ -819,6 +876,8 @@ class Workers:
             task["subplan"] = [dict(s) for s in sub_steps]
         if no_review:
             task["no_review"] = True
+        if brief_mode and brief_mode != "code":
+            task["brief_mode"] = brief_mode  # the report section follows it (a read-only task commits nothing)
         sync_plan_for_status(
             task, task["status"],
             explicit_outer=outer_steps is not None,
@@ -829,6 +888,7 @@ class Workers:
         task.update(asked)
         if extra_fields:
             task.update(extra_fields)
+        bind_dispatch(task, repo_snapshot)
         task["number"] = self.ctx.store.allocate_task_number(
             self.ctx.store._task_slug(task),
             timeout=30.0,
@@ -855,11 +915,16 @@ class Workers:
         workspace: str,
         pane: str,
         worktree: str,
+        started_at: float | None = None,
+        prompt: str = "",
+        repo_snapshot=None,
         project_slug_val: str = "",
         folder_alias: str = "",
         project_name: str = "",
     ) -> dict[str, Any]:
-        worker_info = worker_record(spec)
+        worker_info: dict[str, Any] = dict(worker_record(spec))
+        if spec.kind == "codex" and started_at is not None:
+            worker_info.update(started_at=started_at, prompt_sha256=codex_prompt_fingerprint(prompt))
         brief_resolved = str(Path(req.brief or "").resolve())
         if held:
             base_fallback = self.ctx.git.base_branch(repo) if (repo and not (req.base or held.get("base"))) else None
@@ -867,6 +932,7 @@ class Workers:
             def _take_up(cur: Task | None, ch: Change) -> dict[str, Any]:
                 assert cur is not None
                 task = cur.raw
+                bind_dispatch(task, repo_snapshot)
                 clear_task_session_for(self.ctx, task)
                 for f in (*QUESTION_FIELDS, "held", "held_in", "held_here", "closed", "deps_notified"):
                     task.pop(f, None)
@@ -899,6 +965,8 @@ class Workers:
                         task.pop("plan", None)
                 if req.no_review:
                     task["no_review"] = True
+                if req.mode and req.mode != "code":
+                    task["brief_mode"] = req.mode
                 sync_plan_for_status(
                     task, "in_progress",
                     explicit_outer=outer_steps is not None,
@@ -932,11 +1000,13 @@ class Workers:
             outer_explicit=outer_explicit,
             sub_steps=sub_steps,
             no_review=req.no_review,
+            brief_mode=req.mode or "",
             workspace=workspace,
             pane=pane,
             agent=spec.name,
             worktree=worktree,
             kind=spec.kind,
+            repo_snapshot=repo_snapshot,
             extra_fields={
                 "worker": worker_info,
                 "worker_pane": pane,
@@ -1005,6 +1075,8 @@ class Workers:
                         task.pop("plan", None)
                 if req.no_review:
                     task["no_review"] = True
+                if req.mode and req.mode != "code":
+                    task["brief_mode"] = req.mode
                 ch.note_on(task, asked, options=options)
                 return task
 
@@ -1027,6 +1099,7 @@ class Workers:
                 outer_explicit=outer_explicit,
                 sub_steps=sub_steps,
                 no_review=req.no_review,
+                brief_mode=req.mode or "",
                 workspace=None,
                 pane=None,
                 options=options,
@@ -1042,6 +1115,10 @@ class Workers:
             f"{task_id}：已登记为 blocked，没有起 worker：{what} 要先等用户同意。{again}",
         ))
         return DispatchResult(task_id=task_id, lines=tuple(lines), stderr_lines=tuple(stderr_lines), asked=True)
+
+    def _scratchpad_path(self, project, operation_id):
+        suffix = key("op", project, operation_id) if operation_id else secrets.token_hex(16)
+        return self.ctx.home.root.resolve() / "scratchpads" / ("work-" + suffix)
 
     def _dispatch_hc(
         self,
@@ -1060,22 +1137,44 @@ class Workers:
         folder_alias: str = "",
         project_name: str = "",
         sibling_folders: Sequence[Mapping[str, Any]] = (),
+        operation_id: str = "", parent_terminal: str = "", resume_terminal: str = "",
+        checkpoint: Callable[[], None] | None = None,
     ) -> DispatchResult:
+        if req.async_ and req.wait:
+            raise Refused(self.ctx.config.tr(
+                "do not mix --async with --wait/--sync",
+                "不要把 --async 和 --wait/--sync 混用",
+            ))
         base = req.base or (self.ctx.git.base_branch(repo) if (repo and not req.here) else "")
-        if req.here:
+        scratchpad = req.here and not repo and not req.path
+        if scratchpad:
+            path = self._scratchpad_path(project_slug_val, operation_id)
+            if not resume_terminal:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.mkdir(mode=0o700, exist_ok=bool(operation_id))
+            if path.resolve() != path or not path.is_dir():
+                raise Refused("previous_effect_unverified")
+        elif req.here:
             path = Path(req.path).expanduser().resolve() if req.path else Path(target_cwd or repo)
             if not path.is_dir():
                 raise Refused(f"{path} is not a directory")
         else:
             assert req.branch
             path = Path(req.path).expanduser().resolve() if req.path else self.ctx.git.worktree_home(repo) / req.branch.replace("/", "-")
-        if not req.here and not (held and held.get("worktree") == str(path) and path.is_dir()):
+        created_worktree = False
+        if resume_terminal:
+            info = self.ctx.hc.get_raw(resume_terminal) or {}
+            if (not operation_id or info.get("state") != "live" or info.get("cwd") != str(path)
+                    or (info.get("labels") or {}).get("operation") != operation_id):
+                raise Refused("previous_effect_unverified")
+        elif not req.here and not (held and held.get("worktree") == str(path) and path.is_dir()):
             if path.exists():
                 raise Refused(f"{path} already exists")
             path.parent.mkdir(parents=True, exist_ok=True)
             assert req.branch
             if not self.ctx.git.worktree_add(repo, path, req.branch, base):
                 raise Refused(f"git worktree add {path} -b {req.branch} {base} failed")
+            created_worktree = True
             if req.prep:
                 res = self.ctx.procs.run(
                     ["zsh", "-c", req.prep],
@@ -1085,6 +1184,19 @@ class Workers:
                 )
                 if res.returncode != 0:
                     raise Refused(f"prep command failed with exit code {res.returncode}")
+        grant_kind = ""
+        reg = self.ctx.store.registration(project_slug_val) if project_slug_val else None
+        if not req.here:
+            if created_worktree:
+                grant_kind = "new_worktree"
+            elif held and path in roots(held, None):
+                grant_kind = "worktree"
+        elif self._diff_cwd_grant(req, reg):
+            grant_kind = "cwd"
+        elif scratchpad:
+            grant_kind = "scratchpad"
+        seed = {"diff_epoch": (held or {}).get("diff_epoch", 0) + 1}
+        repo_snapshot = dispatch_snapshot(seed, reg, path, grant_kind, req.repo_entry)
         extra_folders = [f["path"] for f in sibling_folders if f.get("path")]
         reads_base = repo or str(path)
         reads = list(self.ctx.agents.outside_reads(reads_base, req.brief or "", extra_folders=extra_folders))
@@ -1092,11 +1204,17 @@ class Workers:
             for extra_r in self.ctx.agents.outside_reads(reads_base, att, extra_folders=extra_folders):
                 if extra_r not in reads:
                     reads.append(extra_r)
-        made = self.ctx.hc.start_terminal(
+        started_at = self.ctx.clock.time()
+        if checkpoint:
+            checkpoint()
+        if not resume_terminal:
+            self.ctx.agents.ensure_workspace_trusted(spec.kind, path, repo=repo or None)
+        made = resume_terminal or self.ctx.hc.start_terminal(
             spec.name,
             path,
             self.worker_argv(spec, reads, repo, wrap=True, slug=project_slug_val or None, local_cwd=path),
-            self.worker_placement(),
+            ["--parent", parent_terminal, "--outlive-parent", "--no-notify"] if parent_terminal else self.worker_placement(),
+            **({"labels": ["operation=" + operation_id]} if operation_id else {}),
         )
         pool_target = repo or (str(self.ctx.home.project(project_slug_val).root) if project_slug_val else str(path))
         self.pool_started(spec, pool_target)
@@ -1105,7 +1223,7 @@ class Workers:
         task = self._register_worker(
             req, spec, repo, held,
             outer_steps=outer_steps, outer_explicit=outer_explicit, sub_steps=sub_steps,
-            workspace="", pane=f"hc:{made}", worktree="" if req.here else str(path),
+            workspace="", pane=f"hc:{made}", started_at=started_at, prompt=brief, repo_snapshot=repo_snapshot, worktree="" if req.here else str(path),
             project_slug_val=project_slug_val, folder_alias=folder_alias, project_name=project_name,
         )
         task_id = task["id"]
@@ -1138,7 +1256,15 @@ class Workers:
         if spec.pool_said:
             lines.append(spec.pool_said)
         sent = self.keep_sent(task_id, brief)
-        if req.async_:
+        use_async = (
+            not operation_id
+            and not req.wait
+            and (
+                req.async_
+                or (self.ctx.pane.startswith("hc:") and self._caller.is_pm_caller(task=task, repo=repo))
+            )
+        )
+        if use_async:
             self.send_ready_later(
                 made, sent, kind=spec.kind, trust=str(path),
                 strict=spec.kind in ("claude", "codex"),
@@ -1148,18 +1274,29 @@ class Workers:
                 f"pane=hc:{made} " + (f"cwd={path}" if req.here else f"worktree={path}")
                 + (f" tab={tab}" if tab else "") + (f" ({fast})" if fast else "") + " (async)"
             )
+            fw_note = self._flywheel_dispatch_note(
+                project_slug_val, repo, req, spec, task_id, outer_steps, brief,
+            )
+            if fw_note:
+                lines.append(fw_note)
             self._deliver_later(repo, slug=project_slug_val)
             return DispatchResult(
                 task_id=task_id, pane=f"hc:{made}", worktree="" if req.here else str(path),
                 lines=tuple(lines), stderr_lines=tuple(stderr_lines),
             )
         seen: dict[str, Any] = {}
+        delivery = {}
+        if operation_id:
+            reg = self.ctx.store.registration(project_slug_val) or {}
+            delivery = {"checkpoint": checkpoint, "sender": Principal.pm(project_slug_val, epoch=reg.get("epoch") or 1)}
         handed = self.send_when_ready(
-            made, sent.read_text(), tries=30, pause=2,
-            strict=spec.kind in ("claude", "codex"),
-            trust=path, stop_on_exit=bool(spec.advisor), kind=spec.kind, seen=seen,
+            made, sent.read_text(), tries=30, pause=2, strict=spec.kind in ("claude", "codex"), **delivery,
+            trust=path, stop_on_exit=bool(spec.advisor), kind=spec.kind, seen=seen, task_id=task_id,
         )
         self._round_sent(task_id, made, handed, seen)
+        if seen.get("agy_dialog"):
+            self._deliver_later(repo, slug=project_slug_val)
+            raise Refused(self.agy_startup_message(made, seen["agy_dialog"]), payload={"emitted_lines": lines})
         if seen.get("hook_review"):
             self._deliver_later(repo, slug=project_slug_val)
             raise Refused(self.ctx.config.tr(
@@ -1179,10 +1316,18 @@ class Workers:
                 f"hc send {made} {file_text(sent)}",
                 payload={"emitted_lines": lines},
             )
+        if operation_id:
+            self.ctx.store.change_task(task_id, lambda cur: {**cur, "brief_operation_id": operation_id}
+                                       if cur and cur.get("pane") == f"hc:{made}" else None)
         lines.append(
             f"pane=hc:{made} " + (f"cwd={path}" if req.here else f"worktree={path}")
             + (f" tab={tab}" if tab else "") + (f" ({fast})" if fast else "")
         )
+        fw_note = self._flywheel_dispatch_note(
+            project_slug_val, repo, req, spec, task_id, outer_steps, brief,
+        )
+        if fw_note:
+            lines.append(fw_note)
         self._deliver_later(repo, slug=project_slug_val)
         return DispatchResult(
             task_id=task_id, pane=f"hc:{made}", worktree="" if req.here else str(path),
@@ -1272,7 +1417,7 @@ class Workers:
         local_cmd = self.ctx.procs.pm_command()
         remote_text = sent.read_text(encoding="utf-8").replace(local_cmd, profile.pm_command)
         remote_sent = sent.with_name(sent.stem + ".remote" + sent.suffix)
-        remote_sent.write_text(remote_text, encoding="utf-8")
+        write_atomic(remote_sent, remote_text.encode("utf-8"), mode=0o600)
         self.send_ready_later(
             address, remote_sent, kind=spec.kind, trust=prep.worktree,
             strict=spec.kind in ("claude", "codex"), stop_on_exit=bool(spec.advisor), task_id=task_id, repo=repo,
@@ -1281,6 +1426,11 @@ class Workers:
         lines = [task_id, f"pane=hc:{address} worktree={machine}:{prep.worktree} epoch={epoch} (async)"]
         if spec.pool_said:
             lines.append(spec.pool_said)
+        fw_note = self._flywheel_dispatch_note(
+            project_slug_val, repo, req, spec, task_id, outer_steps, brief,
+        )
+        if fw_note:
+            lines.append(fw_note)
         return DispatchResult(task_id=task_id, pane=f"hc:{address}", worktree=prep.worktree, lines=tuple(lines),
                               stderr_lines=tuple(stderr_lines))
 
@@ -1373,11 +1523,22 @@ class Workers:
         self._deliver_later(repo, slug=project_slug_val)
         pane = f"sh:{node_id}/{slot}"
         lines = [task_id, f"pane={pane} node={alias} epoch={epoch} (pull)"]
+        fw_note = self._flywheel_dispatch_note(
+            project_slug_val or slug, repo, req, spec, task_id, outer_steps, brief,
+        )
+        if fw_note:
+            lines.append(fw_note)
         return DispatchResult(task_id=task_id, pane=pane, worktree="", lines=tuple(lines),
                               stderr_lines=tuple(stderr_lines))
 
-    def dispatch(self, req: DispatchRequest) -> DispatchResult:
+    def dispatch(self, req: DispatchRequest, *, operation_id: str = "", project: str = "",
+                 resume_terminal: str = "", checkpoint: Callable[[], None] | None = None) -> DispatchResult:
         """Dispatch a worker (hc desktop or herdr TUI) for a new or existing open task."""
+        if req.async_ and req.wait:
+            raise Refused(self.ctx.config.tr(
+                "do not mix --async with --wait/--sync",
+                "不要把 --async 和 --wait/--sync 混用",
+            ))
         outer_steps, outer_explicit, sub_steps = _parse_new_plan(self.ctx, req.plan, req.step, req.outer_plan, req.subplan)
         if req.on:
             require_remote_workers(self.ctx)
@@ -1407,6 +1568,22 @@ class Workers:
         repo, target_cwd, pslug, proj_name, folder_alias, sibling_folders, proj_rec = self._resolve_dispatch_target(
             req, given
         )
+        if req.repo_entry:
+            if req.on:
+                raise Refused("node_collection_unsupported")
+            scope = dict(given or {})
+            grant = self._diff_cwd_grant(req, proj_rec)
+            if grant:
+                scope["diff_workspace"] = grant
+            registrations(scope, proj_rec, req.repo_entry, "dispatch")
+        parent_terminal = ""
+        if operation_id:
+            if not project or pslug != project or not proj_rec or proj_rec.get("archived") or proj_rec.get("machine"):
+                raise Refused("scope_denied")
+            parent_terminal = proj_rec.get("terminal")
+            if not (proj_rec.get("runtime") == "hc" and parent_terminal or
+                    proj_rec.get("runtime") == "tui" and proj_rec.get("session") and not parent_terminal):
+                raise Refused("target_unavailable")
         if given:
             g_slug = str(given.get("project_slug") or "")
             g_repo = str(given.get("repo") or "")
@@ -1451,6 +1628,48 @@ class Workers:
                 "dispatch needs --ask \"<request>\" or --brief <file> (or a --task that already records one)",
                 "dispatch 需要 --ask \"<需求>\" 或 --brief <文件>（或用 --task 接手已登记任务书的任务）",
             ))
+        brief_scope = f"project:{pslug}" if valid_slug(pslug) else "global"
+        # Replace registered exact secrets and scan BEFORE deriving title/label/name/filenames.
+        # Use `replace_registered_secrets_for` (NOT `prepare_brief_secrets_for`) so unrelated
+        # `projects/<slug>/secrets.toml` entries never alter clean labels/names/tabs.
+        if ask_text:
+            ask_text, _ = replace_registered_secrets_for(self.ctx, ask_text, pslug=pslug)
+            assert_brief_clean_for(self.ctx, ask_text, scope=brief_scope)
+        if req.note:
+            req.note, _ = replace_registered_secrets_for(self.ctx, str(req.note), pslug=pslug)
+            assert_brief_clean_for(self.ctx, req.note, scope=brief_scope)
+        if req.title:
+            req.title, _ = replace_registered_secrets_for(self.ctx, str(req.title), pslug=pslug)
+            assert_brief_clean_for(self.ctx, req.title, scope=brief_scope)
+        if req.label:
+            san_label, label_hits = replace_registered_secrets_for(self.ctx, str(req.label), pslug=pslug)
+            if label_hits:
+                req.label = slugify(san_label) or "worker"
+            assert_brief_clean_for(self.ctx, req.label, scope=brief_scope)
+            if sanitize_path(req.label) != req.label:
+                raise SecretDetected(
+                    [{"line": 1, "col": 1, "kind": "secret_in_label", "suggested_ref": f"secret://{brief_scope}/SECRET"}],
+                    self.ctx.config.tr(
+                        "refused dispatch: suspected secret detected in --label; never include secrets in worker labels.",
+                        "已拒绝派活：--label 检测到疑似密钥，禁止在标签中包含明文密钥。",
+                    ),
+                )
+        if req.name:
+            san_name, name_hits = replace_registered_secrets_for(self.ctx, str(req.name), pslug=pslug)
+            if name_hits:
+                req.name = slugify(san_name) or "worker"
+            assert_brief_clean_for(self.ctx, req.name, scope=brief_scope)
+            if sanitize_path(req.name) != req.name:
+                raise SecretDetected(
+                    [{"line": 1, "col": 1, "kind": "secret_in_name", "suggested_ref": f"secret://{brief_scope}/SECRET"}],
+                    self.ctx.config.tr(
+                        "refused dispatch: suspected secret detected in --name; never include secrets in worker names.",
+                        "已拒绝派活：--name 检测到疑似密钥，禁止在终端名中包含明文密钥。",
+                    ),
+                )
+        if req.tab:
+            req.tab, _ = replace_registered_secrets_for(self.ctx, str(req.tab), pslug=pslug)
+            assert_brief_clean_for(self.ctx, req.tab, scope=brief_scope)
         if ask_text and not req.title:
             req.title = thin_brief_title(ask_text)
         if not req.title:
@@ -1480,11 +1699,28 @@ class Workers:
                 base=base_ref,
                 here=req.here,
                 project_slug_val=pslug or None,
+                mode=req.mode or "code",
+                no_review=req.no_review,
             )
-            if not req.dry_run:
-                req.brief = str(write_thin_brief_for(self.ctx, req.label, brief))
         else:
             brief = Path(req.brief or "").read_text(encoding="utf-8")
+            if req.mode:  # a written brief keeps its words; the mode's rules and red lines come after, and win
+                brief = brief.rstrip("\n") + "\n\n" + self.ctx.config.tr(
+                    f"(dispatch --mode {req.mode}: these rules replace any red lines above that conflict with them.)",
+                    f"（dispatch --mode {req.mode}：以下规则与上文红线冲突时以下文为准。）",
+                ) + "\n" + brief_rules_for(self.ctx, mode=req.mode, here=req.here, no_review=req.no_review) + "\n"
+        brief, _brief_secrets = prepare_brief_secrets_for(self.ctx, brief, pslug=pslug)
+        rendered_preview = preview_rendered_brief_for(
+            self.ctx,
+            brief,
+            title=req.title or "",
+            repo=repo or target_cwd,
+            pslug=pslug,
+        )
+        rendered_preview, _ = prepare_brief_secrets_for(self.ctx, rendered_preview, pslug=pslug)
+        assert_brief_clean_for(self.ctx, rendered_preview, scope=brief_scope)
+        if ask_text and not req.dry_run:
+            req.brief = str(write_thin_brief_for(self.ctx, req.label, brief))
         spec = self.ctx.agents.resolve_worker(WorkerSpec(
             profile=req.profile or "",
             kind=req.kind or "",
@@ -1511,6 +1747,9 @@ class Workers:
             if req.dry_run:
                 assert req.here or req.branch
                 cwd = req.path or target_cwd if req.here else req.path or self.ctx.git.worktree_home(repo) / (req.branch or "").replace("/", "-")
+                if req.here and not repo and not req.path:
+                    cwd = self._scratchpad_path(pslug, operation_id)
+                    reads_base = str(cwd)
                 tab = (
                     tab_title(tab_short(req.tab or req.title), req.bug, dry=True, cfg=self.ctx.config)
                     if self.ctx.hc.new_tabs(caller_pane=self.ctx.pane) else ""
@@ -1565,14 +1804,18 @@ class Workers:
                     stderr_lines=stderr_lines,
                     project_slug_val=pslug, folder_alias=folder_alias, project_name=proj_name,
                 )
-            if self.ctx.pane.startswith("hc:"):
+            if parent_terminal or (not operation_id and self.ctx.pane.startswith("hc:")):
                 return self._dispatch_hc(
                     req, spec, repo, brief, held,
                     outer_steps=outer_steps, outer_explicit=outer_explicit, sub_steps=sub_steps,
                     stderr_lines=stderr_lines,
                     target_cwd=target_cwd, project_slug_val=pslug, folder_alias=folder_alias,
                     project_name=proj_name, sibling_folders=sibling_folders,
+                    operation_id=operation_id, parent_terminal=parent_terminal, resume_terminal=resume_terminal,
+                    checkpoint=checkpoint,
                 )
+            if checkpoint:
+                checkpoint()
             # Herdr TUI dispatch
             place = (held or {}).get("held_in") or {}
             if place.get("pane") and held and Path(held.get("worktree") or "").is_dir():
@@ -1622,7 +1865,14 @@ class Workers:
                 for extra_r in self.ctx.agents.outside_reads(reads_base, att, extra_folders=extra_folders):
                     if extra_r not in tui_reads:
                         tui_reads.append(extra_r)
+            grant_kind = "new_worktree"
+            if place.get("pane"):
+                grant_kind = "worktree" if Path(path_str) in roots(held or {}, None) else ""
+            seed = {"diff_epoch": (held or {}).get("diff_epoch", 0) + 1}
+            repo_snapshot = dispatch_snapshot(seed, proj_rec, path_str, grant_kind, req.repo_entry)
             argv = self.worker_argv(spec, tui_reads, repo, slug=pslug or None, local_cwd=path_str)
+            self.ctx.agents.ensure_workspace_trusted(spec.kind, path_str, repo=repo or None)
+            started_at = self.ctx.clock.time()
             if not self.ctx.tui.agent_start(spec.name, kind=spec.kind, pane=pane, argv=argv[1:]):
                 raise Refused(f"agent start failed in {pane}")
             self.pool_started(spec, pool_target)
@@ -1631,7 +1881,7 @@ class Workers:
         task = self._register_worker(
             req, spec, repo, held,
             outer_steps=outer_steps, outer_explicit=outer_explicit, sub_steps=sub_steps,
-            workspace=workspace, pane=pane, worktree=path_str,
+            workspace=workspace, pane=pane, worktree=path_str, started_at=started_at, prompt=brief, repo_snapshot=repo_snapshot,
             project_slug_val=pslug, folder_alias=folder_alias, project_name=proj_name,
         )
         task_id = task["id"]
@@ -1643,10 +1893,16 @@ class Workers:
 
         # The brief goes through the agent's own mailbox and typist lease (TUI target: the agent's name, as
         # `herdr agent prompt` takes it).
-        brief_env = terminal_envelope(self.ctx, sent.read_text(), kind="cmd.brief", task_id=task_id, repo=repo,
-                                      target=spec.name)
-        prompted = deliver_now_for(self.ctx, Endpoint(runtime="tui", terminal=spec.name), brief_env, timeout_s=70.0)
-        if prompted.status != "typed":
+        if checkpoint:
+            checkpoint()
+        if operation_id:
+            send_tui_operation(self.ctx, task, proj_rec, sent.read_text(), operation_id, "cmd.brief")
+            typed = True
+        else:
+            brief_env = terminal_envelope(self.ctx, sent.read_text(), kind="cmd.brief", task_id=task_id,
+                                          repo=repo, target=spec.name)
+            typed = deliver_now_for(self.ctx, Endpoint(runtime="tui", terminal=spec.name), brief_env, timeout_s=70.0).status == "typed"
+        if not typed:
             if _gone():
                 hold_exited_for(
                     self.ctx, task_id, spec,
@@ -1668,10 +1924,62 @@ class Workers:
                     emitted_lines=lines,
                 )
             stderr_lines.append(f"warning: {spec.name} did not start working; read its screen and resend the brief from {sent}")
+        elif operation_id:
+            self.ctx.store.change_task(task_id, lambda cur: {**cur, "brief_operation_id": operation_id}
+                                       if cur and cur.get("pane") == pane else None)
         lines.append(f"workspace={workspace} pane={pane} worktree={path_str}")
+        fw_note = self._flywheel_dispatch_note(
+            pslug, repo, req, spec, task_id, outer_steps, brief,
+        )
+        if fw_note:
+            lines.append(fw_note)
         return DispatchResult(
             task_id=task_id, pane=pane, workspace=workspace, worktree=path_str,
             lines=tuple(lines), stderr_lines=tuple(stderr_lines),
+        )
+
+    def _flywheel_dispatch_note(
+        self,
+        slug: str,
+        repo: str,
+        req: DispatchRequest,
+        spec: WorkerSpec,
+        task_id: str,
+        outer_steps: list[dict[str, Any]] | None,
+        brief: str,
+    ) -> str:
+        """Read-only 1-line non-blocking flywheel risk reminder appended to successful dispatch receipts."""
+        mode = str(req.mode or "").strip().lower()
+        if mode in ("readonly", "deploy"):
+            return ""
+        eff_slug = str(slug or "").strip() or (self.ctx.store.folder_project_slug(repo) if repo else "") or (
+            project_slug(repo) if repo else ""
+        )
+        if not eff_slug:
+            return ""
+        text_parts = [
+            str(req.title or ""),
+            str(req.ask or ""),
+            str(req.note or ""),
+            " ".join(str(x) for x in (req.attach or ())),
+            str(brief or ""),
+        ]
+        predicted = extract_mentioned_paths("\n".join(text_parts), repo=repo or None)
+        if not predicted:
+            return ""
+        has_review = (not bool(req.no_review)) and bool(
+            outer_steps and any(isinstance(s, Mapping) and step_anchor(s) == "review" for s in outer_steps)
+        )
+        t_rec = self.ctx.store.task(task_id)
+        num = t_rec.get("number") if isinstance(t_rec, Mapping) else None
+        task_ref = f"#{num}" if isinstance(num, int) and not isinstance(num, bool) else task_id
+        return dispatch_risk_hint(
+            self.ctx,
+            eff_slug,
+            predicted_paths=predicted,
+            profile=str(spec.profile or req.profile or ""),
+            has_review=has_review,
+            task_ref=task_ref,
         )
 
     # --- Messaging ---
@@ -1689,10 +1997,13 @@ class Workers:
         kind: str = "",
         seen: dict[str, Any] | None = None,
         task_id: str = "",
+        checkpoint: Callable[[], None] | None = None,
+        sender: Principal | None = None,
     ) -> bool:
         return send_when_ready_for(
             self.ctx, term, text, tries=tries, pause=pause, strict=strict,
             trust=trust, stop_on_exit=stop_on_exit, kind=kind, seen=seen, task_id=task_id,
+            **({"checkpoint": checkpoint, "sender": sender} if checkpoint or sender else {}),
         )
 
     def send_async_later(
@@ -1706,10 +2017,11 @@ class Workers:
         timeout: int = 180,
         kind: str = "cmd.send",
         idempotency_key: str = "",
+        sender: Principal | None = None,
     ) -> bool:
         return send_async_later_for(
             self.ctx, term, message, task_id=task_id, repo=repo, pre_turn=pre_turn, timeout=timeout, kind=kind,
-            idempotency_key=idempotency_key,
+            idempotency_key=idempotency_key, **({"sender": sender} if sender else {}),
         )
 
     def send_ready_later(
@@ -1751,6 +2063,7 @@ class Workers:
         wait: bool = False,
         as_user: bool = False,
         idempotency_key: str = "",
+        principal: Principal | None = None,
     ) -> SendResult:
         """Send a message to a task's worker or an hc terminal asynchronously by default: a `cmd.send` envelope in
         the terminal's mailbox that a detached drain types under the terminal's typist lease (`--wait`: typed here,
@@ -1760,6 +2073,9 @@ class Workers:
         task: dict[str, Any] | None = None
         if resolved and self.ctx.home.task(resolved).is_file():
             task = self._ledger.load(resolved).raw
+            if principal and (principal.role != "pm" or self.ctx.store.task_project_slug(task) != principal.project
+                              or as_user or is_self_hosted_task(task)):
+                raise Refused("scope_denied")
             if is_self_hosted_task(task):
                 return self._send_self_hosted(
                     task, message_text, file_path=file_path, as_user=as_user, idempotency_key=idempotency_key,
@@ -1772,6 +2088,8 @@ class Workers:
                     f"{task['id']} 没有 herdr-core 终端",
                 ))
         else:
+            if principal:
+                raise Refused("scope_denied")
             term = target[3:] if target.startswith("hc:") else target
             if task_id:
                 task = self._ledger.load(task_id).raw
@@ -1798,7 +2116,9 @@ class Workers:
         if info.get("state") != "live":
             why = (info.get("error") or {}).get("message") or info.get("state") or "gone"
             raise Refused(self.ctx.config.tr(f"hc:{term} is not live ({why})", f"hc:{term} 未在运行（{why}）"))
-        if (not as_user and task and task.get("status") == "blocked" and self._caller.is_pm_caller(task)
+        if principal and (info.get("labels") or {}).get("task") != task["id"]:
+            raise Refused("worker_identity_unverified")
+        if (not as_user and task and task.get("status") == "blocked" and (principal or self._caller.is_pm_caller(task))
                 and self._caller.blocked_by_worker(task)):
             flat = " ".join(body.split())
             snippet = flat[:120] + ("…" if len(flat) > 120 else "")
@@ -1830,17 +2150,22 @@ class Workers:
         env = terminal_envelope(
             self.ctx, message, kind="chat.user" if as_user else "cmd.send", task_id=tid, repo=resolved_repo,
             target=term, priority=P1_USER if as_user else P3_DIRECT, idempotency_key=idempotency_key,
-            cause={"round": bool(tid) and not as_user, "react": True, "quiet": as_user},
+            cause={
+                "round": bool(tid) and not as_user,
+                "react": True,
+                "quiet": as_user,
+                **({"msg_id": idempotency_key} if idempotency_key else {}),
+            },
             sender=Principal.user(project_slug(resolved_repo) if resolved_repo else "", actor_id="user:app")
-            if as_user else None,
+            if as_user else principal,
         )
         if not wait:
-            queue_send_for(self.ctx, term, env, timeout=timeout)
+            queued_env = queue_send_for(self.ctx, term, env, timeout=timeout)
             msg = self.ctx.config.tr(
                 f"queued async send to hc:{term}" + (f" (task {tid})" if task else ""),
                 f"已异步排队发送到 hc:{term}" + (f"（任务 {tid}）" if task else ""),
             )
-            return SendResult(queued=True, terminal=term, task_id=tid, message=msg)
+            return SendResult(queued=True, terminal=term, task_id=tid, message=msg, env_id=queued_env.env_id)
         ep = worker_endpoint(term)
         # --wait: at most `timeout` for another typist's lease, then at most `timeout` for the hc send itself.
         out = deliver_now_for(self.ctx, ep, env, timeout_s=float(timeout), wait_s=min(DRAIN_WAIT_S, float(timeout)),
@@ -1849,7 +2174,7 @@ class Workers:
             if task and not as_user and (self.ctx.store.task(tid) or {}).get("status") == "in_progress":
                 self._round_handed(tid, term, info.get("turn") or 0)
             msg = self.ctx.config.tr(f"sent to hc:{term}", f"已发送到 hc:{term}")
-            return SendResult(queued=False, terminal=term, task_id=tid, message=msg)
+            return SendResult(queued=False, terminal=term, task_id=tid, message=msg, env_id=env.env_id)
         why = deliver_failure_reason(self.ctx, out, term) if out is not None else send_failure_reason({}, info, term)
         raise Refused(self.ctx.config.tr(f"failed to send to hc:{term}: {why}", f"发送到 hc:{term} 失败：{why}"))
 
@@ -1959,7 +2284,7 @@ class Workers:
             t = self.ctx.store.task(task_id) or {}
             resolved_repo = repo or t.get("repo") or ""
             tslug = self.ctx.store.task_project_slug(t) if t else ""
-            if seen.get("hook_review"):
+            if seen.get("hook_review") or seen.get("agy_dialog"):
                 self._deliver_later(resolved_repo, slug=tslug)
             elif not handed:
                 diag = classify_stuck_screen(self.ctx.hc.read(term))
@@ -2083,11 +2408,14 @@ class Workers:
                 if (t_pslug and valid_slug(t_pslug))
                 else task.get("repo")
             )
-            mem = MemoryLayer(self.ctx, mem_target).memory_part() if mem_target else ""
-            text = escalation_brief_for(self.ctx, task, spec, worktree, why) + mem
+            text = escalation_brief_for(self.ctx, task, spec, worktree, why)
+            if mem_target and not has_memory_block(text):  # the quoted brief already carries one
+                text += MemoryLayer(self.ctx, mem_target).memory_part(task_query(task))
+            esc_scope = f"project:{t_pslug}" if valid_slug(t_pslug) else "global"
+            assert_brief_clean_for(self.ctx, text, scope=esc_scope)
             sent_path = self.ctx.home.sent_dir / f"{tid}.escalated.md"
-            sent_path.parent.mkdir(parents=True, exist_ok=True)
-            sent_path.write_text(text)
+            ensure_private_dir(sent_path.parent, within=self.ctx.home.root)
+            write_atomic(sent_path, text.encode("utf-8"), mode=0o600)
             updated_sw = self._ledger.change(tid, lambda cur, _ch: {**cur.raw, "switching": self.ctx.clock.now()})
             assert updated_sw is not None
             task = updated_sw.raw
@@ -2100,6 +2428,7 @@ class Workers:
             self._pool_lock = None
         finally:
             self.pool_started(spec, task["repo"], tries=0)
+        started_at = self.ctx.clock.time() if spec.kind == "codex" else None
         try:
             pane, workspace, unsent, start_warns, resolved_tab, fast_said, handed_turn = start_escalated_for(
                 self.ctx, task, spec, name, worktree, text, why,
@@ -2120,7 +2449,9 @@ class Workers:
             raise Refused(f"{base_msg}\n{said}")
         if pane.startswith("hc:") and handed_turn is None:
             handed_turn = (self.ctx.hc.get_raw(pane[3:]) or {}).get("turn") or 0
-        w_rec = worker_record(spec)
+        w_rec: dict[str, Any] = dict(worker_record(spec))
+        if spec.kind == "codex":
+            w_rec.update(started_at=started_at, prompt_sha256=codex_prompt_fingerprint(text))
         esc_note = (
             self.ctx.config.tr(
                 f"escalated to {target} ({engine_label(spec)})" + (f": {why}" if why else ""),
@@ -2136,7 +2467,7 @@ class Workers:
             assert cur is not None
             r = cur.raw
             was_blocked = r.get("status") == "blocked" and self._caller.blocked_by_worker(r)
-            clear_task_session_for(self.ctx, r)
+            clear_task_session_for(self.ctx, r, started_at=started_at)
             for f in (*QUESTION_FIELDS, "escalating", "switching", "closed", "auto_review", "auto_reviewed_commit", "last_reviewed_commit"):
                 r.pop(f, None)
             r.update(
@@ -2205,7 +2536,8 @@ class Workers:
 
     # --- Reattach & Adopt ---
 
-    def reattach(self, task_id: str) -> ReattachResult:
+    def reattach(self, task_id: str, *, approval_operation: str = "",
+                 checkpoint: Callable[[], None] | None = None) -> ReattachResult:
         """Bring back the agent of a task whose terminal is gone."""
         task = self._ledger.load(task_id).raw
         tid = task["id"]
@@ -2234,6 +2566,12 @@ class Workers:
             old = hc_terminal_of(task)
             old_cwd = ((self.ctx.hc.get_raw(old) or {}).get("cwd") or "") if old else ""
             plan = self.reattach_plan(task, old_cwd)
+            if approval_operation:
+                allowed = {Path(p).resolve() for p in (task.get("repo"), task.get("worktree")) if p}
+                if Path(plan["cwd"]).resolve() not in allowed or not checkpoint:
+                    raise Refused("worker_identity_unverified")
+                checkpoint()
+                plan = {**plan, "prompt": "", "approval_operation": approval_operation}
             name = task.get("agent") or tid
             pane, workspace = self.start_beside_pm(task, plan, name)
             if not pane:
@@ -2279,12 +2617,12 @@ class Workers:
             updated = self._ledger.change(tid, _apply_reattach)
             assert updated is not None
             seen: dict[str, Any] = {}
-            sent = not made or self._round_sent(
+            sent = approval_operation or not made or self._round_sent(
                 tid, made,
                 self.send_when_ready(
                     made, plan["prompt"], tries=30, pause=2,
                     strict=plan["kind"] in ("claude", "codex"),
-                    trust=plan["cwd"], kind=plan["kind"], seen=seen,
+                    trust=plan["cwd"], kind=plan["kind"], seen=seen, task_id=tid,
                 ),
                 seen,
             )

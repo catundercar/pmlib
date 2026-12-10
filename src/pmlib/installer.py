@@ -28,6 +28,7 @@ AGENTS = {
     "claude": ("Claude Code", "CLAUDE_HOME", ".claude", "settings.json"),
     "codex": ("Codex", "CODEX_HOME", ".codex", "hooks.json"),
     "pi": ("pi", "PI_CODING_AGENT_DIR", ".pi/agent", None),
+    "agy": ("Agy", None, ".gemini/config", "hooks.json"),
 }
 # Every agent with hooks gets all five. SessionStart syncs the ledger after compaction; PreCompact outputs
 # PM preservation rules (Claude Code & Codex); PreToolUse redirects PM interactive question tools to ledger
@@ -41,8 +42,8 @@ HOOKS = [
     ("Stop", "hook-turn", 15),
 ]
 PRE_TOOL_MATCHERS = {
-    "claude": "AskUserQuestion|Bash|Edit|Write|MultiEdit|NotebookEdit",
-    "codex": "request_user_input|ask_user|AskUserQuestion|Bash|shell|local_shell_call|apply_patch|write_file|edit_file|Edit|Write",
+    "claude": "*",
+    "codex": "*",
 }
 SCRIPT = "skills/pm/scripts/pm.py"
 WINDOWS = os.name == "nt"
@@ -368,7 +369,7 @@ def repair_hint(path: Path) -> str:
 
 
 def agent_list(text: str) -> list[str]:
-    """argparse type for --agents claude,codex,pi."""
+    """argparse type for --agents."""
     names = [name.strip() for name in text.split(",") if name.strip()]
     unknown = [name for name in names if name not in AGENTS]
     if unknown or not names:
@@ -563,7 +564,7 @@ class Agent:
         self.name = name
         self.label, variable, default_rel, hooks_file = AGENTS[name]
         default = Path.home() / default_rel
-        self.home = Path(home or os.environ.get(variable) or default).expanduser().absolute()
+        self.home = Path(home or (os.environ.get(variable) if variable else None) or default).expanduser().absolute()
         self.skill = self.home / "skills/pm"
         self.hooks_path = self.home / hooks_file if hooks_file else None
         script = self.skill / "scripts/pm.py"
@@ -614,6 +615,22 @@ class Agent:
             for event, action, _ in HOOKS
         )
 
+    def separate_pre_tool_hook(self, entries, action, matcher):
+        command = self.command(action)
+        separated = []
+        for group in entries:
+            hooks = group.get("hooks", [])
+            own = [hook for hook in hooks if hook.get("command") == command]
+            if own:
+                others = [hook for hook in hooks if hook.get("command") != command]
+                if others:
+                    group["hooks"] = others
+                    separated.append({**group, "matcher": matcher, "hooks": own})
+                else:
+                    group["matcher"] = matcher
+        # Codex includes declaration indices in trust keys. Keep unrelated groups in place.
+        entries.extend(separated)
+
     def plan(self, uninstall: bool) -> None:
         """Compute the new hooks file in memory; nothing is written here."""
         value = self.read_hooks()
@@ -637,21 +654,16 @@ class Agent:
             hooks = value.setdefault("hooks", {})
             for event, action, timeout in HOOKS:
                 entries = hooks.setdefault(event, [])
+                wanted_matcher = PRE_TOOL_MATCHERS.get(self.name) if event == "PreToolUse" else None
+                if wanted_matcher:
+                    self.separate_pre_tool_hook(entries, action, wanted_matcher)
                 existing = next(
-                    (
-                        entry
-                        for entry in entries
-                        if any(hook.get("command") == self.command(action) for hook in entry.get("hooks", []))
-                    ),
+                    (entry for entry in entries
+                     if any(hook.get("command") == self.command(action) for hook in entry.get("hooks", []))),
                     None,
                 )
                 if existing is not None:
-                    wanted_matcher = PRE_TOOL_MATCHERS.get(self.name) if event == "PreToolUse" else None
-                    if wanted_matcher and existing.get("matcher") != wanted_matcher:
-                        existing["matcher"] = wanted_matcher
-                        print(f"Update {self.label} {event} matcher.")
-                    else:
-                        print(f"Skip {self.label} {event}: PM command already installed.")
+                    print(f"Skip {self.label} {event}: PM command already installed.")
                     continue
                 hook: dict[str, Any] = {"type": "command", "command": self.command(action), "timeout": timeout}
                 entry: dict[str, Any] = {"hooks": [hook]}
@@ -663,6 +675,74 @@ class Agent:
                     hook["async"] = True  # both Claude Code and Codex accept the key
                 entries.append(entry)
         self.hooks, self.original = value, original
+
+
+class AgyAgent(Agent):
+    """Agy stores named hook groups directly at the top level of hooks.json."""
+
+    group = "dudu-pm"
+    hook_group = None
+
+    def read_hooks(self):
+        value = json.loads(self.hooks_path.read_text(encoding="utf-8")) if self.hooks_path.exists() else {}
+        if not isinstance(value, dict):
+            raise ValueError(f"{self.hooks_path} contains invalid Agy hook groups")
+        for name in filter(self.managed_name, value):
+            if not isinstance(value[name], dict):
+                raise ValueError(f"{self.hooks_path} contains an invalid Agy hook group")
+            entries = value[name].get("PreToolUse", [])
+            if not isinstance(entries, list) or any(not isinstance(entry, dict)
+                    or not isinstance(entry.get("hooks", []), list)
+                    or any(not isinstance(hook, dict) for hook in entry.get("hooks", [])) for entry in entries):
+                raise ValueError(f"{self.hooks_path} contains invalid PreToolUse entries")
+        return value
+
+    def managed_name(self, name):
+        return isinstance(name, str) and (name == self.group or
+                (name.startswith(self.group + "-") and name[len(self.group) + 1:].isdigit()))
+
+    def contains_hook(self, group):
+        return any(entry.get("matcher") == "*" and any(hook.get("command") == self.command("hook-pre-tool")
+                                                       for hook in entry.get("hooks", []))
+                   for entry in group.get("PreToolUse", []))
+
+    def active_group(self, value):
+        return next((name for name in filter(self.managed_name, value)
+                     if value[name].get("enabled") is True and self.contains_hook(value[name])), None)
+
+    def hooks_present(self, value):
+        return self.active_group(value) is not None
+
+    def plan(self, uninstall):
+        self.original = self.read_hooks()
+        self.hooks = copy.deepcopy(self.original)
+        command = self.command("hook-pre-tool")
+        if uninstall:
+            # Legacy receipts have no group name; those installers only wrote the unsuffixed group.
+            name = self.hook_group or self.group
+            group = self.hooks.get(name, {})
+            if "PreToolUse" in group:
+                events = {"PreToolUse": group["PreToolUse"]}
+                strip_hooks({"hooks": events}, lambda cmd: cmd == command)
+                if events:
+                    group.update(events)
+                else:
+                    del group["PreToolUse"]
+                    if not (group.keys() - {"enabled"}):
+                        del self.hooks[name]
+            return
+        if self.hook_group and self.contains_hook(self.hooks.get(self.hook_group, {})):
+            return  # Honor a user who disabled our previously installed group.
+        self.hook_group = self.active_group(self.hooks)
+        if self.hook_group is None:
+            name = self.group
+            index = 1
+            while name in self.hooks:
+                name = f"{self.group}-{index}"
+                index += 1
+            self.hooks[name] = {"enabled": True, "PreToolUse": [{"matcher": "*", "hooks": [
+                {"type": "command", "command": command, "timeout": 10}]}]}
+            self.hook_group = name
 
 
 class Setup:
@@ -679,7 +759,7 @@ class Setup:
         self.source = Path(source).resolve() if source is not None else None
         self.repo = repo or (self.source.parent if self.source is not None else self._package_dir.parent)
         homes = {name: getattr(args, f"{name}_home", None) for name in AGENTS}
-        self.all = [Agent(name, homes[name]) for name in AGENTS]
+        self.all = [(AgyAgent if name == "agy" else Agent)(name, homes[name]) for name in AGENTS]
         self.prefix = "Would " if getattr(args, "dry_run", False) else ""
         self.notes: list[str] = []
         chosen = getattr(args, "agents", None)
@@ -732,6 +812,15 @@ class Setup:
             if agent.hooks_path is None:
                 continue
             try:
+                if isinstance(agent, AgyAgent):
+                    try:
+                        receipt = json.loads(self.manifest_path(agent).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        receipt = {}
+                    if isinstance(receipt, dict) and receipt.get("path") == str(agent.skill):
+                        name = receipt.get("hook_group")
+                        if agent.managed_name(name):
+                            agent.hook_group = name
                 agent.plan(self.args.uninstall)
             except (OSError, ValueError) as error:
                 if not self.args.uninstall:
@@ -795,9 +884,17 @@ class Setup:
             restore_windows_acl(backup, recursive=True)
 
     def record_install(self, agent: Agent) -> None:
-        if self.args.dry_run or not agent.skill.is_dir() or agent.skill.is_symlink():
+        if self.args.dry_run or not agent.skill.is_dir():
             return
-        write_json(self.manifest_path(agent), {"path": str(agent.skill), "fingerprint": fingerprint(agent.skill)})
+        receipt = {"path": str(agent.skill)}
+        if not agent.skill.is_symlink():
+            receipt["fingerprint"] = fingerprint(agent.skill)
+        if isinstance(agent, AgyAgent):
+            # Hook ownership matters even when the skill is linked to its source.
+            receipt["hook_group"] = agent.hook_group
+        elif agent.skill.is_symlink():
+            return
+        write_json(self.manifest_path(agent), receipt)
 
     def repair_unreadable(self, agent: Agent) -> None:
         """A skill folder this user cannot read (an elevated install left it owned by Administrators with a DACL
@@ -909,7 +1006,7 @@ def add_agent_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--agents",
         type=agent_list,
-        metavar="claude,codex,pi",
+        metavar=",".join(AGENTS),
         help="agents to set up (default: every one whose home exists; Claude Code when none does)",
     )
 

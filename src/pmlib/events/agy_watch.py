@@ -15,10 +15,10 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Mapping
-import urllib.parse
-import urllib.request
+from typing import Any, Mapping, Sequence
 
+from ..agents.agy_prompt import extract_agy_user_text
+from ..agents.base import normalize_session_kind
 from ..agents.sessions import HELPER_PROMPT, PM_PROMPT, PM_SESSION_MARK, REVIEW_PROMPT
 from ..context import Context
 from ..home import project_slug
@@ -26,16 +26,19 @@ from ..ledger.ledger import Ledger
 from ..ledger.task import ACTIVE
 from ..memory.decisions import QUOTED, Decisions
 from ..osutil import clip, unfailing
+from ..project.dormancy import _retired_session_ids, _uri_to_path, _workspace_uris_match, remember_pm_session_for
+from ..project.operations import seat_snapshot
 from ..project.conversation import Conversation
 from ..project.project import ProjectRegistry
 from ..project.turn_state import TurnTracker
-from ..store import replace_task_file, write_atomic
-from .deliver import Delivery, prompt_kind, row_time
-from ..messaging.envelope import extract_env_id
+from ..store import local_tz_offset, registration_slug, replace_task_file, valid_slug, write_atomic
+from .deliver import Delivery, prompt_kind, row_time, split_piggyback_batch, unwrap_prompt_wrappers
+from ..messaging.envelope import extract_env_id, split_trailing_internal_block, strip_internal_protocol
 from ..messaging.mailbox import PENDING_TURN
 
 AGY_KINDS = frozenset({"agy", "antigravity"})
-AGY_POLL_SECONDS = 1.5          # fallback poll interval while an agy PM is active
+AGY_POLL_SECONDS = 1.5          # fallback poll interval while an agy PM is active or unbound
+AGY_IDLE_POLL_SECONDS = 15.0    # fallback poll interval when bound transcript is watched by ChangeWaiter and PM is idle
 AGY_MAX_CURSORS = 8             # tracked conversation cursors retained in agy-transcript.json
 AGY_MAX_RETIRED = 16            # retired agy conversation ids remembered across rotations
 AGY_READ_CHUNK = 16 << 20       # max bytes read per tick
@@ -45,9 +48,6 @@ AGY_OPENING_LINE_MAX = 2 << 20  # max bytes read for a single opening line (real
 AGY_CLAIMED_GRACE = 15.0        # seconds of clock/startup buffer before `claimed`
 AGY_FRESH_WINDOW = 120.0        # seconds within which a brand-new session replays from offset 0 on first attach
 
-_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
-_USER_REQUEST_OPEN_RE = re.compile(r"^\s*<USER_REQUEST>\s*", re.S)
-_TRAILING_META_RE = re.compile(r"\n<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b.*$", re.S)
 _EXEC_HELPER_RE = re.compile(
     r"\[Execution Helper\b[^\]]*\]"
     r"|【执行 helper\b[^】]*】"
@@ -61,20 +61,6 @@ _WORKER_BRIEF_RE = re.compile(
     r"|汇报（任务 ",
     re.I,
 )
-
-
-def extract_agy_user_text(content: str) -> str:
-    """Extract the user prompt from an `agy` `USER_INPUT` content string (stripping `<USER_REQUEST>` and trailing
-    `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` wrappers)."""
-    raw = str(content or "")
-    m = _USER_REQUEST_RE.search(raw)
-    if m:
-        return m.group(1).strip()
-    if _USER_REQUEST_OPEN_RE.match(raw):
-        cleaned = _USER_REQUEST_OPEN_RE.sub("", raw, count=1)
-        cleaned = _TRAILING_META_RE.sub("", cleaned)
-        return cleaned.strip()
-    return raw.strip()
 
 
 def parse_agy_row(row: Mapping[str, Any]) -> tuple[str, str, str] | None:
@@ -114,44 +100,6 @@ def parse_agy_row(row: Mapping[str, Any]) -> tuple[str, str, str] | None:
         return ("pm", content.strip(), created_at)
 
     return None
-
-
-def _uri_to_path(uri: str) -> Path | None:
-    """Convert a `file://` URI (POSIX or Windows `file:///C:/...`) or raw path into a `Path`."""
-    text = str(uri or "").strip()
-    if not text:
-        return None
-    if text.lower().startswith("file://"):
-        parsed = urllib.parse.urlparse(text)
-        raw_path = urllib.request.url2pathname(parsed.path or "")
-        if not raw_path:
-            return None
-        if parsed.netloc and parsed.netloc.lower() != "localhost":
-            raw_path = f"//{parsed.netloc}{raw_path}"
-        return Path(raw_path)
-    return Path(text)
-
-
-def _workspace_uris_match(raw_uris: str, repo_resolved: Path) -> bool:
-    if not raw_uris:
-        return False
-    try:
-        items = json.loads(raw_uris)
-    except ValueError:
-        return False
-    if not isinstance(items, list):
-        return False
-    for uri in items:
-        p = _uri_to_path(str(uri or ""))
-        if p is None:
-            continue
-        try:
-            if p.resolve() == repo_resolved:
-                return True
-        except OSError:
-            if str(p) == str(repo_resolved):
-                return True
-    return False
 
 
 def _transcript_file_for_dir(conv_dir: Path) -> Path | None:
@@ -396,6 +344,7 @@ class AgyTranscriptWatcher:
         self.ctx = ctx
         self._agy_dir = Path(agy_dir) if agy_dir is not None else None
         self._projects = ProjectRegistry(ctx)
+        self._state_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
     def _agy_root(self) -> Path:
         if self._agy_dir is not None:
@@ -405,9 +354,10 @@ class AgyTranscriptWatcher:
         return Path.home() / ".gemini" / "antigravity-cli"
 
     def _is_agy_pm(self, rec: Mapping[str, Any]) -> bool:
-        agent = str(rec.get("agent") or "").strip().lower()
-        if agent in AGY_KINDS:
-            return True
+        agent = normalize_session_kind(rec.get("agent"))
+        if agent == "agy":
+            seat = seat_snapshot(self.ctx, registration_slug(rec), rec)
+            return not (seat.get("foreground_host") and seat.get("terminal") == rec.get("terminal"))
         if agent:
             return False  # fast-path: explicit claude / codex / pi PM never touches hc or agy files
         term = str(rec.get("terminal") or "")
@@ -416,20 +366,31 @@ class AgyTranscriptWatcher:
         info = self.ctx.hc.get_raw(term) or {}
         if not isinstance(info, Mapping):
             return False
-        app = str((info.get("status") or {}).get("app") or "").strip().lower()
-        if app in AGY_KINDS:
+        app = normalize_session_kind((info.get("status") or {}).get("app"))
+        if app == "agy":
             return True
-        kind = str(self.ctx.agents.terminal_kind(info) or "").strip().lower()
-        return kind in AGY_KINDS
+        kind = normalize_session_kind(self.ctx.agents.terminal_kind(info))
+        return kind == "agy"
 
     def _load_state(self, state_path: Path) -> tuple[dict[str, Any], bool]:
-        if not state_path.is_file():
+        key = str(state_path)
+        try:
+            st = state_path.stat()
+        except OSError:
+            self._state_cache.pop(key, None)
             return {}, False
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        cached = self._state_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1]), True
         try:
             data = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self._state_cache.pop(key, None)
             return {}, True
-        return (data if isinstance(data, dict) else {}), True
+        parsed = data if isinstance(data, dict) else {}
+        self._state_cache[key] = (sig, parsed)
+        return dict(parsed), True
 
     def _save_state(self, state_path: Path, state: Mapping[str, Any]) -> None:
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -438,6 +399,12 @@ class AgyTranscriptWatcher:
             (json.dumps(state, ensure_ascii=False) + "\n").encode("utf-8"),
             replace_fn=replace_task_file,
         )
+        key = str(state_path)
+        try:
+            st = state_path.stat()
+            self._state_cache[key] = ((st.st_ino, st.st_mtime_ns, st.st_size), dict(state))
+        except OSError:
+            self._state_cache.pop(key, None)
 
     def _meets_claimed_floor(
         self,
@@ -566,31 +533,51 @@ class AgyTranscriptWatcher:
         pane = str(rec.get("pane") or "")
         claimed = str(rec.get("claimed") or "")
         claimed_dt = _parse_claimed_time(claimed)
-        retired = [str(x) for x in (state.get("retired") or []) if isinstance(x, str)]
-        exclude: set[str] = set(retired)
-        for sid in (rec.get("retired_sessions") or []):
-            if isinstance(sid, str) and sid:
-                exclude.add(sid)
+        cur_sess = rec.get("agent_session") if isinstance(rec.get("agent_session"), Mapping) else {}
+        cur_sess_kind = normalize_session_kind(cur_sess.get("kind"))
+        cur_sess_id = (
+            str(cur_sess.get("id") or "").strip()
+            if (not cur_sess_kind or cur_sess_kind == "agy")
+            else ""
+        )
+        retired = [str(x).strip() for x in (state.get("retired") or []) if isinstance(x, str) and x.strip()]
+        exclude: set[str] = set(retired) | _retired_session_ids(rec.get("retired_sessions"))
         prev = rec.get("previous")
         if isinstance(prev, Mapping):
             prev_sess = prev.get("agent_session")
-            if isinstance(prev_sess, Mapping) and isinstance(prev_sess.get("id"), str) and prev_sess["id"]:
-                exclude.add(prev_sess["id"])
+            if isinstance(prev_sess, Mapping):
+                prev_sid = str(prev_sess.get("id") or "").strip()
+                if prev_sid and prev_sid != cur_sess_id:
+                    exclude.add(prev_sid)
 
         cached = state.get("session") if isinstance(state.get("session"), Mapping) else {}
-        cached_id = str(cached.get("id") or "")
+        cached_id = str(cached.get("id") or "").strip()
         rotations = _rotations_of(rec)
         same_binding = bool(
             cached_id
+            and cached_id not in exclude
             and cached.get("pane") == pane
             and cached.get("claimed") == claimed
             and ("rotations" not in cached or _rotations_of(cached) == rotations)
         )
 
-        # Rotation or re-claim: retire the previously bound session id so discovery picks the successor.
-        if cached_id and not same_binding and cached_id not in exclude:
+        # Rotation, fallback, or re-claim: retire the previously bound session id so discovery picks the successor.
+        # Keep `cached_id` unretired when `rec["agent_session"]` explicitly resumes the exact same session
+        # (e.g. `pm.py seat upgrade` moved the same agy conversation into a new terminal), unless it is already
+        # excluded (e.g. listed in `rec["retired_sessions"]`).
+        if cached_id and not same_binding and (cached_id in exclude or cached_id != cur_sess_id):
             exclude.add(cached_id)
-            retired.append(cached_id)
+            if cached_id not in retired:
+                retired.append(cached_id)
+
+        if cur_sess_id and cur_sess_id not in exclude:
+            bound_path = _transcript_file_for_dir(root / "brain" / cur_sess_id)
+            if bound_path is None and cur_sess.get("path"):
+                fallback = Path(str(cur_sess["path"]))
+                if fallback.is_file():
+                    bound_path = fallback
+            if bound_path is not None:
+                return cur_sess_id, bound_path, None, retired[-AGY_MAX_RETIRED:]
 
         # Sticky binding: once bound to a valid PM session for this (pane, claimed), never let global DB
         # changes (e.g. dispatching a helper or worker) hijack the binding. Resolve transcript_full.jsonl vs
@@ -673,6 +660,18 @@ class AgyTranscriptWatcher:
         state, state_existed = self._load_state(state_path)
         found = self._discover_transcript(repo_str, pm_rec, state)
         if found is None:
+            cached_sess = state.get("session") if isinstance(state.get("session"), Mapping) else {}
+            cached_id = str(cached_sess.get("id") or "").strip()
+            rec_retired = _retired_session_ids(pm_rec.get("retired_sessions"))
+            if state_existed and cached_id and cached_id in (rec_retired | _retired_session_ids(state.get("retired"))):
+                unfailing(
+                    invalidate_agy_transcript,
+                    self.ctx,
+                    repo_str,
+                    slug=registration_slug(pm_rec) or project_slug(repo_str),
+                    retire_ids=[cached_id, *sorted(rec_retired)],
+                )
+                self._state_cache.pop(str(state_path), None)
             return 0
         conv_id, path, first_at, retired = found
         path_str = str(path)
@@ -681,6 +680,9 @@ class AgyTranscriptWatcher:
             size = path.stat().st_size
         except OSError:
             return 0
+
+        # Persist the active agy session onto pms/<slug>.json so dormancy & seat upgrade see it directly.
+        unfailing(remember_pm_session_for, self.ctx, pm_rec, path_str, conv_id, kind="agy")
 
         raw_cursors = state.get("cursors") if isinstance(state.get("cursors"), dict) else {}
         cursors: dict[str, dict[str, Any]] = {
@@ -759,6 +761,65 @@ class AgyTranscriptWatcher:
             pending_system_turn = bool(entry.get("pending_system_turn"))
             pending_compact_sync = bool(entry.get("pending_compact_sync"))
 
+        reply_floor = (entry or {}).get("reply_floor")
+        if not isinstance(reply_floor, int) or reply_floor < 0:
+            reply_floor = proj.conversation.stat().st_size if proj.conversation.exists() else 0
+
+        pending_reply = (entry or {}).get("pending_reply")
+
+        def checkpoint(end: int) -> None:
+            nonlocal state
+            cursors.pop(conv_id, None)
+            cursor_entry: dict[str, Any] = {
+                "path": path_str,
+                "offset": end,
+                "reply_floor": reply_floor,
+                "last_step": last_step,
+                "turn_cause": turn_cause,
+            }
+            if pending_reply is not None:
+                cursor_entry["pending_reply"] = pending_reply
+            if pending_system_turn:
+                cursor_entry["pending_system_turn"] = True
+            if pending_compact_sync:
+                cursor_entry["pending_compact_sync"] = True
+            cursors[conv_id] = cursor_entry
+            fresh: dict[str, Any] = {
+                "version": 2,
+                "session": {
+                    "id": conv_id,
+                    "pane": str(pm_rec.get("pane") or ""),
+                    "claimed": str(pm_rec.get("claimed") or ""),
+                    "rotations": _rotations_of(pm_rec),
+                },
+                "retired": retired[-AGY_MAX_RETIRED:],
+                "cursors": dict(list(cursors.items())[-AGY_MAX_CURSORS:]),
+            }
+            if fresh != state:
+                self._save_state(state_path, fresh)
+                state = fresh
+
+        if size == offset and pending_reply is None:
+            checkpoint(offset)
+            return 0
+        conv = Conversation(self.ctx, repo_str)
+        tracker = TurnTracker(self.ctx, repo_str)
+
+        def publish_reply(event: dict[str, Any]) -> None:
+            nonlocal reply_floor, pending_reply, recorded
+            reply_floor, published = self.ctx.store.append_event_receipt(conv.slug, event, dedup_since=reply_floor)
+            seq = event["turn_seq"]
+            st = tracker.read()
+            closed = st.get("last_turn") or {}
+            already_replied = closed.get("seq") == seq and closed.get("outcome") == "replied"
+            if seq and seq == published.get("turn_seq") == st.get("turn_seq") and not already_replied:
+                tracker.end_turn(expected_seq=seq, has_reply=True)
+            pending_reply = None
+            recorded += 1
+
+        if pending_reply is not None:
+            publish_reply(pending_reply)
+
         new_offset = offset
         if size > offset:
             to_read = min(size - offset, AGY_READ_CHUNK)
@@ -772,9 +833,7 @@ class AgyTranscriptWatcher:
             if nl >= 0:
                 complete = data[:nl + 1]
                 new_offset = offset + len(complete)
-                conv = Conversation(self.ctx, repo_str)
                 delivery = Delivery(self.ctx, repo_str)
-                tracker = TurnTracker(self.ctx, repo_str)
                 pane = str(pm_rec.get("pane") or "")
                 term = str(pm_rec.get("terminal") or (pane[3:] if pane.startswith("hc:") else ""))
                 term_working_cache: tuple[bool, int] | None = None
@@ -796,7 +855,9 @@ class AgyTranscriptWatcher:
                         term_working_cache = (False, 0)
                     return term_working_cache
 
+                line_end = offset
                 for raw_line in complete.split(b"\n")[:-1]:
+                    line_end += len(raw_line) + 1
                     if not raw_line.strip():
                         continue
                     try:
@@ -810,6 +871,8 @@ class AgyTranscriptWatcher:
                     if has_step and last_step is not None and step_idx <= last_step:
                         continue
                     rtype = row.get("type")
+                    if rtype == "PLANNER_RESPONSE" and row.get("status") not in ("DONE", None, "") and not row.get("tool_calls"):
+                        continue  # A completed revision of the same step can follow the draft.
                     row_dt_meta = row_time(row.get("created_at"))
                     row_ms_meta = int(row_dt_meta.timestamp() * 1000) if row_dt_meta is not None else int(self.ctx.clock.time() * 1000)
                     if rtype == "CHECKPOINT" and row.get("status") in ("DONE", None, ""):
@@ -897,32 +960,70 @@ class AgyTranscriptWatcher:
                                 turn_cause = None
                                 unfailing(lambda: tracker.begin_turn(terminal=pane, agent_kind="agy", cause="agent", from_hook=True))
                                 if text:
+                                    agent_part, piggyback_part = split_piggyback_batch(text)
+                                    if piggyback_part:
+                                        unfailing(lambda pb=piggyback_part: delivery.took_delivery(pb, late=True))
+                                    text = agent_part
+                                if text:
                                     conv.record("agent", at=at, by=sender, text=text)
                                     recorded += 1
                             elif kind == "user":
                                 turn_cause = None
+                                raw_unwrapped, _ = unwrap_prompt_wrappers(raw_text)
+                                user_part, piggyback_part = split_piggyback_batch(raw_unwrapped)
+                                if piggyback_part:
+                                    unfailing(lambda pb=piggyback_part: delivery.took_delivery(pb, late=True))
+                                    raw_for_user = user_part
+                                else:
+                                    raw_for_user = raw_unwrapped
+                                before_tail, internal_tail, tail_kind = split_trailing_internal_block(raw_for_user)
+                                if tail_kind == "supervisor" and tracker.files.pm_mailbox.is_dir():
+                                    sup_env_id = extract_env_id(internal_tail)
+                                    if sup_env_id:
+                                        it = tracker.pm_mailbox.get(sup_env_id)
+                                        if it is not None and it.state in ("typed", "accepted"):
+                                            unfailing(
+                                                lambda eid=sup_env_id: tracker.pm_mailbox.transition(
+                                                    eid, "consumed", turn_id=PENDING_TURN, clear_intent=True,
+                                                )
+                                            )
                                 if text:
-                                    consumed, matched_ids, remainder = tracker.consume_ui_prompt(text)
+                                    fraction = re.search(r"\d\d:\d\d:\d\d(?:\.(\d{1,3}))?", created_at)
+                                    precision = 10 ** (3 - len(fraction[1] or "")) if row_dt and fraction else 1
+                                    consume_input = before_tail.strip() if internal_tail else raw_for_user
+                                    consumed, matched_ids, remainder = tracker.consume_ui_prompt(
+                                        consume_input, observed_ms=row_ms_meta, observed_precision_ms=precision,
+                                    )
                                     unfailing(
                                         lambda m_ids=matched_ids: tracker.begin_turn(
                                             terminal=pane, agent_kind="agy", cause="user",
                                             msg_ids=m_ids, from_hook=True,
                                         )
                                     )
-                                    if not consumed and remainder:
-                                        conv.record("user", at=at, text=remainder)
+                                    clean_rem = strip_internal_protocol(remainder) if remainder else ""
+                                    if not consumed and clean_rem:
+                                        conv.record("user", at=at, text=clean_rem)
                                         recorded += 1
                         elif role == "pm":
-                            extra: dict[str, Any] = {}
+                            st = tracker.read()
+                            seq = int(st.get("turn_seq") or 0)
+                            cause = turn_cause or tracker.reply_cause(st, seq, current=True)
+                            step_key = str(step_idx) if has_step else f"{path.name}@{line_end}"
+                            event = {
+                                "type": "pm", "text": raw_text, "turn_seq": seq, **cause,
+                                "event_key": f"agy/{conv_id}/{step_key}",
+                                "at": at or self.ctx.clock.now_sec(), "at_ms": row_ms_meta,
+                                "tz": local_tz_offset(row_dt.astimezone() if row_dt else self.ctx.clock.datetime_now()),
+                            }
                             if pane:
-                                extra["by"] = pane
-                            tracker_cause = tracker.end_turn(has_reply=True)
-                            if turn_cause:
-                                extra.update(turn_cause)
-                            elif tracker_cause:
-                                extra.update(tracker_cause)
-                            conv.record("pm", at=at, text=raw_text, **extra)
-                            recorded += 1
+                                event["by"] = pane
+                            # Save this turn's event and the cursor past its row together.
+                            # A restart must publish this exact reply before consuming further input.
+                            pending_reply = event
+                            if has_step:
+                                last_step = step_idx
+                            checkpoint(line_end)
+                            publish_reply(event)
                     elif rtype == "PLANNER_RESPONSE" and row.get("tool_calls"):
                         tcalls = row.get("tool_calls")
                         if isinstance(tcalls, list) and tcalls and isinstance(tcalls[-1], Mapping):
@@ -952,32 +1053,7 @@ class AgyTranscriptWatcher:
                     if has_step:
                         last_step = step_idx
 
-        cursors.pop(conv_id, None)
-        cursor_entry: dict[str, Any] = {
-            "path": path_str,
-            "offset": new_offset,
-            "last_step": last_step,
-            "turn_cause": turn_cause,
-        }
-        if pending_system_turn:
-            cursor_entry["pending_system_turn"] = True
-        if pending_compact_sync:
-            cursor_entry["pending_compact_sync"] = True
-        cursors[conv_id] = cursor_entry
-        fresh: dict[str, Any] = {
-            "version": 2,
-            "session": {
-                "id": conv_id,
-                "pane": str(pm_rec.get("pane") or ""),
-                "claimed": str(pm_rec.get("claimed") or ""),
-                "rotations": _rotations_of(pm_rec),
-            },
-            "retired": retired[-AGY_MAX_RETIRED:],
-            "cursors": dict(list(cursors.items())[-AGY_MAX_CURSORS:]),
-        }
-        if fresh != state:
-            with contextlib.suppress(OSError):
-                self._save_state(state_path, fresh)
+        checkpoint(new_offset)
         return recorded
 
     def watched_files(self, repo: str | Path) -> list[Path]:
@@ -989,10 +1065,13 @@ class AgyTranscriptWatcher:
         state, existed = self._load_state(state_path)
         if not existed:
             return []
-        cid = str((state.get("session") or {}).get("id") or "")
-        cursors = state.get("cursors") if isinstance(state.get("cursors"), Mapping) else {}
-        cpath = str((cursors.get(cid) or {}).get("path") or "")
-        if cpath:
+        session = state.get("session")
+        if not isinstance(session, Mapping):
+            return []
+        cursors = state.get("cursors")
+        entry = cursors.get(session.get("id")) if isinstance(cursors, Mapping) and isinstance(session.get("id"), str) else None
+        cpath = entry.get("path") if isinstance(entry, Mapping) else None
+        if isinstance(cpath, str) and cpath:
             p = Path(cpath)
             if p.is_file():
                 return [p]
@@ -1000,15 +1079,140 @@ class AgyTranscriptWatcher:
 
     def look(self, repo: str | Path, stops: Any, bases: Any = None) -> float | None:
         """Called from `Deliverer.look`: sync `agy` PM transcript turns into `conversation.jsonl`.
-        Fast-path returns `None` immediately for non-`agy` PMs."""
+        Fast-path returns `None` immediately for non-`agy` PMs.
+
+        When a transcript is already bound (and therefore watched in real time via `watched_files()`
+        by `ChangeWaiter`) and the PM is idle with no new transcript rows, returns the relaxed
+        `AGY_IDLE_POLL_SECONDS` fallback interval instead of polling every 1.5s."""
         if not repo:
             return None
         repo_str = str(repo)
         rec = self._projects.app_pm(repo_str)
         if not rec or not self._is_agy_pm(rec):
             return None
-        unfailing(self.sync, repo_str, rec)
+        try:
+            recorded = int(self.sync(repo_str, rec) or 0)
+        except Exception:  # noqa: BLE001 - watcher must never fail Deliverer.look
+            recorded = 0
+        if recorded > 0:
+            return AGY_POLL_SECONDS
+        if self.watched_files(repo_str):
+            try:
+                phase = str((TurnTracker(self.ctx, repo_str).read() or {}).get("phase") or "idle")
+            except Exception:  # noqa: BLE001
+                phase = "idle"
+            if phase not in ("working", "stalled"):
+                return AGY_IDLE_POLL_SECONDS
         return AGY_POLL_SECONDS
+
+
+def _agy_transcript_paths(ctx: Context, repo: str | Path, *, slug: str = "") -> list[Path]:
+    paths: list[Path] = []
+    eff_slug = str(slug or "").strip()
+    if eff_slug and valid_slug(eff_slug):
+        paths.append(ctx.home.project(eff_slug).agy_transcript)
+    repo_str = str(repo or "").strip()
+    if repo_str:
+        repo_path = ctx.home.project_for(repo_str).agy_transcript
+        if repo_path not in paths:
+            paths.append(repo_path)
+    return paths
+
+
+def active_agy_transcript_session_id(ctx: Context, repo: str | Path, *, slug: str = "") -> str:
+    """Return the currently bound `agy` session id recorded in `agy-transcript.json`, if any."""
+    for state_path in _agy_transcript_paths(ctx, repo, slug=slug):
+        if not state_path.is_file():
+            continue
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        session_obj = data.get("session")
+        if isinstance(session_obj, Mapping):
+            sid = str(
+                session_obj.get("id") or session_obj.get("conversation_id") or session_obj.get("session_id") or ""
+            ).strip()
+            if sid:
+                return sid
+        for key in ("conversation_id", "session_id", "cid"):
+            sid = str(data.get(key) or "").strip()
+            if sid:
+                return sid
+    return ""
+
+
+def invalidate_agy_transcript(
+    ctx: Context,
+    repo: str | Path,
+    *,
+    slug: str = "",
+    retire_ids: Sequence[str] = (),
+    create_if_missing: bool = False,
+) -> list[str]:
+    """Invalidate active session binding in `projects/<slug>/agy-transcript.json` while retaining `retired`
+    history and `cursors` (preserving token accounting and avoiding first-attach EOF seeding on the new session)."""
+    paths = _agy_transcript_paths(ctx, repo, slug=slug)
+    if not paths:
+        return []
+    targets = [p for p in paths if p.is_file()]
+    if not targets and create_if_missing:
+        targets = [paths[0]]
+    extra: list[str] = []
+    for raw in retire_ids:
+        sid = str(raw or "").strip()
+        if sid and sid not in extra:
+            extra.append(sid)
+    all_retired: list[str] = list(extra)
+    for state_path in targets:
+        data: dict[str, Any] = {}
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                data = {}
+        retired: list[str] = []
+        for raw in data.get("retired") or []:
+            if isinstance(raw, str) and raw.strip() and raw.strip() not in retired:
+                retired.append(raw.strip())
+        session_obj = data.get("session")
+        candidates: list[Any] = []
+        if isinstance(session_obj, Mapping):
+            candidates.extend([
+                session_obj.get("id"),
+                session_obj.get("conversation_id"),
+                session_obj.get("session_id"),
+            ])
+        candidates.extend([data.get("cid"), data.get("conversation_id"), data.get("session_id"), *extra])
+        for raw in candidates:
+            sid = str(raw or "").strip()
+            if sid and sid not in retired:
+                retired.append(sid)
+            if sid and sid not in all_retired:
+                all_retired.append(sid)
+        raw_cursors = data.get("cursors") if isinstance(data.get("cursors"), dict) else {}
+        cursors: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in raw_cursors.items() if isinstance(k, str) and isinstance(v, dict)
+        }
+        updated: dict[str, Any] = {
+            "version": 2,
+            "session": {},
+            "retired": retired[-AGY_MAX_RETIRED:],
+            "cursors": dict(list(cursors.items())[-AGY_MAX_CURSORS:]),
+        }
+        if state_path.is_file() and updated == data:
+            continue
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(
+            state_path,
+            (json.dumps(updated, ensure_ascii=False) + "\n").encode("utf-8"),
+            replace_fn=replace_task_file,
+        )
+    return all_retired
 
 
 def agy_compact_sync_pending(ctx: Context, repo: str | Path) -> bool:

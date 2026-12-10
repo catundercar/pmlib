@@ -25,10 +25,10 @@ from ..osutil import clip
 from ..project.conversation import Conversation
 from ..project.project import ProjectRegistry
 from ..project.turn_state import TurnTracker
+from ..secrets.scan import SECRET
 from ..store import file_lock, version_of, write_atomic
 from .candidates import MemoryCandidates, candidate_names_of
 from .layer import (
-    SECRET,
     MemoryLayer,
     MemoryRefused,
     alike,

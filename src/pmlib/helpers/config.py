@@ -186,11 +186,6 @@ def advisor_timeout_for(ctx: Context) -> int:
     return _positive_int(advisor_cfg_for(ctx).get("timeout"), ADVISOR_TIMEOUT)
 
 
-def advisor_profile_for(ctx: Context, *, project_rec: Mapping[str, Any] | None = None) -> str:
-    """Resolve advisor profile with priority: project override > global config (`advisor.profile` / `advisor_profile`)."""
-    return str(effective_advisor_config(ctx, project_rec=project_rec)["profile"])
-
-
 def resolve_advisor_spec(
     ctx: Context,
     profile: str | None = None,
@@ -312,23 +307,6 @@ def resolve_project_target(
             ))
         return slug_p, rec_p
     return _resolve_single_project_target(ctx, proj_raw or pm_raw)
-
-
-def advisor_config_view(
-    ctx: Context,
-    *,
-    project: str | None = None,
-    pm: str | None = None,
-) -> dict[str, Any]:
-    """Read current global + optional project advisor configuration and available profiles."""
-    _slug, rec = resolve_project_target(ctx, project=project, pm=pm)
-    cfg = ctx.config.read()
-    return {
-        "global": global_advisor_config(ctx),
-        "project": project_advisor_override(rec) if rec is not None else None,
-        "effective": effective_advisor_config(ctx, project_rec=rec),
-        "available_profiles": profile_summaries(cfg),
-    }
 
 
 def update_advisor_config(
@@ -520,36 +498,3 @@ def helper_hc_name_for(ctx: Context, owner_dir: str, name: str) -> str:
 
 
 # ── Legacy module-level shims (Stages 1-5 compatibility bridge) ─────────────────────────────────────────────
-
-
-def helpers_cfg() -> dict[str, Any]:
-    return helpers_cfg_for(Context.from_env())
-
-
-def helpers_max() -> int:
-    return helpers_max_for(Context.from_env())
-
-
-def helpers_project_max() -> int:
-    return helpers_project_max_for(Context.from_env())
-
-
-def helpers_timeout() -> int:
-    return helpers_timeout_for(Context.from_env())
-
-
-def helper_defaults(a: Any) -> Any:
-    spec = resolve_helper_spec(Context.from_env(), a)
-    return spec.apply_to(a)
-
-
-def helper_placement() -> list[str]:
-    return helper_placement_for(Context.from_env())
-
-
-def helper_env(owner_id: str, name: str, slug: str) -> dict[str, str]:
-    return helper_env_for(Context.from_env(), owner_id, name, slug)
-
-
-def helper_hc_name(owner_dir: str, name: str) -> str:
-    return helper_hc_name_for(Context.from_env(), owner_dir, name)

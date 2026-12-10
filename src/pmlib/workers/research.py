@@ -270,14 +270,6 @@ def _collect_research_impl(
     return (collected, saved) if report_saved else collected
 
 
-def _git_tracked_research(folder: str | Path) -> set[str]:
-    return _git_tracked_research_for(Context.from_env(), folder)
-
-
-def evidence_is_ignored(repo: str | Path) -> bool:
-    return evidence_is_ignored_for(Context.from_env(), repo)
-
-
 def retire_dirty(worktree: str | Path, ignore_untracked: Iterable[str] = ()) -> int | None:
     return _retire_dirty_impl(Context.from_env(), worktree, ignore_untracked)
 

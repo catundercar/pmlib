@@ -43,6 +43,7 @@ def _register_hc_pm(ctx, repo: str, terminal: str = "t7") -> dict:
         "pane": f"hc:{terminal}",
         "agent": "claude",
     }
+    ctx.hc.label(terminal, f"pm={slug}")
     ctx.home.registrations.mkdir(parents=True, exist_ok=True)
     ctx.home.registration(slug).write_text(json.dumps(rec), encoding="utf-8")
     return rec

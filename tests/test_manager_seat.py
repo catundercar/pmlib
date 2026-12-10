@@ -88,10 +88,10 @@ from pmlib.project.readmodel import answered_tasks, task_offline  # noqa: E402
 from pmlib.views import status as status_views  # noqa: E402
 from pmlib.views.state import dash_state  # noqa: E402
 from pmlib.workers.sessions import remember_pm_session_for  # noqa: E402
-from tests.fakes import FakeClock, FakeHc, FakeProcs, FakeTui, make_ctx  # noqa: E402
+from tests.fakes import with_ready_migration, FakeClock, FakeHc, FakeProcs, FakeTui, finish_fake_rotation, make_ctx  # noqa: E402
 
 PM_SCRIPT = SCRIPTS / "pm.py"
-SPACED = "/Users/Jo Doe/.claude/skills/pm/scripts/pm.py"
+SPACED = "/workspace/folder a/scripts/pm.py"
 
 
 def _row(kind: str, content: Any, usage: dict[str, Any] | None = None, side: bool = False) -> str:
@@ -491,12 +491,13 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertEqual((rec["terminal"], rec["pane"]), ("t60", "hc:t60"))
         made = [json.loads(c[3]) for c in self.hc.ops if c[:3] == ("herdr-app", "do", "space.new")]
         self.assertEqual([(m["name"], m["folder"]) for m in made], [(self.name, self.repo)])
-        self.assertIn("[from pm.py restore]", made[0]["argv"][-1])
-        self.assertIn("handover", made[0]["argv"][-1])
+        self.assertIn("[from pm.py restore]", unwrap_seat_argv(made[0]["argv"])[1][-1])
+        self.assertIn("handover", unwrap_seat_argv(made[0]["argv"])[1][-1])
 
     def test_the_handover_line_in_the_start_and_restore_prompts(self) -> None:
         def prompts() -> list[str]:
-            return [json.loads(c[3])["argv"][-1] for c in self.hc.ops if c[:3] == ("herdr-app", "do", "space.new")]
+            commands = [json.loads(c[3])["argv"] for c in self.hc.ops if c[:3] == ("herdr-app", "do", "space.new")]
+            return [unwrap_seat_argv(argv)[1][-1] for argv in commands]
 
         self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="claude", model=None, name="", space="new"))
         self.assertIn(f"`{self.ctx.procs.pm_script()} handover`", prompts()[-1])  # as before
@@ -515,15 +516,15 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertIn(f'`py -3 "{spaced_resolved}" handover`', prompts()[-1])
 
     def test_start_name_and_space(self) -> None:
-        self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="codex", model=None, name="家里网络",
+        self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="codex", model=None, name="project-a",
                                                               space="new"))
         made = [(c[2], json.loads(c[3])) for c in self.hc.ops if c[:2] == ("herdr-app", "do")]
         self.assertEqual([(cmd, m["name"], unwrap_seat_argv(m["argv"])[1][0]) for cmd, m in made],
-                         [("space.new", "家里网络", "codex")])
+                         [("space.new", "project-a", "codex")])
         rec = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert rec is not None
         self.assertEqual((rec["terminal"], rec["agent"], rec["space_name"], rec["seat"]),
-                         ("t60", "codex", "家里网络", True))
+                         ("t60", "codex", "project-a", True))
         self.ctx.home.registration(project_slug(self.repo)).unlink()
         # current, from a terminal without a space: bare hc run, then terminal.keep gives it a tab and names it.
         self.hc.ops.clear()
@@ -641,6 +642,7 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertIn("terminal.keep", out3.getvalue())
         self.assertIn('"terminal":"t50"', out3.getvalue())
 
+    @with_ready_migration
     def test_rotate_legacy_to_seat_fallback_attaches_or_warns(self) -> None:
         self.register()
         self.ctx.store.change_registration(project_slug(self.repo), lambda cur: {**(cur or {}), "seat": False})
@@ -773,8 +775,8 @@ class ProjectLifecycle(unittest.TestCase):
         self.assertIn("not reachable", out.getvalue())
 
     def test_a_space_new_that_times_out_reuses_the_space_it_made(self) -> None:
-        old = {"id": "sp-old", "name": "家里网络", "tabs": [{"id": "tb1", "terminals": [{"terminal": "t1"}]}]}
-        made = {"id": "sp-new", "name": "家里网络", "tabs": [{"id": "tb2", "terminals": [{"terminal": "t61"}]}]}
+        old = {"id": "sp-old", "name": "project-a", "tabs": [{"id": "tb1", "terminals": [{"terminal": "t1"}]}]}
+        made = {"id": "sp-new", "name": "project-a", "tabs": [{"id": "tb2", "terminals": [{"terminal": "t61"}]}]}
         self.hc.spaces = [old]  # an older space of the same name is not the one this start made
         self.hc.app_reply = subprocess.TimeoutExpired("herdr-app", 30)
 
@@ -784,7 +786,7 @@ class ProjectLifecycle(unittest.TestCase):
 
         self.hc.on_app_do = on_do
         try:
-            self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="codex", model=None, name="家里网络",
+            self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="codex", model=None, name="project-a",
                                                                   space="new"))
         finally:
             self.hc.on_app_do = None
@@ -797,7 +799,7 @@ class ProjectLifecycle(unittest.TestCase):
         self.hc.spaces = [old]
         self.hc.ops.clear()
         with self.assertRaises(SystemExit):
-            self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="codex", model=None, name="家里网络",
+            self.quiet(manager_cmds.cmd_start, argparse.Namespace(repo=self.repo, kind="codex", model=None, name="project-a",
                                                                   space="new"))
         self.assertNotIn(("hc", "run"), [c[:2] for c in self.hc.ops])
         self.assertIsNone(ProjectRegistry(self.ctx).pm_record(self.repo))
@@ -1111,6 +1113,10 @@ class SeamlessRotation(unittest.TestCase):
         self.hc.terminals["t50"] = {"state": "live", "turn": 1, "status": {"state": "working"}}  # the new PM, at work
         return wrapper
 
+    def enable_restricted(self):
+        self.ctx.home.root.mkdir(parents=True, exist_ok=True)
+        self.ctx.home.config.write_text(json.dumps({"pm": {"restricted_pm_projects": [self.name]}}))
+
     def register_seat(self, agent: str = "claude", agent_pid: int = 4242, **labels: Any) -> list[str]:
         wrapper = self.register(**{"pm.seat": "1", **labels})
         reg_path = self.ctx.home.registration(project_slug(self.repo))
@@ -1333,6 +1339,8 @@ class SeamlessRotation(unittest.TestCase):
         conv.record("user", text="看看进度")
         self.out(manager_cmds.cmd_rotate, argparse.Namespace(repo=self.repo, notes="在盯打包", reason="切换模型测试",
                                                              model=None, transcript=""))
+        self.assertEqual(conv.events()[-1]["type"], "user")
+        finish_fake_rotation(self.ctx, self.repo)
         events = conv.events()
         self.assertEqual((events[-1]["type"], events[-1]["notice"], events[-1]["by"]), ("pm", True, "hc:t7"))
         self.assertIn("切换模型测试", events[-1]["text"])
@@ -1364,6 +1372,7 @@ class SeamlessRotation(unittest.TestCase):
                              for e in conv.events()[before_restore:]))
 
     def test_rotate_starts_the_successor_in_the_same_tab_and_ends_the_old_one(self) -> None:
+        self.enable_restricted()
         self.register_seat(**{"herdr.space": "sp1", "herdr.tab": "tb1"})
         self._set_pane("hc:t7", "t7")
         home_root = str(self.ctx.home.root)
@@ -1377,16 +1386,17 @@ class SeamlessRotation(unittest.TestCase):
         # Seated rotation opens NO second terminal, split pane, pane.swap or terminal.park.
         self.assertFalse([c for c in self.hc.ops if c[:2] in (("hc", "run"), ("herdr-app", "do"))])
         spec = json.loads(self.ctx.home.project_for(self.repo).next_session.read_text(encoding="utf-8"))
-        self.assertEqual(spec["argv"][0], "claude")
-        self.assertIn("--permission-mode", spec["argv"])
+        self.assertTrue(launch_mod.is_host_command(spec["argv"]))
+        self.assertIn("claude", spec["argv"])
         self.assertNotIn("quiet", spec)
-        prompt = spec["argv"][-1]
+        prompt = spec["prompt"]
         self.assertTrue(prompt.startswith("[from pm.py rotate] "))
         self.assertIn("handover", prompt)
         self.assertIn("Start no `wait` or `watch`", prompt)                  # reports are delivered in the app
         self.assertNotIn("in the background", prompt)
         self.assertNotIn("three or four sentences", prompt)
         self.assertEqual(self._end_session_spawns()[-1], ("t7", 4242, False))
+        finish_fake_rotation(self.ctx, self.repo)
         rec = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert rec is not None
         self.assertEqual((rec["terminal"], rec["previous"]["terminal"], rec["rotations"], rec["seat"]),
@@ -1410,21 +1420,24 @@ class SeamlessRotation(unittest.TestCase):
         self.assertIn("连线为什么是直角", handover.split("## Not answered yet")[1])
 
     def test_the_handover_line_in_the_rotate_prompt(self) -> None:
+        self.enable_restricted()
         self.register_seat(**{"herdr.space": "sp1", "herdr.tab": "tb1"})
         self.out(manager_cmds.cmd_rotate, argparse.Namespace(repo=self.repo, notes=None, model=None, transcript=""))
-        prompt = json.loads(self.ctx.home.project_for(self.repo).next_session.read_text(encoding="utf-8"))["argv"][-1]
+        prompt = json.loads(self.ctx.home.project_for(self.repo).next_session.read_text(encoding="utf-8"))["prompt"]
         self.assertIn(f"`{self.ctx.procs.pm_script()} handover`", prompt)    # as before on macOS/Linux
+        finish_fake_rotation(self.ctx, self.repo)
         for path in self.ctx.home.registrations.glob("*.json"):
             path.unlink()
         self.hc.ops.clear()
         self.register_seat(**{"herdr.space": "sp1", "herdr.tab": "tb1"})
         with _as_windows(self.ctx):
             self.out(manager_cmds.cmd_rotate, argparse.Namespace(repo=self.repo, notes=None, model=None, transcript=""))
-        prompt = json.loads(self.ctx.home.project_for(self.repo).next_session.read_text(encoding="utf-8"))["argv"][-1]
+        prompt = json.loads(self.ctx.home.project_for(self.repo).next_session.read_text(encoding="utf-8"))["prompt"]
         spaced_resolved = Path(SPACED).resolve().as_posix() if osutil.WINDOWS else SPACED
         self.assertIn(f'`py -3 "{spaced_resolved}" handover`', prompt)
 
-    def test_a_codex_pm_rotates_in_place_with_compaction_flags(self) -> None:
+    def test_a_codex_pm_rotates_in_place_with_restricted_host(self) -> None:
+        self.enable_restricted()
         wrapper = self.register_seat(agent="codex", **{"herdr.space": "sp1", "herdr.tab": "tb1"})
         codex_argv = ["codex", "-c", "check_for_update_on_startup=false"]
         self.hc.terminals["t7"]["argv"] = wrapper + codex_argv
@@ -1434,15 +1447,13 @@ class SeamlessRotation(unittest.TestCase):
                          ctx=self.ctx)
         self.out(manager_cmds.cmd_rotate, argparse.Namespace(repo=self.repo, notes=None, model=None, transcript=""))
         spec = json.loads(self.ctx.home.project_for(self.repo).next_session.read_text(encoding="utf-8"))
-        self.assertEqual(spec["argv"][0], "codex")
-        self.assertNotIn("quiet", spec)
-        self.assertIn("model_auto_compact_token_limit=220000", spec["argv"])
-        self.assertIn("model_post_turn_compact_threshold_percent=80", spec["argv"])
-        self.assertTrue(any(str(x).startswith("compact_prompt=") for x in spec["argv"]))
-        self.assertTrue(spec["argv"][-1].startswith("[from pm.py rotate] "))
+        self.assertTrue(launch_mod.is_host_command(spec["argv"]))
+        self.assertEqual(spec["argv"][-2:], ["--engine", "codex"])
+        self.assertTrue(spec["prompt"].startswith("[from pm.py rotate] "))
         self.assertEqual(self._end_session_spawns()[-1], ("t7", 4242, False))
 
     def test_a_new_pm_that_does_not_start_falls_back_in_the_seat_and_keeps_unanswered_words(self) -> None:
+        self.enable_restricted()
         self.register_seat(**{"herdr.space": "sp1", "herdr.tab": "tb1"})
         reg_path = self.ctx.home.registration(project_slug(self.repo))
         rec = json.loads(reg_path.read_text(encoding="utf-8"))
@@ -1476,12 +1487,12 @@ class SeamlessRotation(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(killed, [9999])
         self.assertTrue(fallback["is_fallback"])
-        self.assertIn("--resume", fallback["argv"])
-        self.assertIn("prev-sid", fallback["argv"])
+        self.assertTrue(launch_mod.is_host_command(fallback["argv"]))
+        self.assertNotIn("--resume", fallback["argv"])
         told = conv.events()[-1]
         self.assertEqual((told["type"], told["by"], told["notice"]), ("pm", "hc:t7", True))
         self.assertIn("Trust this folder?", told["text"])
-        self.assertIn("prev-sid", told["text"])
+        self.assertIn("handover", told["text"])
         rec_after = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert rec_after is not None
         self.assertEqual(rec_after["agent_session"]["id"], "prev-sid")
@@ -1491,6 +1502,7 @@ class SeamlessRotation(unittest.TestCase):
         handover = self.out(manager_cmds.cmd_handover, argparse.Namespace(repo=self.repo, turns=6, full=False))
         self.assertIn("连线为什么是直角", handover.split("## Not answered yet")[1])
 
+    @with_ready_migration
     def test_rotate_migrates_a_legacy_non_seat_pm_into_a_seat_once(self) -> None:
         self.register()  # legacy PM: no `seat: True` and no `pm.seat=1` label
         self._set_pane("hc:t9", "t9")
@@ -1583,7 +1595,10 @@ class SeamlessRotation(unittest.TestCase):
         stopped.clear()
         nxt_path = self.ctx.home.project_for(self.repo).next_session
         nxt_path.parent.mkdir(parents=True, exist_ok=True)
-        nxt_path.write_text('{"argv": ["claude"]}\n', encoding="utf-8")
+        prev = {"agent": "claude", "pane": "hc:t7", "terminal": "t7", "at": self.clock.now()}
+        self.ctx.store.change_registration(self.name, lambda reg: dict(reg, previous=prev))
+        self.hc.terminals["t7"].update(foreground={"pid": 555, "argv": ["claude"]}, labels={"pm": self.name})
+        nxt_path.write_text(json.dumps({"argv": ["claude"], "kind": "claude", "previous": prev}))
         with mock.patch.object(osutil, "pid_alive", return_value=True), \
                 mock.patch.object(self.ctx.procs, "_background_work", lambda info: ["until pm.py land demo-x; do sleep 60; done"]):
             self.out(manager_cmds.cmd_end_session, argparse.Namespace(
@@ -1593,11 +1608,13 @@ class SeamlessRotation(unittest.TestCase):
         self.assertFalse(nxt_path.exists())
         self.assertIn("pm.py land demo-x", Conversation(self.ctx, self.repo).events()[-1]["text"])
         # Legacy --kill-terminal timeout still notifies the new PM via still_running.
+        self.hc.terminals["t7"]["labels"].pop("pm")
         reg_path = self.ctx.home.registration(project_slug(self.repo))
         rec = json.loads(reg_path.read_text(encoding="utf-8"))
         reg_path.write_text(json.dumps(
             {**rec, "pane": "hc:t50", "terminal": "t50", "previous": {"pane": "hc:t7", "terminal": "t7"}}),
             encoding="utf-8")
+        self.hc.terminals["t50"] = {"state": "live", "labels": {"pm": project_slug(self.repo)}}
         self.hc.ops.clear()
         with mock.patch.object(self.ctx.procs, "_background_work", lambda info: ["until pm.py land demo-x; do sleep 60; done"]):
             self.out(manager_cmds.cmd_end_session, argparse.Namespace(
@@ -1679,6 +1696,30 @@ class PMSeatAndAdopt(unittest.TestCase):
         self.ctx.hc_terminal = hc_terminal or (pane[3:] if pane.startswith("hc:") else "")
         self.ctx.caller = Caller(self.ctx)
 
+    def fixture_seat(self, *commands):
+        """Install a private copy whose foreground child runs deterministic lifecycle probes."""
+        self.ctx.home.root.mkdir(parents=True, exist_ok=True)
+        cfg = self.ctx.config.read()
+        cfg.setdefault("pm", {})["restricted_pm_projects"] = [self.name]
+        self.ctx.home.config.write_text(json.dumps(cfg))
+        scripts = self.tmp / "fixture" / "scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(PM_SCRIPT, scripts / "pm.py")
+        package = scripts / "pmlib"
+        if not package.exists():
+            shutil.copytree(SCRIPTS / "pmlib", package, ignore=shutil.ignore_patterns("__pycache__"))
+        host = package / "commands" / "foreground_host.py"
+        schedule = self.tmp / "host-probes.json"
+        schedule.write_text(json.dumps(commands, default=str))
+        host.write_text((SCRIPTS / "pmlib" / "commands" / host.name).read_text().replace(
+            '    main()\n',
+            f'    schedule = Path({str(schedule)!r})\n'
+            '    commands = json.loads(schedule.read_text())\n'
+            '    command = commands.pop(0)\n'
+            '    schedule.write_text(json.dumps(commands))\n'
+            '    os.execv(sys.executable, [sys.executable, *command])\n'))
+        return str(scripts / "pm.py")
+
     def test_seat_runs_sessions_sequentially_strips_session_env_and_blocks_second_seat(self) -> None:
         log_file = Path(self.repo) / "runs.jsonl"
         helper = Path(self.repo) / "fake_session.py"
@@ -1702,7 +1743,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         ledger_home = str(self.ctx.home.root)
         env = _clean_child_env(self.ctx.home.root, CLAUDECODE="1", CLAUDE_CODE_SESSION_ID="leak-me")
         res = subprocess.run(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--no-shell", "--",
+            [sys.executable, self.fixture_seat([helper, "s1", log_file, nxt_path], [helper, "s2", log_file]), "seat", "--repo", self.repo, "--no-shell", "--",
              sys.executable, str(helper), "s1", str(log_file), str(nxt_path)],
             env=env, capture_output=True, text=True, timeout=20,
         )
@@ -1724,8 +1765,9 @@ class PMSeatAndAdopt(unittest.TestCase):
             f"import pathlib, time; pathlib.Path({str(ready_flag)!r}).write_text('1'); time.sleep(30)\n",
             encoding="utf-8",
         )
+        probe_cli = self.fixture_seat([blocker])
         first = subprocess.Popen(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--no-shell", "--",
+            [sys.executable, probe_cli, "seat", "--repo", self.repo, "--no-shell", "--",
              sys.executable, str(blocker)],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -1759,7 +1801,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         if osutil.WINDOWS:
             popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         proc = subprocess.Popen(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--no-shell", "--",
+            [sys.executable, self.fixture_seat([sleeper]), "seat", "--repo", self.repo, "--no-shell", "--",
              sys.executable, str(sleeper)],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **popen_kw,
         )
@@ -1801,10 +1843,11 @@ class PMSeatAndAdopt(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
-    def test_seat_fallback_for_codex_resumes_and_for_agy_restarts_from_handover_once(self) -> None:
+    def test_seat_fallback_restarts_restricted_engines_from_handover_once(self) -> None:
         slug = project_slug(self.repo)
         self.ctx.home.registrations.mkdir(parents=True, exist_ok=True)
         reg_path = self.ctx.home.registration(slug)
+        self.ctx.home.config.write_text(json.dumps({"pm": {"restricted_pm_projects": [slug]}}))
         # 1. Codex PM transcript discovered on disk -> resumed with `codex resume <id>` + wakeup prompt.
         rollout = self.codex_dir / "2026" / "rollout-1.jsonl"
         rollout.parent.mkdir(parents=True)
@@ -1818,16 +1861,17 @@ class PMSeatAndAdopt(unittest.TestCase):
             "pane": "hc:t7", "runtime": "hc", "terminal": "t7", "seat": True, "agent": "codex",
         }), encoding="utf-8")
         fb_codex = build_fallback_spec(self.repo, {"kind": "codex", "previous": {"agent": "codex"}}, "exited 1", ctx=self.ctx)
-        self.assertEqual(fb_codex["argv"][:2], ["codex", "resume"])
-        self.assertEqual(fb_codex["argv"][-1], "codex-pm-99")
-        self.assertIn("codex-pm-99", fb_codex["prompt"])
+        self.assertTrue(launch_mod.is_host_command(fb_codex["argv"]))
+        self.assertNotIn("--resume", fb_codex["argv"])
+        self.assertIn("handover", fb_codex["prompt"])
         rec = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert rec is not None
-        self.assertEqual(rec["agent_session"], {"kind": "codex", "id": "codex-pm-99", "path": str(rollout)})
+        self.assertIsNone(rec["agent_session"])
 
         # 2. agy PM (no resumable session, prompt_arg=False) -> fresh handover fallback + single-fallback cap.
         self.ctx.home.config.parent.mkdir(parents=True, exist_ok=True)
         self.ctx.home.config.write_text(json.dumps({
+            "pm": {"restricted_pm_projects": [slug]},
             "agents": {"agy": {"argv": ["agy", "chat"], "model": ["--model", "{}"]}}
         }), encoding="utf-8")
         reg_path.write_text(json.dumps({
@@ -1836,7 +1880,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         }), encoding="utf-8")
         fb_agy = build_fallback_spec(self.repo, {"kind": "agy", "previous": {"agent": "agy"}}, "exited 2", ctx=self.ctx)
         self.assertTrue(fb_agy["is_fallback"])
-        self.assertEqual(fb_agy["argv"], ["agy", "chat"])
+        self.assertTrue(launch_mod.is_host_command(fb_agy["argv"]))
         self.assertIn("handover", fb_agy["prompt"])  # sent via _seat_prompt_sender since prompt_arg is False
         rec2 = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert rec2 is not None
@@ -1852,25 +1896,25 @@ class PMSeatAndAdopt(unittest.TestCase):
             f"open({str(runs_log)!r}, 'a').write(mode + '\\n')\n"
             "if mode == 's1':\n"
             "    with open(sys.argv[2], 'w') as f:\n"
-            "        json.dump({'argv': [sys.executable, __file__, 'bad'], 'kind': 'agy',\n"
-            "                   'previous': {'agent': 'agy'}}, f)\n"
+            "        json.dump({'argv': [sys.executable, __file__, 'bad'], 'kind': 'agent-a',\n"
+            "                   'previous': {'agent': 'agent-a'}}, f)\n"
             "    sys.exit(0)\n"
             "sys.exit(1)\n",
             encoding="utf-8",
         )
         self.ctx.home.config.write_text(json.dumps({
-            "agents": {"agy": {"argv": [sys.executable, str(runner), "fallback"], "prompt_arg": False}}
+            "agents": {"agent-a": {"argv": [sys.executable, str(runner), "fallback"], "prompt_arg": False}}
         }), encoding="utf-8")
         proj = self.ctx.home.project_for(self.repo)
         proj.root.mkdir(parents=True, exist_ok=True)
         nxt = proj.next_session
         env = _clean_child_env(self.ctx.home.root)
         res = subprocess.run(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--no-shell", "--",
+            [sys.executable, self.fixture_seat([runner, "s1", nxt], [runner, "bad"], [runner, "fallback"]), "seat", "--repo", self.repo, "--kind", "agent-a", "--no-shell", "--",
              sys.executable, str(runner), "s1", str(nxt)],
             env=env, capture_output=True, text=True, timeout=20,
         )
-        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.returncode, 1, res.stderr)
         self.assertEqual(runs_log.read_text(encoding="utf-8").splitlines(), ["s1", "bad", "fallback"])  # capped at 1 fallback!
 
     def test_claim_shell_revival_dead_seat_liveness_monotonic_turn_and_retired_hook_guard(self) -> None:
@@ -2030,6 +2074,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         self.assertNotIn("options", done_task)
         self.assertNotIn("adopting", done_task)
 
+    @with_ready_migration
     def test_pm_parked_tasks_follow_pm_when_terminal_changes_and_stay_online_in_seat(self) -> None:
         slug = project_slug(self.repo)
         self.ctx.home.registrations.mkdir(parents=True, exist_ok=True)
@@ -2114,7 +2159,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         nxt = proj.next_session
         env = _clean_child_env(self.ctx.home.root)
         res = subprocess.run(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--no-shell", "--",
+            [sys.executable, self.fixture_seat([runner, "s1", nxt], [runner, "handover"]), "seat", "--repo", self.repo, "--no-shell", "--",
              sys.executable, str(runner), "s1", str(nxt)],
             env=env, capture_output=True, text=True, timeout=20,
         )
@@ -2122,11 +2167,11 @@ class PMSeatAndAdopt(unittest.TestCase):
         lines = runs_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith("s1 "))
-        self.assertIn("resumed --model opus --resume sid-prev --", lines[1])
+        self.assertEqual(lines[1], "handover")
         rec1 = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert rec1 is not None
-        self.assertEqual(rec1["agent_session"], {"kind": "claude", "id": "sid-prev"})
-        self.assertNotIn("retired_sessions", rec1)
+        self.assertIsNone(rec1["agent_session"])
+        self.assertIn("sid-prev", rec1["retired_sessions"])
         self.assertTrue(Conversation(self.ctx, self.repo).events()[-1]["notice"])
 
         # 2. When `end-session` times out and cancels a rotation, `agent_session` is restored and `retired_sessions`
@@ -2145,14 +2190,13 @@ class PMSeatAndAdopt(unittest.TestCase):
             manager_cmds.cmd_rotate(argparse.Namespace(repo=self.repo, notes="busy", model=None, transcript=""), ctx=self.ctx)
         mid_rec = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert mid_rec is not None
-        self.assertIsNone(mid_rec["agent_session"])
-        self.assertIn("sid-stay", mid_rec.get("retired_sessions") or [])
-
-        self.hc.terminals["t7"]["pid"] = 100
-        with mock.patch.object(osutil, 'pid_alive', return_value=True), \
-                mock.patch.object(self.ctx.procs, '_background_work', lambda info: ['pm.py land x']):
-            manager_cmds.cmd_end_session(argparse.Namespace(terminal="t7", repo=self.repo, agent_pid=777,
-                                                            kill_terminal=False, timeout=60), ctx=self.ctx)
+        self.assertEqual(mid_rec["agent_session"]["id"], "sid-stay")
+        self.assertNotIn("sid-stay", mid_rec.get("retired_sessions") or [])
+        self.hc.terminals["t7"]["foreground"]["pid"] = 777
+        self.clock.advance(seat_mod.SEAT_NEXT_MAX_AGE + 1)
+        from pmlib.project.rotation import Rotation
+        with mock.patch.object(osutil, "pid_alive", return_value=True):
+            self.assertEqual(Rotation(self.ctx, self.name, self.repo).reconcile(), "changed")
         after_rec = ProjectRegistry(self.ctx).pm_record(self.repo)
         assert after_rec is not None
         self.assertEqual(after_rec["agent_session"], {"kind": "claude", "id": "sid-stay"})
@@ -2168,7 +2212,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         self.assertEqual(rec_final["agent_session"]["path"], str(transcript))
 
     @unittest.skipIf(osutil.WINDOWS or seat_mod.termios is None, "POSIX PTY lifecycle test")
-    def test_seat_real_pty_hands_foreground_pgrp_to_children_and_execs_shell_on_exit(self) -> None:
+    def test_seat_real_pty_hands_foreground_pgrp_to_children_and_exits(self) -> None:
         import fcntl
         import pty
 
@@ -2205,7 +2249,7 @@ class PMSeatAndAdopt(unittest.TestCase):
                 fcntl.ioctl(0, seat_mod.termios.TIOCSCTTY, 0)
 
             proc = subprocess.Popen(
-                [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--",
+                [sys.executable, self.fixture_seat([session_probe, "s1", proj.next_session], [session_probe, "s2"]), "seat", "--repo", self.repo, "--",
                  sys.executable, str(session_probe), "s1", str(proj.next_session)],
                 stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=_attach_ctty,
             )
@@ -2224,17 +2268,13 @@ class PMSeatAndAdopt(unittest.TestCase):
             os.close(master)
 
         runs = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([r["tag"] for r in runs], ["s1", "s2", "shell"])
+        self.assertEqual([r["tag"] for r in runs], ["s1", "s2"])
         self.assertTrue(runs[0]["isatty"] and runs[1]["isatty"])
         self.assertEqual(runs[0]["pid"], runs[0]["pgrp"])
         self.assertEqual(runs[0]["fg_pgrp"], runs[0]["pgrp"])
         self.assertNotEqual(runs[0]["pid"], proc.pid)
         self.assertEqual(runs[1]["pid"], runs[1]["pgrp"])
         self.assertEqual(runs[1]["fg_pgrp"], runs[1]["pgrp"])
-        # On final session exit without --no-shell, cmd_seat reclaims the PTY and execvp's $SHELL -li in-place.
-        self.assertEqual(runs[2]["pid"], proc.pid)
-        self.assertEqual(runs[2]["fg_pgrp"], proc.pid)
-        self.assertEqual(runs[2]["argv"], ["-li"])
         self.assertFalse(proj.seat_state.exists())
         self.assertFalse(seat_running(self.repo, ctx=self.ctx))
 
@@ -2299,7 +2339,7 @@ class PMSeatAndAdopt(unittest.TestCase):
                 fcntl.ioctl(0, seat_mod.termios.TIOCSCTTY, 0)
 
             proc = subprocess.Popen(
-                [sys.executable, str(PM_SCRIPT), "claim", "--repo", self.repo, "--kind", "claude"],
+                [sys.executable, self.fixture_seat([agent_probe]), "claim", "--repo", self.repo, "--kind", "claude"],
                 stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=_attach_ctty,
             )
             os.close(slave)
@@ -2373,7 +2413,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         self.assertIn(b"hc:t5 is now", flushed_at_exec[0])
 
     @unittest.skipIf(osutil.WINDOWS or seat_mod.termios is None, "POSIX PTY shell fallback test")
-    def test_cmd_seat_falls_back_when_shell_env_points_to_missing_binary(self) -> None:
+    def test_cmd_seat_never_starts_a_shell_on_host_failure(self) -> None:
         import pty
 
         master, slave = pty.openpty()
@@ -2394,6 +2434,7 @@ class PMSeatAndAdopt(unittest.TestCase):
                     git=GitRepo(),
                     clock=self.clock,
                     env={"SHELL": "/nonexistent/broken-shell"},
+                    config={"pm": {"restricted_pm_projects": [self.name]}},
                 )
                 with mock.patch.dict(os.environ, {"SHELL": "/nonexistent/broken-shell"}, clear=False), \
                         mock.patch.object(sys, "stdin", tty_in), \
@@ -2410,7 +2451,7 @@ class PMSeatAndAdopt(unittest.TestCase):
         finally:
             os.close(slave)
             os.close(master)
-        self.assertGreaterEqual(len(tried), 2, f"expected fallback shell after broken SHELL, got {tried}")
+        self.assertEqual(tried, [])
 
     def test_pm_compact_tokens_reads_ctx_env_for_claude_and_codex(self) -> None:
         c = make_ctx(self.tmp / "compact-env-home", git=GitRepo(), env={"PM_COMPACT_TOKENS": "160000"})
@@ -2429,8 +2470,7 @@ class PMSeatAndAdopt(unittest.TestCase):
             c.home.config.write_text(json.dumps({"pm": {"compact": False}}), encoding="utf-8")
             self.assertNotIn("AGY_CLI_AUTO_COMPACT_OVERRIDE", successor_env("agy", ctx=c))
 
-        # End-to-end through `pm.py seat --kind agy`: child sees AGY_CLI_AUTO_COMPACT_OVERRIDE from config,
-        # and does not see it when `pm.compact: false`.
+        # Default seats preserve the native launcher and its compaction options.
         out_file = Path(self.repo) / "agy_env_probe.txt"
         probe = Path(self.repo) / "agy_env_probe.py"
         probe.write_text(
@@ -2442,19 +2482,19 @@ class PMSeatAndAdopt(unittest.TestCase):
         c.home.config.write_text(json.dumps({"pm": {"compact_tokens": 175000}}), encoding="utf-8")
         env = _clean_child_env(c.home.root, AGY_CLI_AUTO_COMPACT_OVERRIDE="888888")
         res1 = subprocess.run(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--kind", "agy", "--no-shell", "--",
+            [sys.executable, self.fixture_seat([probe]), "seat", "--repo", self.repo, "--kind", "agy", "--no-shell", "--",
              sys.executable, str(probe)],
             env=env, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res1.returncode, 0, res1.stderr)
         c.home.config.write_text(json.dumps({"pm": {"compact": False}}), encoding="utf-8")
         res2 = subprocess.run(
-            [sys.executable, str(PM_SCRIPT), "seat", "--repo", self.repo, "--kind", "agy", "--no-shell", "--",
+            [sys.executable, self.fixture_seat([probe]), "seat", "--repo", self.repo, "--kind", "agy", "--no-shell", "--",
              sys.executable, str(probe)],
             env=env, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual(out_file.read_text(encoding="utf-8").splitlines(), ["175000", "<unset>"])
+        self.assertEqual(out_file.read_text().splitlines(), ["175000", "<unset>"])
 
 
 if __name__ == "__main__":
