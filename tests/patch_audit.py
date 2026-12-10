@@ -462,6 +462,31 @@ class ModuleInfo:
     sym_import_lines: dict[str, int] = field(default_factory=dict)
     default_snapshots: dict[str, str] = field(default_factory=dict)  # _DEFAULT_X -> X
     all_names: set[str] = field(default_factory=set)
+    # Every other name bound at module scope, including inside top-level `try`/`if` blocks
+    # (e.g. `try: import ctypes` / `except ImportError: ctypes = None`): existence only.
+    scope_names: set[str] = field(default_factory=set)
+
+
+def _module_scope_names(body: list[ast.stmt]) -> set[str]:
+    """Names any import or plain assignment binds at module scope, descending into `try` and `if` blocks."""
+    names: set[str] = set()
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.Assign):
+            names.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            names.add(stmt.target.id)
+        elif isinstance(stmt, ast.If):
+            names |= _module_scope_names(stmt.body) | _module_scope_names(stmt.orelse)
+        elif isinstance(stmt, ast.Try):
+            names |= _module_scope_names(stmt.body) | _module_scope_names(stmt.orelse)
+            names |= _module_scope_names(stmt.finalbody)
+            for handler in stmt.handlers:
+                names |= _module_scope_names(handler.body)
+    return names
 
 
 @dataclass
@@ -485,7 +510,8 @@ class ProdIndex:
         mod = self.modules.get(canon)
         if mod is None:
             return False
-        return attr in mod.defs or attr in mod.sym_imports or attr in mod.mod_imports
+        return (attr in mod.defs or attr in mod.sym_imports or attr in mod.mod_imports
+                or attr in mod.scope_names)
 
     def symbol_kind(self, attr: str) -> str:
         defs = self.owners.get(attr)
@@ -557,6 +583,7 @@ def build_prod_index(scripts_dir: Path) -> ProdIndex:
             tree=tree,
         )
         idx.modules[mod_name] = minfo
+        minfo.scope_names = _module_scope_names(tree.body)
 
         for stmt in tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1937,7 +1964,7 @@ class _ProdUsageVisitor(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load):
             name = node.id
             if not self._is_shadowed(name) and name in self.patched_names:
-                if name in self.minfo.defs or name in self.minfo.sym_imports:
+                if name in self.minfo.defs or name in self.minfo.sym_imports or name in self.minfo.scope_names:
                     if self.cur_top_func != name:
                         self.refs.append(
                             RefSite(

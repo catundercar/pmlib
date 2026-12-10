@@ -205,6 +205,35 @@ class PatchAuditUnitTests(unittest.TestCase):
         codes = sorted((f.code, f.attr) for f in report.errors)
         self.assertEqual(codes, [("MISSING_ATTR", "gone_forever"), ("UNREACHABLE_PATCH", "dead_helper")])
 
+    def test_a_name_bound_by_an_optional_import_exists_but_an_unbound_one_does_not(self):
+        report = self._run_toy({
+            "pmlib/__init__.py": "",
+            "pmlib/plat.py": """
+                try:
+                    import ctypes
+                except ImportError:
+                    ctypes = None
+                if ctypes is None:
+                    FALLBACK = True
+
+                def native():
+                    return ctypes is not None and not FALLBACK
+            """,
+            "test_pm.py": """
+                from unittest import mock
+                from pmlib import plat
+
+                def test_patches():
+                    with mock.patch.object(plat, "ctypes", None):
+                        pass
+                    with mock.patch.object(plat, "FALLBACK", False):
+                        pass
+                    with mock.patch.object(plat, "winreg", None):
+                        pass
+            """,
+        })
+        self.assertEqual(sorted((f.code, f.attr) for f in report.errors), [("MISSING_ATTR", "winreg")])
+
     def test_flags_bypass_risk_for_manual_review(self):
         report = self._run_toy({
             "pmlib/__init__.py": "",

@@ -608,7 +608,10 @@ class DelivererBackgroundShellAndBoundariesTests(unittest.TestCase):
     def test_no_status_and_no_turn_record_uses_bounded_wait_and_respects_blocking_dialog(self):
         clk = FakeClock("2026-11-26 09:00:00", mono=0.0)
         hc = FakeHc(
-            terminals={"t3": {"state": "live", "status": None, "reported": False, "turn": 0, "screen": "Do you trust the files in this folder?"}},
+            # A real dialog (question plus its option menu): a bare question line is prose, not a dialog.
+            terminals={"t3": {"state": "live", "status": None, "reported": False, "turn": 0, "screen": (
+                " Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to cancel"
+            )}},
             clock=clk,
         )
         ctx = make_ctx(self.tmp.name, hc=hc, clock=clk)
