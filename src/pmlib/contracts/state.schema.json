@@ -1,0 +1,577 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dudu.local/contracts/state.schema.json",
+  "title": "pm.py state (dash_state) contract",
+  "description": "Cross-language contract for `pm.py state` output consumed by Herdr mods, dudu-app (TS), and dudu-daemon (Rust).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "now",
+    "server_now_ms",
+    "server_tz",
+    "pms",
+    "tasks",
+    "ready_tasks",
+    "counts",
+    "agents",
+    "events",
+    "lang",
+    "home",
+    "retired_parts",
+    "task_numbers",
+    "ended_engines",
+    "compact_tokens",
+    "rotate_tokens"
+  ],
+  "properties": {
+    "source_sha": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the shared producer sources and schemas." },
+    "build_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "capabilities": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "contract_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Incremented only on breaking contract changes."
+    },
+    "now": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"
+    },
+    "server_now_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "server_tz": {
+      "type": "string",
+      "pattern": "^[+-]\\d{2}:\\d{2}$"
+    },
+    "task_archive": { "$ref": "#/$defs/TaskArchivePolicy" },
+    "advisor": {
+      "$ref": "#/$defs/AdvisorConfig"
+    },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ProfileSummary"
+      }
+    },
+    "pms": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PmEntry"
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TaskEntry"
+      }
+    },
+    "quick_sessions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/QuickSessionEntry"
+      }
+    },
+    "ready_tasks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "counts": {
+      "$ref": "#/$defs/TotalCounts"
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/AgentEntry"
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/WireEvent"
+      }
+    },
+    "lang": {
+      "type": "string",
+      "enum": ["en", "zh"]
+    },
+    "home": {
+      "type": "string",
+      "minLength": 1
+    },
+    "retired_parts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RetiredPart"
+      }
+    },
+    "task_numbers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "ended_engines": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/EngineMark"
+      }
+    },
+    "compact_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rotate_tokens": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "TaskArchivePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["auto_days", "source"],
+      "properties": {
+        "auto_days": { "type": "integer", "minimum": 0 },
+        "source": { "enum": ["default", "global", "project"] }
+      }
+    },
+    "ArchivedTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "status", "archived_at"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "number": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "status": { "type": "string" },
+        "archived_at": { "type": "string", "minLength": 1 }
+      }
+    },
+    "AdvisorConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "max_calls"],
+      "properties": {
+        "profile": { "type": "string" },
+        "max_calls": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "AdvisorOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "max_calls"],
+      "properties": {
+        "profile": { "type": ["string", "null"] },
+        "max_calls": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "PmAdvisorState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "max_calls", "source", "override"],
+      "properties": {
+        "profile": { "type": "string" },
+        "max_calls": { "type": "integer", "minimum": 1 },
+        "source": { "type": "string", "enum": ["project", "global", "none"] },
+        "override": {
+          "oneOf": [
+            { "$ref": "#/$defs/AdvisorOverride" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "ProfileSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "model", "effort"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string" },
+        "model": { "type": "string" },
+        "effort": { "type": "string" }
+      }
+    },
+    "ProjectFolder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "alias"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "alias": {
+          "type": "string",
+          "minLength": 1
+        },
+        "git": {
+          "type": "boolean"
+        },
+        "default_branch": {
+          "type": "string"
+        }
+      }
+    },
+    "HelperEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "terminal",
+        "pane",
+        "parent",
+        "owner",
+        "status",
+        "profile",
+        "kind",
+        "model",
+        "effort",
+        "result",
+        "summary",
+        "prompt",
+        "started",
+        "ended",
+        "offline"
+      ],
+      "properties": {
+        "name": { "type": "string" },
+        "terminal": { "type": "string" },
+        "pane": { "type": "string" },
+        "parent": { "type": "string" },
+        "owner": { "type": "string" },
+        "status": { "type": "string" },
+        "profile": { "type": "string" },
+        "kind": { "type": "string" },
+        "model": { "type": "string" },
+        "effort": { "type": "string" },
+        "result": { "type": "string" },
+        "summary": { "type": "string" },
+        "prompt": { "type": "string" },
+        "started": { "type": "string" },
+        "ended": { "type": "string" },
+        "offline": { "type": "boolean" },
+        "live_state": { "type": "string" },
+        "provider": { "type": "string" },
+        "fallback": { "type": "string" },
+        "for_task": { "type": "string" }
+      }
+    },
+    "EngineMark": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": { "type": "string" },
+        "kind": { "type": "string" },
+        "model": { "type": "string" },
+        "effort": { "type": "string" },
+        "advisor": { "type": "string" },
+        "escalated": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "PmCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["working", "waiting", "review", "proposed", "merged_today"],
+      "properties": {
+        "working": { "type": "integer", "minimum": 0 },
+        "waiting": { "type": "integer", "minimum": 0 },
+        "review": { "type": "integer", "minimum": 0 },
+        "proposed": { "type": "integer", "minimum": 0 },
+        "merged_today": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TotalCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projects", "working", "waiting", "review", "proposed", "merged_today", "unclaimed_blocked"],
+      "properties": {
+        "projects": { "type": "integer", "minimum": 0 },
+        "working": { "type": "integer", "minimum": 0 },
+        "waiting": { "type": "integer", "minimum": 0 },
+        "review": { "type": "integer", "minimum": 0 },
+        "proposed": { "type": "integer", "minimum": 0 },
+        "merged_today": { "type": "integer", "minimum": 0 },
+        "unclaimed_blocked": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PmEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "project",
+        "display_name",
+        "repo",
+        "folders",
+        "pane",
+        "runtime",
+        "repo_ok",
+        "status",
+        "title",
+        "agent",
+        "archived",
+        "compact_tokens",
+        "conversation",
+        "worktrees"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "project": { "type": "string" },
+        "display_name": { "type": "string" },
+        "slug": { "type": "string" },
+        "space_id": {
+          "type": "string",
+          "description": "1:1 bound Herdr space identifier when assigned."
+        },
+        "space_name": { "type": "string" },
+        "repo": { "type": "string" },
+        "folders": {
+          "type": "array",
+          "description": "Equal-status project folders (0, 1, or N).",
+          "items": {
+            "$ref": "#/$defs/ProjectFolder"
+          }
+        },
+        "pane": { "type": "string" },
+        "runtime": { "type": "string" },
+        "repo_ok": { "type": "boolean" },
+        "status": { "type": "string" },
+        "title": { "type": "string" },
+        "agent": { "type": "string" },
+        "archived": { "type": ["string", "null"] },
+        "task_archive": { "$ref": "#/$defs/TaskArchivePolicy" },
+        "archived_count": { "type": "integer", "minimum": 0 },
+        "archived_tasks": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/ArchivedTask" } },
+        "advisor": { "$ref": "#/$defs/PmAdvisorState" },
+        "compact_tokens": { "type": "integer", "minimum": 0 },
+        "conversation": { "type": "string" },
+        "worktrees": {
+          "type": "string",
+          "description": "Path to the project worktree home directory (or empty string when the project has no folders/repo). Always a string, NEVER string[]."
+        },
+        "context_tokens": { "type": "integer", "minimum": 1 },
+        "receipts": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "helpers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HelperEntry" }
+        },
+        "turn": { "type": "object" },
+        "turn2": { "type": "object" },
+        "supervised": { "type": "boolean" },
+        "undelivered": { "type": "object" },
+        "counts": { "$ref": "#/$defs/PmCounts" },
+        "lost": { "type": "object" }
+      }
+    },
+    "TaskDepItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "state", "status", "reason"],
+      "properties": {
+        "id": { "type": "string" },
+        "number": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "state": { "type": "string" },
+        "status": { "type": "string" },
+        "reason": { "type": "string" }
+      }
+    },
+    "TaskStep": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "text": { "type": "string" },
+        "done": { "type": "boolean" },
+        "status": { "type": "string" }
+      }
+    },
+    "TaskEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "project",
+        "status",
+        "owner",
+        "pane",
+        "agent",
+        "branch",
+        "updated",
+        "parent",
+        "pm",
+        "latest",
+        "cleanup",
+        "offline",
+        "engine",
+        "worker"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "project": { "type": "string" },
+        "status": { "type": "string" },
+        "owner": { "type": "string" },
+        "pane": { "type": "string" },
+        "agent": { "type": "string" },
+        "branch": { "type": "string" },
+        "updated": { "type": "string" },
+        "archived_at": { "type": ["string", "null"] },
+        "parent": { "type": "string" },
+        "number": { "type": "integer", "minimum": 1 },
+        "project_slug": { "type": "string" },
+        "folder_alias": { "type": "string" },
+        "brief": { "type": "string" },
+        "paused_from": { "type": "string" },
+        "answered": { "type": "boolean" },
+        "asked_at": { "type": "string" },
+        "review_of": { "type": "string" },
+        "escalations": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "rounds": { "type": "integer", "minimum": 0 },
+        "helpers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HelperEntry" }
+        },
+        "context_tokens": { "type": "integer", "minimum": 1 },
+        "closed": { "type": "object" },
+        "plan": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TaskStep" }
+        },
+        "subplan": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TaskStep" }
+        },
+        "no_review": { "type": "boolean" },
+        "landed": { "type": "object" },
+        "commit": { "type": "string" },
+        "ready": { "type": "boolean" },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "deps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TaskDepItem" }
+        },
+        "waiting_on": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "deps_broken": { "type": "boolean" },
+        "pm": { "type": "string" },
+        "latest": { "type": "string" },
+        "cleanup": { "type": "boolean" },
+        "offline": { "type": "boolean" },
+        "engine": { "$ref": "#/$defs/EngineMark" },
+        "worker": { "type": "string" }
+      }
+    },
+    "AgentEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "status", "title"],
+      "properties": {
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "status": { "type": "string" },
+        "title": { "type": "string" }
+      }
+    },
+    "WireEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "at", "by", "task", "pm", "kind", "status", "text"],
+      "properties": {
+        "key": { "type": "string" },
+        "at": { "type": "string" },
+        "at_ms": { "type": "integer", "minimum": 0 },
+        "by": { "type": "string" },
+        "task": { "type": "string" },
+        "pm": { "type": "string" },
+        "kind": { "type": "string" },
+        "status": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "RetiredPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "project", "status", "parent", "updated", "pm", "retired"],
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "project": { "type": "string" },
+        "status": { "type": "string" },
+        "parent": { "type": "string" },
+        "updated": { "type": "string" },
+        "number": { "type": "integer", "minimum": 1 },
+        "pm": { "type": "string" },
+        "archived_at": { "type": "string" },
+        "retired": { "type": "boolean" }
+      }
+    },
+    "QuickSessionEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "title_source",
+        "status",
+        "profile",
+        "kind",
+        "model",
+        "effort",
+        "terminal",
+        "pane",
+        "cwd",
+        "turn_count",
+        "scratch_files_count",
+        "created_at",
+        "updated_at",
+        "last_active_ms",
+        "archived_at",
+        "promoted_to"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "title_source": { "type": "string" },
+        "status": { "type": "string", "enum": ["working", "blocked", "idle", "archived"] },
+        "profile": { "type": "string" },
+        "kind": { "type": "string" },
+        "model": { "type": "string" },
+        "effort": { "type": "string" },
+        "machine": { "type": "string" },
+        "terminal": { "type": "string" },
+        "pane": { "type": "string" },
+        "cwd": { "type": "string" },
+        "turn_count": { "type": "integer", "minimum": 0 },
+        "scratch_files_count": { "type": "integer", "minimum": 0 },
+        "context_tokens": { "type": "integer", "minimum": 1 },
+        "question": { "type": ["object", "null"] },
+        "agent_session": { "type": ["object", "null"] },
+        "hibernated_at": { "type": "string" },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" },
+        "last_active_ms": { "type": "integer", "minimum": 0 },
+        "archived_at": { "type": ["string", "null"] },
+        "promoted_to": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

@@ -1,0 +1,49 @@
+# pmlib Cross-Language Contracts (Layer 0)
+
+`mods/pm-dash/skill/scripts/pmlib/contracts/` is the single source of truth for cross-language data boundaries shared across `dudu` (Herdr GPUI mods), `pmlib` (standalone Python mirror), and `dudu-app` (TypeScript + Rust `dudu-daemon`).
+
+## Contracts
+
+| Contract | Producer | Schema | Golden Fixture | Current `contract_version` |
+|---|---|---|---|---|
+| `state` (`pm.py state` / `dash_state`) | `pmlib.views.state` | `state.schema.json` | `fixtures/state.fixture.json` | `1` |
+| `tokens` (`pm.py tokens --json` / `token_analytics`) | `pmlib.views.tokens` | `tokens.schema.json` | `fixtures/tokens.fixture.json` | `1` |
+| `remote-states` (`<ledger_home>/cache/remote-states.json`) | `mods/pm-nav` (`WRITE_REMOTE_CACHE`) | `remote-states.schema.json` | `fixtures/remote-states.fixture.json` | `1` |
+
+## Versioning Policy
+
+- `contract_version` is a positive integer starting at `1`.
+- Only breaking schema changes (removing/renaming required fields, changing field types such as `pm.worktrees` remaining a `string`, or changing metric semantics) increment `contract_version`.
+- Additive optional fields may be introduced without bumping `contract_version`, provided the schema and golden fixtures are updated in the same commit.
+
+## Token `Saved` (`cache_savings_usd`) Formula
+
+`cache_savings_usd` measures **net** prompt-cache savings vs uncached input list rates:
+
+```text
+read_discount   = cache_read_tokens * max(0.0, rates["input"] - rates["cache_read"])
+write_surcharge = cache_write_5m_tokens * max(0.0, rates["cache_write_5m"] - rates["input"])
+                + cache_write_1h_tokens * max(0.0, rates["cache_write_1h"] - rates["input"])
+raw_savings_usd = (read_discount - write_surcharge) / 1_000_000.0
+```
+
+At every rollup boundary (`kpi`, `pm`, `pm.by_agent`, `by_model`, `by_task`, `by_agent`), negative sums are clamped to `0.0`:
+
+```text
+cache_savings_usd = round(max(0.0, total_raw_savings_usd), 4)
+```
+
+## `remote-states.json` Single-Writer & Concurrency Protocol
+
+1. **Single canonical writer**: In `dudu`, `mods/pm-nav` (`WRITE_REMOTE_CACHE`) is the only component permitted to write `<ledger_home>/cache/remote-states.json`. All other mods (`pm-list`, `pm-dash`) are read-only consumers. (`dudu-app` / `dudu-daemon` must either invoke `pmlib` or write its own separate cache file rather than racing on `remote-states.json`.)
+2. **Envelope**: `{"contract_version": 1, "at": <epoch_ms>, "states": {<machine>: <state_payload>}}`. Readers tolerate legacy `{at, states}` envelopes (and `pm-list` tolerates bare `{machine: state}` maps) during transition, and return `null` on unreadable/corrupt payloads so callers retain the last good snapshot.
+3. **Read-failure retention**: When a connected machine's poll fails or returns invalid JSON, `pm-nav` retains its previous snapshot in `remoteStates` rather than dropping it. Only machines no longer in `connected` state are deleted.
+4. **Locking & atomic replacement**: `WRITE_REMOTE_CACHE` acquires an exclusive advisory lock on `<cache_dir>/.remote-states.lock` (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows; lock file is never unlinked), rejects stale writes where `existing.at > at` (unless `existing.at > now_ms + 60_000`, allowing recovery after a system clock rollback), skips unchanged `states` rewrites, writes to a sibling temporary file with `flush()` + `os.fsync()`, and atomically replaces `remote-states.json` via `os.replace()` (with Windows sharing-violation retry).
+
+## Regenerating Golden Fixtures
+
+Golden fixtures are sanitized (`PM_HOME=/workspace/...`, UTC timestamps, no private paths or hostnames) and verified in `tests/test_contracts.py`. When an intentional schema/output change is made, regenerate them with:
+
+```bash
+PM_UPDATE_GOLDEN=1 python3 -m unittest mods/pm-dash/skill/scripts/tests/test_contracts.py
+```

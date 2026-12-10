@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pmlib"
+version = "0.1.0"
+description = "Zero-dependency PM task ledger, coding-agent coordinator, JSON-RPC server, and skill installer"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+pm = "pmlib.cli:main"
+pm-setup = "pmlib.installer:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["pm", "pm_store", "pm_project", "pm_sessions", "pm_events"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["pmlib*"]
+
+[tool.setuptools.package-data]
+pmlib = [
+    "contracts/*.json",
+    "contracts/*.md",
+    "contracts/fixtures/*.json",
+    "skill_data/SKILL.md",
+    "skill_data/assets/*",
+    "skill_data/references/*",
+    "skill_data/scripts/*",
+]

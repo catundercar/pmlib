@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dudu.local/contracts/remote-states.schema.json",
+  "title": "<ledger_home>/cache/remote-states.json contract",
+  "description": "Cross-language contract for remote-states.json. Canonical single writer: mods/pm-nav via WRITE_REMOTE_CACHE (exclusive .remote-states.lock + fsync + atomic replace).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "at", "states"],
+  "properties": {
+    "contract_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Contract schema version for remote-states.json."
+    },
+    "at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Epoch milliseconds when states were last updated. Monotonic: stale writers with at < existing.at must not overwrite unless existing.at is >60s in the future (clock rollback recovery)."
+    },
+    "states": {
+      "type": "object",
+      "description": "Map of connected remote machine name to its last good PmStatePayload snapshot. Transient poll failures retain the previous snapshot; disconnected machines are removed.",
+      "additionalProperties": {
+        "$ref": "./state.schema.json"
+      }
+    },
+    "failed": {
+      "type": "array",
+      "description": "Optional list of connected machine names whose latest poll failed while their prior snapshot in states was retained.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

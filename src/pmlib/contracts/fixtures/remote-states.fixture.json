@@ -1,0 +1,596 @@
+{
+  "contract_version": 1,
+  "at": 1795867200000,
+  "states": {
+    "dev-box": {
+      "contract_version": 1,
+      "source_sha": "0000000000000000000000000000000000000000000000000000000000000000",
+      "build_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "capabilities": [
+        "advisor",
+        "task_archive"
+      ],
+      "now": "2026-11-28 12:00:00",
+      "server_now_ms": 1795867200000,
+      "server_tz": "+00:00",
+      "task_archive": {
+        "auto_days": 7,
+        "source": "default"
+      },
+      "advisor": {
+        "profile": "deep",
+        "max_calls": 2
+      },
+      "profiles": [
+        {
+          "name": "light",
+          "kind": "claude",
+          "model": "sonnet",
+          "effort": "medium"
+        },
+        {
+          "name": "standard",
+          "kind": "claude",
+          "model": "opus",
+          "effort": ""
+        },
+        {
+          "name": "hard",
+          "kind": "claude",
+          "model": "opus",
+          "effort": "xhigh"
+        },
+        {
+          "name": "deep",
+          "kind": "claude",
+          "model": "fable",
+          "effort": "high"
+        }
+      ],
+      "pms": [
+        {
+          "name": "pm-alpha",
+          "project": "alpha",
+          "display_name": "Alpha App",
+          "slug": "alpha",
+          "space_id": "sp-alpha-01",
+          "space_name": "Alpha App",
+          "repo": "/workspace/repos/alpha",
+          "folders": [
+            {
+              "path": "/workspace/repos/alpha",
+              "alias": "alpha",
+              "git": true,
+              "default_branch": "main"
+            },
+            {
+              "path": "/workspace/repos/alpha-docs",
+              "alias": "docs",
+              "git": false
+            }
+          ],
+          "pane": "hc:t1",
+          "runtime": "hc",
+          "repo_ok": true,
+          "status": "offline",
+          "title": "",
+          "agent": "claude",
+          "archived": null,
+          "task_archive": {
+            "auto_days": 21,
+            "source": "project"
+          },
+          "advisor": {
+            "profile": "hard",
+            "max_calls": 3,
+            "source": "project",
+            "override": {
+              "profile": "hard",
+              "max_calls": 3
+            }
+          },
+          "compact_tokens": 200000,
+          "conversation": "/workspace/ledger/projects/alpha/conversation.jsonl",
+          "worktrees": "/workspace/worktrees/alpha",
+          "helpers": [
+            {
+              "name": "probe",
+              "terminal": "t11",
+              "pane": "hc:t11",
+              "parent": "t1",
+              "owner": "pm-alpha",
+              "status": "running",
+              "profile": "neon-medium",
+              "kind": "agy",
+              "model": "gemini-4-neon",
+              "effort": "medium",
+              "result": "",
+              "summary": "",
+              "prompt": "Inspect schema edges",
+              "started": "2026-11-28 11:50",
+              "ended": "",
+              "offline": false,
+              "live_state": "working",
+              "for_task": "alpha-1"
+            }
+          ],
+          "turn": {
+            "phase": "idle",
+            "health": "unknown",
+            "turn_seq": 0,
+            "bg_shells": 0,
+            "queued_count": 0
+          },
+          "turn2": {
+            "version": 2,
+            "supervised": false,
+            "beat_age_ms": null,
+            "journal_seq": 0,
+            "session": {
+              "runtime": "hc",
+              "machine": null,
+              "terminal": "t1",
+              "workspace": "",
+              "session_id": "",
+              "agent_kind": "claude",
+              "fg_pid": null,
+              "epoch": 1
+            },
+            "turn": {
+              "id": "",
+              "seq": 0,
+              "hc_turn": 0,
+              "phase": "idle",
+              "health": "unknown",
+              "health_reason": "supervisor_stale",
+              "cause": {
+                "kind": "",
+                "msg_ids": [],
+                "batch": null
+              },
+              "started_ms": 0,
+              "opened_ms": 0,
+              "phase_since_ms": 0,
+              "last_progress_ms": 0,
+              "suspect_since_ms": 0,
+              "evidence": {
+                "hc": {
+                  "state": "",
+                  "status_ms": 0,
+                  "obs_ms": 0,
+                  "turn": 0,
+                  "reported": null
+                },
+                "step": {
+                  "last_ms": 0,
+                  "count": 0,
+                  "ended": false,
+                  "last_kind": "",
+                  "last_error": ""
+                },
+                "pty": {
+                  "changed_ms": 0,
+                  "frozen_since_ms": 0,
+                  "digest": "",
+                  "hint": "",
+                  "dialog": ""
+                },
+                "proc": {
+                  "tool_pid": 0,
+                  "cmd": "",
+                  "since_ms": 0,
+                  "cpu_ms": 0,
+                  "cpu_changed_ms": 0
+                }
+              },
+              "activity": {
+                "kind": "",
+                "tool": "",
+                "summary": "",
+                "since_ms": 0,
+                "preamble": ""
+              },
+              "metrics": {
+                "generate_ms": 0,
+                "tool_ms": 0,
+                "other_ms": 0,
+                "last_phase": "idle",
+                "last_transition_ms": 0,
+                "longest_step_ms": 0,
+                "longest_step_kind": "",
+                "longest_step_summary": "",
+                "action_ms": {}
+              },
+              "budget": {
+                "soft_ms": 45000,
+                "hard_ms": 120000,
+                "over": false
+              },
+              "hook_confirmed": false,
+              "pending_interrupt_ms": 0,
+              "interrupt_outcome": "",
+              "provisional": false,
+              "w3_attempts": 0
+            },
+            "last_turn": null,
+            "incident": null,
+            "bg_shells": {
+              "count": 0,
+              "commands": []
+            },
+            "queued_count": 0,
+            "inbox": [],
+            "undelivered": null,
+            "server_now_ms": 1795867200000
+          },
+          "supervised": false,
+          "archived_tasks": [
+            {
+              "id": "alpha-0",
+              "title": "Bootstrap schema folder",
+              "status": "done",
+              "archived_at": "2026-11-27 09:01",
+              "number": 4
+            }
+          ],
+          "archived_count": 1,
+          "counts": {
+            "working": 1,
+            "waiting": 1,
+            "review": 0,
+            "proposed": 1,
+            "merged_today": 0
+          }
+        },
+        {
+          "name": "pm-notes",
+          "project": "notes",
+          "display_name": "Notes",
+          "slug": "notes",
+          "space_id": "sp-notes-02",
+          "space_name": "Notes",
+          "repo": "",
+          "folders": [],
+          "pane": "hc:t2",
+          "runtime": "hc",
+          "repo_ok": true,
+          "status": "offline",
+          "title": "",
+          "agent": "agy",
+          "archived": null,
+          "task_archive": {
+            "auto_days": 7,
+            "source": "default"
+          },
+          "advisor": {
+            "profile": "deep",
+            "max_calls": 2,
+            "source": "global",
+            "override": null
+          },
+          "compact_tokens": 200000,
+          "conversation": "/workspace/ledger/projects/notes/conversation.jsonl",
+          "worktrees": "",
+          "turn": {
+            "phase": "idle",
+            "health": "unknown",
+            "turn_seq": 0,
+            "bg_shells": 0,
+            "queued_count": 0
+          },
+          "turn2": {
+            "version": 2,
+            "supervised": false,
+            "beat_age_ms": null,
+            "journal_seq": 0,
+            "session": {
+              "runtime": "hc",
+              "machine": null,
+              "terminal": "t2",
+              "workspace": "",
+              "session_id": "",
+              "agent_kind": "agy",
+              "fg_pid": null,
+              "epoch": 1
+            },
+            "turn": {
+              "id": "",
+              "seq": 0,
+              "hc_turn": 0,
+              "phase": "idle",
+              "health": "unknown",
+              "health_reason": "supervisor_stale",
+              "cause": {
+                "kind": "",
+                "msg_ids": [],
+                "batch": null
+              },
+              "started_ms": 0,
+              "opened_ms": 0,
+              "phase_since_ms": 0,
+              "last_progress_ms": 0,
+              "suspect_since_ms": 0,
+              "evidence": {
+                "hc": {
+                  "state": "",
+                  "status_ms": 0,
+                  "obs_ms": 0,
+                  "turn": 0,
+                  "reported": null
+                },
+                "step": {
+                  "last_ms": 0,
+                  "count": 0,
+                  "ended": false,
+                  "last_kind": "",
+                  "last_error": ""
+                },
+                "pty": {
+                  "changed_ms": 0,
+                  "frozen_since_ms": 0,
+                  "digest": "",
+                  "hint": "",
+                  "dialog": ""
+                },
+                "proc": {
+                  "tool_pid": 0,
+                  "cmd": "",
+                  "since_ms": 0,
+                  "cpu_ms": 0,
+                  "cpu_changed_ms": 0
+                }
+              },
+              "activity": {
+                "kind": "",
+                "tool": "",
+                "summary": "",
+                "since_ms": 0,
+                "preamble": ""
+              },
+              "metrics": {
+                "generate_ms": 0,
+                "tool_ms": 0,
+                "other_ms": 0,
+                "last_phase": "idle",
+                "last_transition_ms": 0,
+                "longest_step_ms": 0,
+                "longest_step_kind": "",
+                "longest_step_summary": "",
+                "action_ms": {}
+              },
+              "budget": {
+                "soft_ms": 45000,
+                "hard_ms": 120000,
+                "over": false
+              },
+              "hook_confirmed": false,
+              "pending_interrupt_ms": 0,
+              "interrupt_outcome": "",
+              "provisional": false,
+              "w3_attempts": 0
+            },
+            "last_turn": null,
+            "incident": null,
+            "bg_shells": {
+              "count": 0,
+              "commands": []
+            },
+            "queued_count": 0,
+            "inbox": [],
+            "undelivered": null,
+            "server_now_ms": 1795867200000
+          },
+          "supervised": false,
+          "archived_count": 0,
+          "counts": {
+            "working": 0,
+            "waiting": 0,
+            "review": 0,
+            "proposed": 0,
+            "merged_today": 0
+          }
+        }
+      ],
+      "tasks": [
+        {
+          "id": "alpha-0",
+          "title": "Bootstrap schema folder",
+          "project": "alpha",
+          "status": "done",
+          "owner": "pm-alpha",
+          "pane": "",
+          "agent": "",
+          "branch": "",
+          "updated": "2026-11-28 10:30",
+          "parent": "",
+          "number": 4,
+          "project_slug": "alpha",
+          "archived_at": "2026-11-27 09:01",
+          "commit": "abc1234",
+          "pm": "pm-alpha",
+          "latest": "done status=done",
+          "cleanup": false,
+          "offline": false,
+          "engine": {
+            "profile": "neon-medium",
+            "kind": "agy",
+            "model": "gemini-4-neon",
+            "effort": "medium"
+          },
+          "worker": ""
+        },
+        {
+          "id": "alpha-1",
+          "title": "Define cross-language contracts",
+          "project": "alpha",
+          "status": "in_progress",
+          "owner": "pm-alpha",
+          "pane": "hc:t10",
+          "agent": "agy",
+          "branch": "dev/p1-contracts",
+          "updated": "2026-11-28 11:55",
+          "parent": "",
+          "number": 1,
+          "project_slug": "alpha",
+          "folder_alias": "alpha",
+          "plan": [
+            {
+              "title": "Author JSON schemas",
+              "status": "done"
+            },
+            {
+              "title": "Generate fixtures",
+              "status": "in_progress"
+            }
+          ],
+          "pm": "pm-alpha",
+          "latest": "dispatched status=in_progress",
+          "cleanup": false,
+          "offline": false,
+          "engine": {
+            "profile": "neon",
+            "kind": "agy",
+            "model": "gemini-4-neon",
+            "effort": "high"
+          },
+          "worker": ""
+        },
+        {
+          "id": "alpha-2",
+          "title": "Wire consumers to fixtures",
+          "project": "alpha",
+          "status": "proposed",
+          "owner": "pm-alpha",
+          "pane": "",
+          "agent": "",
+          "branch": "",
+          "updated": "2026-11-28 11:56",
+          "parent": "",
+          "number": 2,
+          "project_slug": "alpha",
+          "ready": false,
+          "depends_on": [
+            "alpha-1"
+          ],
+          "deps": [
+            {
+              "id": "alpha-1",
+              "title": "Define cross-language contracts",
+              "state": "waiting",
+              "status": "in_progress",
+              "reason": "in_progress",
+              "number": 1
+            }
+          ],
+          "waiting_on": [
+            "alpha-1"
+          ],
+          "pm": "pm-alpha",
+          "latest": "",
+          "cleanup": false,
+          "offline": false,
+          "engine": {},
+          "worker": ""
+        },
+        {
+          "id": "alpha-3",
+          "title": "Confirm rollout flag",
+          "project": "alpha",
+          "status": "blocked",
+          "owner": "pm-alpha",
+          "pane": "hc:t1",
+          "agent": "",
+          "branch": "",
+          "updated": "2026-11-28 11:57",
+          "parent": "",
+          "number": 3,
+          "project_slug": "alpha",
+          "asked_at": "2026-11-28 11:57",
+          "pm": "pm-alpha",
+          "latest": "need confirmation status=blocked",
+          "cleanup": false,
+          "offline": false,
+          "engine": {},
+          "worker": ""
+        }
+      ],
+      "quick_sessions": [
+        {
+          "id": "q-20261128-a1b2",
+          "title": "Inspect overlay2 disk usage",
+          "title_source": "auto",
+          "status": "idle",
+          "profile": "standard",
+          "kind": "claude",
+          "model": "opus",
+          "effort": "",
+          "terminal": "t20",
+          "pane": "hc:t20",
+          "cwd": "/workspace/ledger/quick/q-20261128-a1b2/work",
+          "turn_count": 1,
+          "scratch_files_count": 1,
+          "created_at": "2026-11-28 11:45:00",
+          "updated_at": "2026-11-28 11:46:00",
+          "last_active_ms": 1795867140000,
+          "archived_at": null,
+          "promoted_to": null
+        }
+      ],
+      "ready_tasks": [],
+      "counts": {
+        "projects": 2,
+        "working": 1,
+        "waiting": 1,
+        "review": 0,
+        "proposed": 1,
+        "merged_today": 0,
+        "unclaimed_blocked": 0
+      },
+      "agents": {},
+      "events": [
+        {
+          "key": "alpha-0#0",
+          "at": "2026-11-28 10:30",
+          "by": "hc:t10",
+          "task": "alpha-0",
+          "pm": "pm-alpha",
+          "kind": "report",
+          "status": "done",
+          "text": "done status=done"
+        },
+        {
+          "key": "alpha-1#0",
+          "at": "2026-11-28 11:50",
+          "by": "hc:t1",
+          "task": "alpha-1",
+          "pm": "pm-alpha",
+          "kind": "dispatch",
+          "status": "in_progress",
+          "text": "dispatched status=in_progress"
+        },
+        {
+          "key": "alpha-3#0",
+          "at": "2026-11-28 11:57",
+          "by": "hc:t1",
+          "task": "alpha-3",
+          "pm": "pm-alpha",
+          "kind": "dispatch",
+          "status": "blocked",
+          "text": "need confirmation status=blocked"
+        }
+      ],
+      "lang": "en",
+      "home": "/workspace/ledger",
+      "retired_parts": [],
+      "task_numbers": {
+        "alpha-3": 3,
+        "alpha-2": 2,
+        "alpha-1": 1,
+        "alpha-0": 4
+      },
+      "ended_engines": {},
+      "compact_tokens": 200000,
+      "rotate_tokens": 200000
+    }
+  }
+}
