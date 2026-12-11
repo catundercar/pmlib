@@ -15258,6 +15258,19 @@
      "type": null
     },
     {
+     "action": "_StoreTrueAction",
+     "choices": null,
+     "const": true,
+     "default": false,
+     "dest": "wake",
+     "nargs": 0,
+     "options": [
+      "--wake"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
      "action": "_AppendAction",
      "choices": null,
      "const": null,
