@@ -553,6 +553,45 @@ class ProjectRegistry:
             return pm_record(repo)
         return self._pm_record_impl(repo)
 
+    def active_pm_record(self, repo: str | Path | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """`(active, archived)`: the live registration that owns repo by path, never an archived one, and the archived
+        registration that would have matched when no live one does (so a caller can refuse instead of filing work
+        into a project nobody watches)."""
+        rec = self.pm_record(repo)
+        if rec is None or not rec.get("archived"):
+            return rec, None
+        live = None
+        if not (isinstance(repo, str) and SLUG_RE.match(repo) and self.ctx.store.registration(repo) is not None):
+            root = self.project_root_for(repo or ".")
+            live = self._folder_match_registration(root, active_only=True) if root else None
+        return (live, None) if live is not None else (None, rec)
+
+    def recipient_gap(self, rec: Mapping[str, Any] | None) -> str:
+        """Why events filed under registration `rec` reach no PM: `unregistered`, `archived` or `no_pm` (no app
+        terminal or TUI session to deliver to); "" when a PM can receive them."""
+        if not isinstance(rec, Mapping):
+            return "unregistered"
+        if rec.get("archived"):
+            return "archived"
+        if rec.get("runtime") == "hc" and rec.get("terminal"):
+            return ""
+        pane = str(rec.get("pane") or "")
+        if rec.get("runtime") != "hc" and not pane.startswith("hc:") and (pane or rec.get("session")):
+            return ""  # a herdr TUI PM: its deliverer types into that pane
+        return "no_pm"
+
+    def no_recipient_warning(self, target: str, gap: str) -> str:
+        """The line that says events for `target` reach no PM, and why (`gap` from `recipient_gap`)."""
+        tr = self.ctx.config.tr
+        why = {
+            "unregistered": tr("no PM is registered for it", "它没有登记 PM"),
+            "archived": tr("its project is archived", "它所属的项目已归档"),
+        }.get(gap, tr("its PM has no live terminal to deliver to", "它的 PM 没有可投递的在线终端"))
+        return tr(
+            f"warning: nobody will receive events for {target}: {why}; reports there stay in the ledger only",
+            f"警告：{target} 的事件没有接收者：{why}；汇报只会留在台账里，不会送达任何 PM",
+        )
+
     def coordinator(self, repo: str | Path | None) -> Coordinator | None:
         rec = self.pm_record(repo)
         return Coordinator(rec) if isinstance(rec, dict) else None

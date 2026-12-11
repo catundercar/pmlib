@@ -289,6 +289,32 @@ class TransitionReactions(unittest.TestCase):
         self.b.terminal(WORKER_TERM, name="work", labels={"task": tid})
         return tid
 
+    # --- a report filed under a project nobody watches says so ---
+
+    def test_a_report_into_an_archived_project_warns_and_is_logged(self):
+        self.b.claim()
+        tid = self.worker_task()
+        regs = [p for p in (self.b.ledger / "pms").glob("*.json")]
+        self.assertEqual(len(regs), 1)
+        rec = json.loads(regs[0].read_text())
+        regs[0].write_text(json.dumps({**rec, "archived": "2026-01-01"}))
+        got = self.b.step(["update", tid, "--status", "review", "--note", "ready"], AS_WORKER)
+        self.assertEqual(got["exit"], 0, got["stderr"])
+        said = got["stdout"] + got["stderr"]
+        self.assertIn("nobody will receive events", said)
+        self.assertIn("archived", said)
+        log = (self.b.ledger / "turns.log").read_text(encoding="utf-8").splitlines()
+        lines = [json.loads(l.split(" undeliverable: ", 1)[1]) for l in log if " undeliverable: " in l]
+        self.assertEqual(lines, [{"project": PROJECT, "reason": "archived", "status": "review", "task": tid}])
+
+    def test_a_report_to_a_live_pm_says_nothing_more(self):
+        self.b.claim()
+        tid = self.worker_task()
+        got = self.b.step(["update", tid, "--status", "review", "--note", "ready"], AS_WORKER)
+        self.assertNotIn("nobody will receive events", got["stdout"] + got["stderr"])
+        log = self.b.ledger / "turns.log"
+        self.assertNotIn("undeliverable", log.read_text(encoding="utf-8") if log.exists() else "")
+
     # --- fast path 1: --step-done alone ---
 
     def test_fast_path_step_done(self):

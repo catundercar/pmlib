@@ -2936,6 +2936,19 @@
      "type": null
     },
     {
+     "action": "_StoreAction",
+     "choices": null,
+     "const": null,
+     "default": null,
+     "dest": "project",
+     "nargs": null,
+     "options": [
+      "--project"
+     ],
+     "required": false,
+     "type": null
+    },
+    {
      "action": "_AppendAction",
      "choices": null,
      "const": null,

@@ -56,7 +56,8 @@ from pmlib.workers import (  # noqa: E402
 from test_screen import AGY_STARTUP, CODEX_HOOK_REVIEW, CODEX_SUBDIRECTORY_TRUST  # noqa: E402
 from pmlib.workers.remote import RemotePrep, record_remote_worker  # noqa: E402
 from pmlib.workers.send import is_trusted_dir  # noqa: E402
-from pmlib.workers.service import Workers  # noqa: E402
+from pmlib.workers.service import DispatchRequest, Workers  # noqa: E402
+from pmlib.project.project import ProjectRegistry  # noqa: E402
 
 
 CLAUDE_TRUST = """ Accessing workspace:
@@ -2356,6 +2357,100 @@ class DeepPreapproval(unittest.TestCase):
         )
         self.assertEqual(task["status"], "in_progress")
         self.assertIn("deep.confirmed", task["log"][0]["text"])
+
+
+class DispatchProjectOwnership(unittest.TestCase):
+    """Which project a dispatch is filed under: the calling PM's, then --project, then the live owner of --repo;
+    never an archived project's, and a project nobody can receive events for is said out loud."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pm-owner-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.old_root = self.root / "iterations" / "old-release"
+        self.svc = str(init_empty_repo(self.old_root / "repos" / "svc"))
+        self.brief = self.root / "brief.md"
+        self.brief.write_text("brief")
+        self.register("old", repo=str(self.old_root), archived="2026-01-01", runtime="hc", terminal="t50",
+                      pane="hc:t50")
+        self.register("own", folders=[], runtime="hc", terminal="t1", pane="hc:t1")
+
+    def ctx(self, pane="hc:t1"):
+        return make_ctx(
+            self.root / "ctx", pane=pane, hc=FakeHc(clock=FakeClock()), tui=FakeTui(server_ok=False), config={},
+            git=GitRepo(worktree_home_fn=lambda _r: self.root / "wt" / "app"), clock=FakeClock(), out=StdOutput(),
+        )
+
+    def register(self, slug, **fields):
+        regs = self.ctx("").home.registrations
+        regs.mkdir(parents=True, exist_ok=True)
+        (regs / f"{slug}.json").write_text(json.dumps({"slug": slug, "name": f"pm-{slug}", "project": slug, **fields}))
+
+    def plan(self, *more, pane="hc:t1"):
+        a = cli.build_parser().parse_args([
+            "dispatch", "fix", "--repo", self.svc, "--branch", "dev/x", "--brief", str(self.brief), "--dry-run", *more,
+        ])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            dispatch_cmd.cmd_dispatch(a, ctx=self.ctx(pane))
+        return json.loads(out.getvalue()), err.getvalue()
+
+    def request(self, **more):
+        return DispatchRequest(title="fix", repo=self.svc, branch="dev/x", brief=str(self.brief), dry_run=True, **more)
+
+    def test_the_calling_pm_owns_the_task_and_repo_only_names_where_work_happens(self):
+        plan, err = self.plan()
+        self.assertEqual(plan["project_slug"], "own")
+        self.assertNotIn("folder", plan)  # svc is no folder of `own`: it is only where the work happens
+        self.assertEqual(err, "")
+
+    def test_a_repo_registered_to_another_live_project_still_goes_to_the_caller_with_a_note(self):
+        self.register("other", folders=[{"alias": "svc", "path": self.svc}], runtime="hc", terminal="t7",
+                      pane="hc:t7")
+        plan, err = self.plan()
+        self.assertEqual(plan["project_slug"], "own")
+        self.assertIn("registered to project other", err)
+        plan, _ = self.plan("--project", "other")
+        self.assertEqual(plan["project_slug"], "other")
+        plan, _ = self.plan(pane="")  # no PM calling: the live owner of the path
+        self.assertEqual(plan["project_slug"], "other")
+
+    def test_a_path_only_an_archived_project_owns_is_refused(self):
+        with self.assertRaises(Refused) as raised:
+            Workers(self.ctx("")).dispatch(self.request())
+        self.assertIn("archived project old", str(raised.exception))
+        with self.assertRaises(Refused) as raised:
+            Workers(self.ctx()).dispatch(self.request(project="old"))
+        self.assertIn("archived", str(raised.exception))
+        with self.assertRaises(Refused):
+            Workers(self.ctx()).dispatch(self.request(project="missing"))
+
+    def test_path_lookup_prefers_a_live_project_and_reports_an_archived_one(self):
+        projects = ProjectRegistry(self.ctx(""))
+        live, archived = projects.active_pm_record(self.svc)
+        self.assertIsNone(live)
+        self.assertEqual(archived["slug"], "old")
+        self.register("new", folders=[{"alias": "repos", "path": str(self.old_root / "repos")}])
+        live, archived = projects.active_pm_record(self.svc)
+        self.assertEqual((live["slug"], archived), ("new", None))
+
+    def test_a_project_without_a_pm_terminal_is_warned_about(self):
+        self.register("quiet", folders=[], runtime="hc")
+        out, err = io.StringIO(), io.StringIO()
+        req = DispatchRequest(title="fix", repo=self.svc, branch="dev/q", brief=str(self.brief), profile="deep",
+                              project="quiet")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            res = Workers(self.ctx()).dispatch(req)
+        said = "\n".join(res.stderr_lines)
+        self.assertIn("nobody will receive events for quiet", said)
+        task = Ledger(self.ctx()).load(res.task_id)
+        self.assertEqual((task["project_slug"], task["repo"]), ("quiet", self.svc))
+        projects = ProjectRegistry(self.ctx())
+        self.assertEqual(projects.recipient_gap(None), "unregistered")
+        self.assertEqual(projects.recipient_gap({"archived": "x", "runtime": "hc", "terminal": "t1"}), "archived")
+        self.assertEqual(projects.recipient_gap({"runtime": "hc"}), "no_pm")
+        self.assertEqual(projects.recipient_gap({"runtime": "hc", "terminal": "t1"}), "")
+        self.assertEqual(projects.recipient_gap({"pane": "%3", "session": "s"}), "")
 
 
 class ThinDispatchAskTests(unittest.TestCase):

@@ -200,6 +200,7 @@ class DispatchRequest:
     on: str | None = None           # a machine added to hc: the worker runs there (`<machine>/t7`, phase 6a)
     remote_repo: str | None = None  # with `on`: the project's clone there (default config.json machines.<m>.repos)
     repo_entry: list[str] | None = None
+    project: str | None = None      # the project to file the task under (default: the calling PM's, else --repo's)
 
 
 @dataclass(frozen=True)
@@ -612,23 +613,60 @@ class Workers:
         return plan
 
     def _registration_for_dispatch(
-        self, req_repo: str, given: dict[str, Any] | None
-    ) -> dict[str, Any] | None:
+        self, req_repo: str, given: dict[str, Any] | None, project: str | None = None,
+        notes: list[str] | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """`(registration, by_caller)`: the project a dispatch is filed under. In order: the task's own project, an
+        explicit `--project`, the calling PM's project (then `--repo` names only the working repository), and last the
+        live project owning `--repo` by path. A path owned only by an archived project is refused: nothing would
+        ever read what is filed there."""
+        tr = self.ctx.config.tr
         if given and given.get("project_slug"):
             rec = self.ctx.store.registration(str(given["project_slug"]))
             if rec is not None:
-                return rec
-        rec = self._projects.pm_record(req_repo)
+                return rec, False
+        if project:
+            pslug = self._projects.resolve_project_slug(project)
+            rec = self.ctx.store.registration(pslug) if pslug else None
+            if rec is None:
+                raise Refused(tr(f"no project {project} is registered", f"没有登记名为 {project} 的项目"))
+            if rec.get("archived"):
+                raise Refused(tr(
+                    f"project {pslug} is archived; restore it first or file the task under a live project",
+                    f"项目 {pslug} 已归档；请先恢复，或改派到在用的项目",
+                ))
+            return rec, True
+        owner = self._caller.own_pm_record() if self.ctx.pane else None
+        if owner is not None and not owner.get("archived"):
+            explicit = bool(req_repo and str(req_repo).strip() not in ("", "."))
+            path_rec = self._projects.active_pm_record(req_repo)[0] if explicit else None
+            oslug = registration_slug(owner)
+            if path_rec is not None and registration_slug(path_rec) != oslug and notes is not None:
+                notes.append(tr(
+                    f"note: {req_repo} is registered to project {registration_slug(path_rec)}; filing the task under "
+                    f"this PM's project {oslug} (pass --project to choose)",
+                    f"提示：{req_repo} 登记在项目 {registration_slug(path_rec)} 下；任务仍归属当前 PM 的项目 {oslug}"
+                    f"（如需改派请显式传 --project）",
+                ))
+            return owner, True
+        rec, archived = self._projects.active_pm_record(req_repo)
+        if archived is not None:
+            aslug = registration_slug(archived)
+            raise Refused(tr(
+                f"{req_repo} belongs to archived project {aslug}: nobody would receive its events; pass --project, "
+                f"or restore {aslug} first",
+                f"{req_repo} 属于已归档项目 {aslug}：派到那里的事件没有任何 PM 接收；请显式传 --project，或先恢复 {aslug}",
+            ))
         if rec is not None:
-            return rec
+            return rec, False
         try:
             p = Path(req_repo).expanduser().resolve()
             pdir = self.ctx.home.projects.resolve()
         except OSError:
-            return None
+            return None, False
         if p.parent == pdir and valid_slug(p.name):
-            return self.ctx.store.registration(p.name)
-        return None
+            return self.ctx.store.registration(p.name), False
+        return None, False
 
     def _diff_cwd_grant(self, req, reg):
         if not (req.here and req.path and reg):
@@ -643,11 +681,16 @@ class Workers:
         return dispatch_grant(path, "cwd")
 
     def _resolve_dispatch_target(
-        self, req: DispatchRequest, given: dict[str, Any] | None = None
+        self, req: DispatchRequest, given: dict[str, Any] | None = None, notes: list[str] | None = None,
     ) -> tuple[str, str, str, str, str, list[dict[str, Any]], dict[str, Any] | None]:
         """Resolve `(repo, target_cwd, project_slug, project_name, folder_alias, sibling_folders, proj_rec)`."""
         tr = self.ctx.config.tr
-        proj_rec = self._registration_for_dispatch(req.repo, given)
+        proj_rec, by_caller = self._registration_for_dispatch(req.repo, given, req.project, notes)
+        explicit_repo_path = bool(
+            req.repo
+            and str(req.repo).strip() not in ("", ".")
+            and not (valid_slug(str(req.repo)) and not Path(str(req.repo)).expanduser().exists())
+        )
         if proj_rec is not None and isinstance(proj_rec.get("folders"), list):
             pslug = registration_slug(proj_rec)
             proj_name = str(proj_rec.get("project") or pslug)
@@ -711,11 +754,6 @@ class Workers:
                 siblings = [f for f in folders if f["alias"] != falias]
                 return repo, target_cwd, pslug, proj_name, falias, siblings, proj_rec
 
-            explicit_repo_path = bool(
-                req.repo
-                and str(req.repo).strip() not in ("", ".")
-                and not (valid_slug(str(req.repo)) and not Path(str(req.repo)).expanduser().exists())
-            )
             if explicit_repo_path:
                 req_res = ""
                 with contextlib.suppress(OSError):
@@ -745,6 +783,14 @@ class Workers:
                     falias = str(selected["alias"])
                     siblings = [f for f in folders if f["alias"] != falias]
                     return repo, target_cwd, pslug, proj_name, falias, siblings, proj_rec
+                if by_caller:
+                    # The caller's (or the named) project owns the task; --repo only says where the work happens.
+                    repo = self.ctx.git.project_root(req.repo) if req.here else self.ctx.git.main_root(req.repo)
+                    if not repo:
+                        raise Refused(
+                            f"{req.repo} is not a directory" if req.here else f"{req.repo} is not in a git repository"
+                        )
+                    return repo, repo, pslug, proj_name, "", list(folders), proj_rec
 
             if req.here:
                 if len(folders) == 0:
@@ -1566,8 +1612,13 @@ class Workers:
                     + ("（审查线程）" if given.get("review_of") else "") + "：dispatch 只接手未关闭的任务",
                 ))
         repo, target_cwd, pslug, proj_name, folder_alias, sibling_folders, proj_rec = self._resolve_dispatch_target(
-            req, given
+            req, given, stderr_lines
         )
+        if not req.dry_run and not operation_id:
+            # An unregistered repository is the no-PM mode: nobody is expected to listen there.
+            gap = self._projects.recipient_gap(proj_rec) if proj_rec is not None else ""
+            if gap:
+                stderr_lines.append(self._projects.no_recipient_warning(pslug or repo or target_cwd, gap))
         if req.repo_entry:
             if req.on:
                 raise Refused("node_collection_unsupported")

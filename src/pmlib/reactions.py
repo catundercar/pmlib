@@ -22,6 +22,7 @@ Reaction rows, in order:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any, Callable
 
 from .project.task_repos import merge_entries, registrations
@@ -270,12 +271,41 @@ def _reviewer_alive(ctx: Context, tid: str) -> bool:
     return isinstance(rev, dict) and rev.get("status") == "in_progress" and bool(live_worker_for(ctx, rev))
 
 
+def warn_no_recipient(ctx: Context, tr: Transition, say: Say = _quiet) -> None:
+    """A dispatched task's own report that no PM will ever receive (its project is archived, unregistered, or has no
+    live PM terminal) is said to the reporter and written to the turn log as `undeliverable:`, instead of vanishing
+    into a project nobody watches. The PM's own updates and replays of an applied report say nothing. Never raises."""
+    task = tr.after
+    if tr.already_applied or not task.get("dispatched"):
+        return
+    try:
+        caller = ctx.caller if ctx.caller is not None else Caller(ctx)
+        if caller.is_pm_caller(task):
+            return
+        projects = ProjectRegistry(ctx)
+        slug = ctx.store.task_project_slug(task)
+        rec = ctx.store.registration(slug) if slug else projects.pm_record(task.get("repo"))
+        # No registration at all is the no-PM mode: nobody is expected to listen there.
+        gap = projects.recipient_gap(rec) if rec is not None else ""
+        if not gap:
+            return
+        say(projects.no_recipient_warning(slug or str(task.get("repo") or ""), gap))
+        line = {"task": task.get("id"), "project": slug or "", "reason": gap, "status": task.get("status")}
+        ctx.home.root.mkdir(parents=True, exist_ok=True)
+        with open(ctx.home.turn_log, "a", encoding="utf-8") as f:
+            f.write(f"{ctx.clock.now()} [{ctx.pane or '-'}] undeliverable: "
+                    f"{json.dumps(line, ensure_ascii=False, sort_keys=True)}\n")
+    except (OSError, TypeError, ValueError, PmError):
+        pass
+
+
 def after(ctx: Context, tr: Transition, say: Say = _quiet) -> None:
     """Rows 2-9b, in order (see the module docstring)."""
     task, changes, req = tr.after, tr.changes, tr.request
     tid = task["id"]
     workers = Workers(ctx)
     tt = ctx.config.tr
+    warn_no_recipient(ctx, tr, say)
     if task["status"] in RESEARCH_COLLECT_STATUSES and (tr.status_changed or req.note or req.commit):
         collected = workers.collect_research(task)
         if collected:
