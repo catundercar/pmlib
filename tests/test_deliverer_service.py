@@ -273,10 +273,10 @@ class StallAndDepsWatcherTests(unittest.TestCase):
     def test_worker_stopped_logs_why_it_returned_without_output(self):
         task = {"id": "demo-fix", "title": "fix", "repo": self.repo, "project": "demo", "status": "in_progress",
                 "pane": "hc:t20", "dispatched": True}
-        # A herdr pane that is no hc terminal.
+        # A session that is no herdr-core terminal logs nothing: it would only crowd the turn log's tail.
         ctx = make_ctx(self.tmp.name, pane="w1:p1")
         self.assertIsNone(StallWatcher(ctx).worker_stopped({}))
-        self.assertEqual(self._stop_lines(ctx)[-1]["reason"], "no_hc_terminal")
+        self.assertEqual(self._stop_lines(ctx), [])
         ctx = make_ctx(self.tmp.name, pane="hc:t20", hc_terminal="t20")
         # Background tasks still running.
         self.assertIsNone(StallWatcher(ctx).worker_stopped({"background_tasks": [{"id": "b1"}]}))

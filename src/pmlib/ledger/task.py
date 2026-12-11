@@ -326,6 +326,20 @@ def hc_terminal_of(task: Any) -> str:
     return ep.hc_target if ep is not None else ""
 
 
+def reopens_on_send(task: Any) -> bool:
+    """A task in review that a PM's message to its worker (follow-up work: `update --send`, `send`) moves back to
+    in_progress: worked in a local herdr-core terminal, no review thread itself, and no auto-review in flight on
+    it. Whether that terminal is live is the caller's to check."""
+    raw = _raw_dict(task)
+    if raw is None or raw.get("status") != "review" or raw.get("review_of"):
+        return False
+    ar = raw.get("auto_review")
+    if isinstance(ar, dict) and ar.get("status") in ("starting", "running"):
+        return False
+    term = hc_terminal_of(raw)
+    return bool(term) and "/" not in term
+
+
 def created_at(task: Any) -> float:
     raw = _raw_dict(task)
     if raw is None:

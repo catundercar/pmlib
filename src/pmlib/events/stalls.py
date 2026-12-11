@@ -1095,8 +1095,10 @@ class StallWatcher:
 
     def _stop_outcome(self, outcome: str, reason: str, task: dict[str, Any] | None = None, **extra: Any) -> None:
         """One structured `worker-stop:` line in the turn log for every way the worker Stop hook ends, so a hook
-        that printed nothing can be told apart afterwards (skipped, and why; nudged; stall recorded). Never raises."""
-        if not self.ctx.pane:
+        that printed nothing can be told apart afterwards (skipped, and why; nudged; stall recorded). Never raises.
+        Only from a herdr-core terminal: every other session's Stop would crowd the tail of the log the deliverer
+        reads."""
+        if not self.ctx.pane or not self.ctx.hc_terminal:
             return
         rec = {"outcome": outcome, "reason": reason, "term": self.ctx.hc_terminal or "",
                **({"task": task.get("id"), "status": task.get("status")} if task else {}), **extra}
@@ -1110,11 +1112,10 @@ class StallWatcher:
 
     def worker_stopped(self, data: dict[str, Any]) -> dict[str, str] | None:
         """Stop hook of a session that is no PM. Returns a Claude Code Stop-hook JSON block payload when the
-        worker should be nudged to report before stopping, or None (never prints directly). Each outcome is
-        written to the turn log (`_stop_outcome`)."""
+        worker should be nudged to report before stopping, or None (never prints directly). Each outcome
+        in a herdr-core terminal is written to the turn log (`_stop_outcome`)."""
         if not self.ctx.hc_terminal:
-            self._stop_outcome("skip", "no_hc_terminal")
-            return None
+            return None  # not a worker terminal: nothing to log (see `_stop_outcome`)
         if data.get("background_tasks"):
             self._stop_outcome("skip", "background_tasks", background_tasks=len(data.get("background_tasks") or []))
             return None

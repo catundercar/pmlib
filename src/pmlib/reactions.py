@@ -38,7 +38,7 @@ from .ledger.family import Family, Rollup, parent_of
 from .ledger.ledger import Change, Ledger
 from .ledger.plan import plan_progress, sync_plan_for_status
 from .ledger.question import quick_answers
-from .ledger.task import ACTIVE, CLOSED, Task, hc_terminal_of
+from .ledger.task import ACTIVE, CLOSED, Task, hc_terminal_of, reopens_on_send
 from .ledger.transition import Transition, TransitionHooks, TransitionPlan, UpdateRequest, plan_input, record_applied_key, repo_binding
 from .memory.candidates import MemoryCandidates, candidate_names_of
 from .project.project import ProjectRegistry
@@ -238,15 +238,10 @@ class Updates:
         # Likewise a PM's --send of follow-up work to a task in review reopens it, while its local worker terminal
         # is live and no auto-review is running on it: otherwise a worker that finishes the follow-up and stops
         # without reporting leaves no stall and never wakes the PM.
-        ar = snapshot.get("auto_review") if isinstance(snapshot.get("auto_review"), dict) else {}
         info: dict[str, Any] = {}
-        if (req.send and req.status is None and snapshot.get("status") == "review"
-                and not snapshot.get("review_of") and ar.get("status") not in ("starting", "running")
-                and caller.is_pm_caller(snapshot)):
-            term = hc_terminal_of(snapshot)
-            if term and "/" not in term:
-                info = self.ctx.hc.get_raw(term) or {}
-                plan.auto_resume_review = info.get("state") == "live"
+        if req.send and req.status is None and reopens_on_send(snapshot) and caller.is_pm_caller(snapshot):
+            info = self.ctx.hc.get_raw(hc_terminal_of(snapshot)) or {}
+            plan.auto_resume_review = info.get("state") == "live"
         # The hc turn count is read outside the lock when the task goes (back) to in_progress.
         if (req.status == "in_progress" or plan.auto_resume_blocked or plan.auto_resume_review) and \
                 snapshot.get("status") != "in_progress":

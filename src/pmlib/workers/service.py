@@ -27,7 +27,7 @@ from ..ledger.ledger import Change, Ledger
 from ..ledger.plan import parse_plan_steps, step_anchor, sync_plan_for_status
 from ..ledger.question import QUESTION_FIELDS
 from ..home import project_slug
-from ..ledger.task import ACTIVE, ATTACHED, CLOSED, Task, hc_terminal_of
+from ..ledger.task import ACTIVE, ATTACHED, CLOSED, Task, hc_terminal_of, reopens_on_send
 from ..memory.layer import MemoryLayer, has_memory_block
 from ..messaging.address import Endpoint
 from ..messaging.envelope import P1_USER, P3_DIRECT
@@ -2118,8 +2118,12 @@ class Workers:
             raise Refused(self.ctx.config.tr(f"hc:{term} is not live ({why})", f"hc:{term} 未在运行（{why}）"))
         if principal and (info.get("labels") or {}).get("task") != task["id"]:
             raise Refused("worker_identity_unverified")
-        if (not as_user and task and task.get("status") == "blocked" and (principal or self._caller.is_pm_caller(task))
-                and self._caller.blocked_by_worker(task)):
+        # A PM's message to the worker of a worker-blocked task unblocks it; one to the worker of a task in review
+        # (follow-up work, as `update --send` does) reopens it, so stopping again without a report is a stall.
+        by_pm = bool(not as_user and task and (principal or self._caller.is_pm_caller(task)))
+        unblock = by_pm and task.get("status") == "blocked" and self._caller.blocked_by_worker(task)
+        reopen = by_pm and reopens_on_send(task)
+        if unblock or reopen:
             flat = " ".join(body.split())
             snippet = flat[:120] + ("…" if len(flat) > 120 else "")
             pre_turn = info.get("turn") or 0
@@ -2127,18 +2131,26 @@ class Workers:
             def _unblock_on_send(cur: Task | None, ch: Change) -> dict[str, Any]:
                 assert cur is not None
                 r = cur.raw
-                if r.get("status") != "blocked" or not self._caller.blocked_by_worker(r):
+                if unblock and (r.get("status") != "blocked" or not self._caller.blocked_by_worker(r)):
                     return r
+                if reopen and not reopens_on_send(r):
+                    return r
+                prev = r.get("status") or ""
                 r["status"] = "in_progress"
                 for f in (*QUESTION_FIELDS, "paused_from", "escalating", "adopting"):
                     r.pop(f, None)
-                sync_plan_for_status(r, "in_progress", prev_status="blocked")
+                sync_plan_for_status(r, "in_progress", prev_status=prev)
                 self._round_starts(r, term, turn=pre_turn)
-                label = self.ctx.config.tr("PM handled (sent to worker)", "PM 已处理（已发消息给 worker）")
+                if unblock:
+                    label = self.ctx.config.tr("PM handled (sent to worker)", "PM 已处理（已发消息给 worker）")
+                    extra = {"handled_by": "pm"}
+                else:
+                    label = self.ctx.config.tr("PM sent follow-up work", "PM 追派（已发消息给 worker）")
+                    extra = {}
                 ch.note_on(
                     r,
                     f"status=in_progress; {label}: {snippet}" if snippet else f"status=in_progress; {label}",
-                    handled_by="pm",
+                    **extra,
                 )
                 return r
 
