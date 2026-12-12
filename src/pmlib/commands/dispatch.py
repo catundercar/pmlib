@@ -28,6 +28,7 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
 def _request_from_args(a: Any) -> DispatchRequest:
     return DispatchRequest(
         repo_entry=getattr(a, "repo_entry", None),
+        project=getattr(a, "project", None),
         title=getattr(a, "title", None),
         repo=getattr(a, "repo", ".") or ".",
         folder=getattr(a, "folder", None),
@@ -159,6 +160,7 @@ def cmd_dispatch(a: Any, ctx: Any = None) -> Any:
 def register_dispatch_command(sub):
     add_args(sub.add_parser("dispatch"), [
         ("title", "task title", {"nargs": "?"}), ("--repo", {"default": "."}),
+        ("--project", "project to file the task under (default: the calling PM's, else the one owning --repo)"),
         ("--repo-entry", {"action": "append", "metavar": "JSON"}),
         ("--folder", "target folder alias or path"), ("--branch", "new branch"), ("--label", "worktree label"),
         ("--path", "worktree or --here path"), ("--brief", "brief file"), ("--ask", "thin dispatch intent"),
