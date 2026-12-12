@@ -265,6 +265,56 @@ class StallAndDepsWatcherTests(unittest.TestCase):
         self.assertIn("demo-fix", payload["reason"])
         self.assertEqual(ctx.out.stdout, "")
 
+    def _stop_lines(self, ctx):
+        path = ctx.home.turn_log
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        return [json.loads(x.split(" worker-stop: ", 1)[1]) for x in lines if " worker-stop: " in x]
+
+    def test_worker_stopped_logs_why_it_returned_without_output(self):
+        task = {"id": "demo-fix", "title": "fix", "repo": self.repo, "project": "demo", "status": "in_progress",
+                "pane": "hc:t20", "dispatched": True}
+        # A session that is no herdr-core terminal logs nothing: it would only crowd the turn log's tail.
+        ctx = make_ctx(self.tmp.name, pane="w1:p1")
+        self.assertIsNone(StallWatcher(ctx).worker_stopped({}))
+        self.assertEqual(self._stop_lines(ctx), [])
+        ctx = make_ctx(self.tmp.name, pane="hc:t20", hc_terminal="t20")
+        # Background tasks still running.
+        self.assertIsNone(StallWatcher(ctx).worker_stopped({"background_tasks": [{"id": "b1"}]}))
+        self.assertEqual(self._stop_lines(ctx)[-1],
+                         {"outcome": "skip", "reason": "background_tasks", "term": "t20", "background_tasks": 1})
+        # No in_progress task of this pane: the ones it has are listed with their status.
+        _write_task(ctx, {**task, "status": "review"})
+        self.assertIsNone(StallWatcher(ctx).worker_stopped({}))
+        self.assertEqual(self._stop_lines(ctx)[-1],
+                         {"outcome": "skip", "reason": "no_in_progress", "term": "t20",
+                          "tasks": {"demo-fix": "review"}})
+        # In progress, but no desktop-app PM for its project.
+        _write_task(ctx, task)
+        self.assertIsNone(StallWatcher(ctx).worker_stopped({}))
+        self.assertEqual(self._stop_lines(ctx)[-1]["reason"], "no_app_pm")
+        self.assertEqual(self._stop_lines(ctx)[-1]["task"], "demo-fix")
+        # Landing approved.
+        _register_hc_pm(ctx, self.repo, "t7")
+        _write_task(ctx, {**task, "land_approved": {"at": "2026-01-01 00:00"}})
+        self.assertIsNone(StallWatcher(ctx).worker_stopped({}))
+        self.assertEqual(self._stop_lines(ctx)[-1]["reason"], "land_approved")
+        # Neither a block nor a skip: the stall it records is logged too.
+        _write_task(ctx, task)
+        self.assertIsNone(StallWatcher(ctx).worker_stopped({"stop_hook_active": True}))
+        self.assertEqual(self._stop_lines(ctx)[-1]["outcome"], "stall")
+        self.assertEqual([e["type"] for e in Conversation(ctx, self.repo).events()][-1:], ["stall"])
+        self.assertEqual(ctx.out.stdout, "")
+
+    def test_worker_stopped_logs_the_block(self):
+        ctx = make_ctx(self.tmp.name, pane="hc:t20", hc_terminal="t20", env={"CLAUDE_CODE_SESSION_ID": "sess-1"})
+        _register_hc_pm(ctx, self.repo, "t7")
+        _write_task(ctx, {"id": "demo-fix", "title": "fix", "repo": self.repo, "project": "demo",
+                          "status": "in_progress", "pane": "hc:t20", "dispatched": True})
+        self.assertIsNotNone(StallWatcher(ctx).worker_stopped({}))
+        self.assertEqual(self._stop_lines(ctx)[-1],
+                         {"outcome": "block", "reason": "report_first", "term": "t20", "task": "demo-fix",
+                          "status": "in_progress"})
+
     def test_sweep_exited_records_stall_and_spawns_deliverer(self):
         procs = FakeProcs(make_ctx(self.tmp.name).home)
         hc = FakeHc(terminals={"t20": {"state": "exited"}})

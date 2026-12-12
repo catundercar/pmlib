@@ -422,6 +422,65 @@ class TransitionReactions(unittest.TestCase):
         self.assertEqual(got["stdout"].splitlines()[0], f"{tid}: in_progress")
         self.golden(got)
 
+    # --- a worker's milestone commit on an in_progress task wakes the PM; a PM's --send reopens a review task ---
+
+    def last_entry(self, tid):
+        conv = self.b.ledger / "projects" / PROJECT / "conversation.jsonl"
+        rows = [json.loads(x) for x in conv.read_text(encoding="utf-8").splitlines() if x.strip()]
+        return [e for e in rows if e.get("task") == tid][-1]
+
+    def test_milestone_commit_on_in_progress_wakes_the_pm(self):
+        self.b.claim()
+        tid = self.worker_task()
+        self.b.worktree()
+        sha = self.b.git("rev-parse", "--short", "feature")
+        got = self.b.step(["update", tid, "--commit", sha, "--note", "stage 1 done"], AS_WORKER)
+        self.assertEqual(got["exit"], 0, got["stderr"])
+        self.assertEqual(self.b.task(tid)["status"], "in_progress")
+        self.assertIs(self.last_entry(tid).get("wake"), True)
+        self.assertIn("deliver", [s[1] for s in got["spawns"]])
+
+    def test_note_on_in_progress_stays_quiet_unless_wake_is_asked(self):
+        self.b.claim()
+        tid = self.worker_task()
+        got = self.b.step(["update", tid, "--note", "still going"], AS_WORKER)
+        self.assertIs(self.last_entry(tid).get("wake"), False)
+        self.assertNotIn("deliver", [s[1] for s in got["spawns"]])
+        got = self.b.step(["update", tid, "--note", "need a look", "--wake"], AS_WORKER)
+        self.assertEqual(got["exit"], 0, got["stderr"])
+        self.assertIs(self.last_entry(tid).get("wake"), True)
+        self.assertIn("deliver", [s[1] for s in got["spawns"]])
+
+    def reported(self):
+        self.b.claim()
+        tid = self.worker_task()
+        self.b.setup(["update", tid, "--status", "review", "--note", "ready"], AS_WORKER)
+        return tid
+
+    def test_pm_send_to_a_review_task_reopens_it(self):
+        tid = self.reported()
+        got = self.b.step(["update", tid, "--send", "--wait", "--note", "also do step 2"], AS_PM)
+        self.assertEqual(got["exit"], 0, got["stderr"])
+        self.assertEqual(got["stdout"].splitlines()[0], f"{tid}: in_progress")
+        task = self.b.task(tid)
+        self.assertEqual(task["status"], "in_progress")
+        self.assertTrue(task["log"][-1]["text"].startswith("status=in_progress; also do step 2"))
+        self.assertIsNot(self.last_entry(tid).get("wake"), True)  # the PM's own entry never wakes it
+
+    def test_pm_send_to_a_review_task_keeps_it_when_not_reopenable(self):
+        # An explicit --status wins; an auto-review in flight or a worker terminal that is gone keeps it in review.
+        tid = self.reported()
+        self.b.edit(tid, auto_review={"status": "running", "commit": "", "note": "", "at": "2026-01-01 00:00"})
+        self.b.step(["update", tid, "--send", "--wait", "--note", "hold on"], AS_PM)
+        self.assertEqual(self.b.task(tid)["status"], "review")
+        self.b.edit(tid, drop=("auto_review",))
+        self.b.terminal(WORKER_TERM, state="exited", labels={"task": tid})
+        self.b.step(["update", tid, "--send", "--wait", "--note", "anyone?"], AS_PM)
+        self.assertEqual(self.b.task(tid)["status"], "review")
+        self.b.terminal(WORKER_TERM, name="work", labels={"task": tid})
+        self.b.step(["update", tid, "--send", "--wait", "--status", "review", "--note", "fyi"], AS_PM)
+        self.assertEqual(self.b.task(tid)["status"], "review")
+
     # --- row 5a: merged, not dispatched: its review thread closes; row 6 runs too (not exclusive with 5a) ---
 
     def review_thread(self, tid):

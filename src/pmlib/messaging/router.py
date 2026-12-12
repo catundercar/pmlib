@@ -666,9 +666,12 @@ def wake_fields_for(
     reported: bool,
     caller: Any,
     has_app_pm: bool,
+    *,
+    committed: bool = False,
+    wake: bool = False,
 ) -> dict[str, Any]:
     """Apply `wake_rule` and attach explicit `wake` (True or False) whenever a desktop-app PM exists (`has_app_pm`)."""
-    fields = wake_rule(task, status, reported, caller)
+    fields = wake_rule(task, status, reported, caller, committed=committed, wake=wake)
     should_wake = bool(fields.pop("wake", False))
     if fields and has_app_pm:
         fields["wake"] = should_wake
@@ -682,8 +685,13 @@ def wake_fields(task: Mapping[str, Any], status: str, reported: bool = False, *,
     return wake_fields_for(task, status, reported, caller, has_app_pm)
 
 
-def wake_rule(task: Mapping[str, Any], status: str, reported: bool, caller: Any) -> dict[str, Any]:
-    """Pure wake attribution rule (including E-04/E-05 fix: delegated `status='merged'` by worker/helper wakes PM)."""
+def wake_rule(task: Mapping[str, Any], status: str, reported: bool, caller: Any, *,
+              committed: bool = False, wake: bool = False) -> dict[str, Any]:
+    """Pure wake attribution rule (including E-04/E-05 fix: delegated `status='merged'` by worker/helper wakes PM).
+
+    `committed`: the entry reports a non-empty commit. A worker/helper committing on a task still `in_progress`
+    is a milestone the PM must hear about (the deliverer coalesces bursts), not a silent ledger line.
+    `wake`: an explicit `pm.py update --wake` from anyone but the PM itself."""
     repo = task.get("repo")
     if not repo:
         return {}
@@ -712,7 +720,9 @@ def wake_rule(task: Mapping[str, Any], status: str, reported: bool, caller: Any)
     if worker and mine and mine.get("id") and mine["id"] != task.get("id"):
         fields["from_task"] = mine["id"]
     delegated_merge = status == "merged" and (worker or is_helper)
-    if status in WAKING or delegated_merge or ((worker or is_helper) and reported and task.get("status") in REPORT_WAKING):
+    milestone = (worker or is_helper) and committed and task.get("status") == "in_progress"
+    if (status in WAKING or delegated_merge or milestone or wake
+            or ((worker or is_helper) and reported and task.get("status") in REPORT_WAKING)):
         fields["wake"] = True
     return fields
 

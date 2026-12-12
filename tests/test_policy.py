@@ -143,6 +143,42 @@ class WakeRule(unittest.TestCase):
                              {"source": "worker", "wake": True})
 
 
+    def test_a_commit_on_an_in_progress_task_is_a_milestone_that_wakes(self):
+        # A worker/helper reporting a commit while the task stays in_progress (a stage of a long task is done) wakes
+        # the PM; the deliverer coalesces a burst. A plain note there stays quiet, and so does anyone else's commit.
+        for status in ("in_progress", "review", "blocked", "done", "proposed", "paused"):
+            target = {"id": "t", "repo": REPO, "status": status, "pane": "hc:tW", "dispatched": True}
+            for writer, (make, source, from_task, _asks) in WRITERS.items():
+                with self.subTest(writer=writer, status=status):
+                    got = policy.wake_rule(target, "", True, make(), committed=True)
+                    if source == "pm":
+                        self.assertEqual(got, {"source": "pm"})
+                        continue
+                    worker = source in ("worker", "helper")
+                    wakes = worker and status in ("in_progress", "review", "blocked", "done")
+                    self.assertEqual(got.get("wake", False), wakes)
+        target = {"id": "t", "repo": REPO, "status": "in_progress", "pane": "hc:tW", "dispatched": True}
+        self.assertEqual(policy.wake_rule(target, "", True, Facts("hc:tW")), {"source": "worker"})
+
+    def test_explicit_wake_wakes_from_anyone_but_the_pm(self):
+        target = {"id": "t", "repo": REPO, "status": "in_progress", "pane": "hc:tW", "dispatched": True}
+        for writer, (make, source, from_task, _asks) in WRITERS.items():
+            with self.subTest(writer=writer):
+                got = policy.wake_rule(target, "", True, make(), wake=True)
+                if source == "pm":
+                    self.assertEqual(got, {"source": "pm"})
+                else:
+                    self.assertIs(got.get("wake"), True)
+
+    def test_wake_fields_for_keeps_an_explicit_false_for_an_app_pm(self):
+        target = {"id": "t", "repo": REPO, "status": "in_progress", "pane": "hc:tW", "dispatched": True}
+        worker = Facts("hc:tW")
+        self.assertEqual(policy.wake_fields_for(target, "", True, worker, True),
+                         {"source": "worker", "wake": False})
+        self.assertEqual(policy.wake_fields_for(target, "", True, worker, True, committed=True),
+                         {"source": "worker", "wake": True})
+
+
 AT = "2026-11-22 10:00:00"
 
 

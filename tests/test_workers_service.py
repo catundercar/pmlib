@@ -160,6 +160,43 @@ class WorkersServiceTest(unittest.TestCase):
         self.assertFalse(back.queued)
         self.assertIn("sent to hc:t2", back.message)
 
+    def test_send_reopens_a_review_task_like_update_send(self) -> None:
+        hc = FakeHc(terminals={
+            "t1": {"state": "live", "labels": {"pm": "demo"}, "status": {"state": "idle"}, "turn": 1},
+            "t2": {"state": "live", "labels": {"task": "demo-1"}, "status": {"state": "idle"}, "turn": 2},
+        })
+        ctx = self._make_ctx(pane="hc:t1", hc=hc)
+        self._register_hc_pm(ctx)
+        base = {"id": "demo-1", "title": "Fix", "project": "demo", "repo": str(self.repo), "status": "review",
+                "base": "main", "pane": "hc:t2", "dispatched": True,
+                "log": [{"at": "2026-11-23 00:00", "by": "hc:t2", "text": "status=review; done"}]}
+        Ledger(ctx).create(dict(base))
+        svc = Workers(ctx)
+        svc.send("demo-1", "also do step 2", wait=False)
+        task = Ledger(ctx).load("demo-1").raw
+        self.assertEqual(task["status"], "in_progress")
+        self.assertTrue(task["log"][-1]["text"].startswith("status=in_progress; PM sent follow-up work: also do step 2"))
+        self.assertNotIn("handled_by", task["log"][-1])
+
+        # Kept in review: an auto-review in flight, a review thread, or a message typed as the user's.
+        for name, extra, kw in (
+            ("demo-2", {"auto_review": {"status": "running"}}, {}),
+            ("demo-3", {"review_of": "demo-1"}, {}),
+            ("demo-4", {}, {"as_user": True}),
+        ):
+            with self.subTest(name=name):
+                hc.terminals["t2"]["labels"] = {"task": name}
+                Ledger(ctx).create({**base, "id": name, **extra})
+                svc.send(name, "hold on", wait=False, **kw)
+                self.assertEqual(Ledger(ctx).load(name)["status"], "review")
+
+        # Not from the PM: a worker's own message does not reopen.
+        worker_ctx = self._make_ctx(pane="hc:t9", hc=hc)
+        hc.terminals["t2"]["labels"] = {"task": "demo-5"}
+        Ledger(ctx).create({**base, "id": "demo-5"})
+        Workers(worker_ctx).send("demo-5", "hi", wait=False)
+        self.assertEqual(Ledger(ctx).load("demo-5")["status"], "review")
+
     def test_wait_outcomes_codes_2_3_4_and_report(self) -> None:
         clock = FakeClock()
         hc = FakeHc(terminals={

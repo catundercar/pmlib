@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import datetime
 import hashlib
+import json
 from pathlib import Path
 import signal
 from typing import Any, Mapping
@@ -1092,18 +1093,46 @@ class StallWatcher:
                   f"Delegate inspection/unblocking with `pm.py triage {tid}` (helper).",
                   f"hc:{term} 的 worker 处于 {state}{tail_zh}，无法自行汇报。用 `pm.py triage {tid}` 交 helper 排查处理。")
 
+    def _stop_outcome(self, outcome: str, reason: str, task: dict[str, Any] | None = None, **extra: Any) -> None:
+        """One structured `worker-stop:` line in the turn log for every way the worker Stop hook ends, so a hook
+        that printed nothing can be told apart afterwards (skipped, and why; nudged; stall recorded). Never raises.
+        Only from a herdr-core terminal: every other session's Stop would crowd the tail of the log the deliverer
+        reads."""
+        if not self.ctx.pane or not self.ctx.hc_terminal:
+            return
+        rec = {"outcome": outcome, "reason": reason, "term": self.ctx.hc_terminal or "",
+               **({"task": task.get("id"), "status": task.get("status")} if task else {}), **extra}
+        try:
+            self.ctx.home.root.mkdir(parents=True, exist_ok=True)
+            with open(self.ctx.home.turn_log, "a", encoding="utf-8") as f:
+                f.write(f"{self.ctx.clock.now()} [{self.ctx.pane}] worker-stop: "
+                        f"{json.dumps(rec, ensure_ascii=False, sort_keys=True)}\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
     def worker_stopped(self, data: dict[str, Any]) -> dict[str, str] | None:
         """Stop hook of a session that is no PM. Returns a Claude Code Stop-hook JSON block payload when the
-        worker should be nudged to report before stopping, or None (never prints directly)."""
-        if not self.ctx.hc_terminal or data.get("background_tasks"):
+        worker should be nudged to report before stopping, or None (never prints directly). Each outcome
+        in a herdr-core terminal is written to the turn log (`_stop_outcome`)."""
+        if not self.ctx.hc_terminal:
+            return None  # not a worker terminal: nothing to log (see `_stop_outcome`)
+        if data.get("background_tasks"):
+            self._stop_outcome("skip", "background_tasks", background_tasks=len(data.get("background_tasks") or []))
             return None
-        task = next((t for t in self._ledger.raw_tasks() if t.get("pane") == self.ctx.pane and pm_started(t)
-                     and t.get("status") == "in_progress"), None)
-        if not task or not self._projects.app_pm(self.ctx.store.task_project_slug(task) or task.get("repo")):
+        mine = [t for t in self._ledger.raw_tasks() if t.get("pane") == self.ctx.pane and pm_started(t)]
+        task = next((t for t in mine if t.get("status") == "in_progress"), None)
+        if not task:
+            self._stop_outcome("skip", "no_in_progress",
+                               tasks={str(t.get("id")): t.get("status") for t in mine[-5:]})
+            return None
+        if not self._projects.app_pm(self.ctx.store.task_project_slug(task) or task.get("repo")):
+            self._stop_outcome("skip", "no_app_pm", task)
             return None
         if self._land_approved(task):
+            self._stop_outcome("skip", "land_approved", task)
             return None
         if self.ctx.env.get("CLAUDE_CODE_SESSION_ID") and not data.get("stop_hook_active"):
+            self._stop_outcome("block", "report_first", task)
             cmd = self.ctx.procs.pm_command()
             return {"decision": "block", "reason": self.ctx.config.tr(
                 f"Report in the ledger as your brief says before you stop: `{cmd} update {task['id']} "
@@ -1112,6 +1141,7 @@ class StallWatcher:
                 "--status review|blocked --note \"...\"`",
             )}
         turn = (self.ctx.hc.get_raw(self.ctx.hc_terminal) or {}).get("turn") or 0
+        self._stop_outcome("stall", "stopped_without_report", task, turn=turn)
         self.stalled(task, self.ctx.config.tr("the worker stopped without reporting", "worker 停了，没有汇报"),
                      key=f"{self.ctx.hc_terminal}:stop:{turn}")
         return None

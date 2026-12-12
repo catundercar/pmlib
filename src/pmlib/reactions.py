@@ -38,7 +38,7 @@ from .ledger.family import Family, Rollup, parent_of
 from .ledger.ledger import Change, Ledger
 from .ledger.plan import plan_progress, sync_plan_for_status
 from .ledger.question import quick_answers
-from .ledger.task import ACTIVE, CLOSED, Task, hc_terminal_of
+from .ledger.task import ACTIVE, CLOSED, Task, hc_terminal_of, reopens_on_send
 from .ledger.transition import Transition, TransitionHooks, TransitionPlan, UpdateRequest, plan_input, record_applied_key, repo_binding
 from .memory.candidates import MemoryCandidates, candidate_names_of
 from .project.project import ProjectRegistry
@@ -90,9 +90,9 @@ class Updates:
         reviews = Reviews(self.ctx)
         stalls = StallWatcher(self.ctx)
 
-        def wake_fields(task: dict[str, Any], status: str, reported: bool) -> dict[str, Any]:
+        def wake_fields(task: dict[str, Any], status: str, reported: bool, **flags: bool) -> dict[str, Any]:
             pm_target = self.ctx.store.task_project_slug(task) or task.get("repo")
-            return wake_fields_for(task, status, reported, caller, bool(self._projects.app_pm(pm_target)))
+            return wake_fields_for(task, status, reported, caller, bool(self._projects.app_pm(pm_target)), **flags)
 
         def register_repos(task, values):
             reg = self.ctx.store.registration(self.ctx.store.task_project_slug(task))
@@ -235,13 +235,21 @@ class Updates:
             and caller.is_pm_caller(snapshot)
             and caller.blocked_by_worker(snapshot)
         )
+        # Likewise a PM's --send of follow-up work to a task in review reopens it, while its local worker terminal
+        # is live and no auto-review is running on it: otherwise a worker that finishes the follow-up and stops
+        # without reporting leaves no stall and never wakes the PM.
+        info: dict[str, Any] = {}
+        if req.send and req.status is None and reopens_on_send(snapshot) and caller.is_pm_caller(snapshot):
+            info = self.ctx.hc.get_raw(hc_terminal_of(snapshot)) or {}
+            plan.auto_resume_review = info.get("state") == "live"
         # The hc turn count is read outside the lock when the task goes (back) to in_progress.
-        if (req.status == "in_progress" or plan.auto_resume_blocked) and snapshot.get("status") != "in_progress":
+        if (req.status == "in_progress" or plan.auto_resume_blocked or plan.auto_resume_review) and \
+                snapshot.get("status") != "in_progress":
             probe = {**snapshot, **({"pane": req.pane} if req.pane is not None else {})}
             term = hc_terminal_of(probe)
             if term and "/" not in term:
                 plan.pre_term = term
-                plan.pre_turn = (self.ctx.hc.get_raw(term) or {}).get("turn") or 0
+                plan.pre_turn = (info or self.ctx.hc.get_raw(term) or {}).get("turn") or 0
 
     def transition(self, task_id: str, plan: TransitionPlan) -> Transition:
         return self._ledger.transition(task_id, plan, self.hooks(plan.request.commit))

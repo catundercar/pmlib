@@ -298,6 +298,7 @@ def register_task_commands(sub):
         *_shared_q,
         ("--keep", True, "keep worker/worktree/branch"), ("--send", True, "deliver --note to worker"),
         ("--wait", True, "wait synchronously with --send"), ("--ask", True, "ask follow-up on answered blocked task"),
+        ("--wake", True, "wake the PM with this report"),
         *_shared_plan, ("--step-done", True, "check off current active outer step"), *_shared_tail,
     ])
 

@@ -56,6 +56,7 @@ class UpdateRequest(Options):
     outer_plan: list[str] | None = None
     subplan: list[str] | None = None
     no_review: bool = False
+    wake: bool = False
 
     @classmethod
     def from_args(cls, a: Any) -> UpdateRequest:
@@ -79,6 +80,7 @@ class UpdateRequest(Options):
             outer_plan=getattr(a, "outer_plan", None),
             subplan=getattr(a, "subplan", None),
             no_review=bool(getattr(a, "no_review", False)),
+            wake=bool(getattr(a, "wake", False)),
         )
 
     def field_values(self) -> dict[str, str | None]:
@@ -122,6 +124,7 @@ class TransitionPlan:
     asked: dict[str, Any] = field(default_factory=dict)
     review_extra: dict[str, Any] = field(default_factory=dict)
     auto_resume_blocked: bool = False
+    auto_resume_review: bool = False
     pre_term: str = ""
     pre_turn: int | None = None
     repo_binding: tuple | None = None
@@ -135,7 +138,7 @@ class TransitionHooks:
 
     blocked_by_worker(task): the latest blocking entry was written by a worker.
     is_pm_caller(task): this process runs in the project's PM terminal.
-    wake_fields(task, moved, reported): the entry's `source`/`wake` fields.
+    wake_fields(task, moved, reported, committed=, wake=): the entry's `source`/`wake` fields.
     decide_review(task, changes): `(will_auto_review, resolved_sha, skip_reason)`.
     round_starts(task, term, turn): a new round of work for the worker in herdr-core terminal `term`.
     remember_session(task): record the writing session as the task's agent where it applies.
@@ -143,7 +146,7 @@ class TransitionHooks:
 
     blocked_by_worker: Callable[[dict[str, Any]], bool]
     is_pm_caller: Callable[[dict[str, Any]], bool]
-    wake_fields: Callable[[dict[str, Any], str, bool], dict[str, Any]]
+    wake_fields: Callable[..., dict[str, Any]]
     decide_review: Callable[[dict[str, Any], Sequence[str]], tuple[bool, str, str]]
     round_starts: Callable[[dict[str, Any], str, int | None], None]
     remember_session: Callable[[dict[str, Any]], None]
@@ -246,6 +249,11 @@ def apply_transition(task: dict[str, Any], plan: TransitionPlan, hooks: Transiti
     if plan.auto_resume_blocked and task.get("status") == "blocked" and was_blocked_by_worker:
         changes.append("status=in_progress")
         task["status"] = "in_progress"
+    elif plan.auto_resume_review and task.get("status") == "review":
+        # Follow-up work sent to a reported task: it is in progress again, so a worker that stops without
+        # reporting is a stall (Stop hook / stalled()) instead of a silent review card.
+        changes.append("status=in_progress")
+        task["status"] = "in_progress"
     deps_val = plan.deps_val
     if deps_val is not None:
         if not deps_val and "depends_on" in task:
@@ -311,7 +319,7 @@ def apply_transition(task: dict[str, Any], plan: TransitionPlan, hooks: Transiti
         if skip_reason == "round limit reached" and text:
             text += hooks.tr(" (auto-review skipped: round limit reached)", "（已达自动审查轮次上限，转交 PM）")
         reported = bool(note_text or req.commit)
-        told = hooks.wake_fields(task, moved, reported)
+        told = hooks.wake_fields(task, moved, reported, committed=bool(req.commit), wake=bool(req.wake))
         if will_auto_review:
             told = {**told, "wake": False}
             task["auto_review"] = {
