@@ -1671,6 +1671,8 @@ _CODEX_BOILERPLATE_TAGS = (
 _CODEX_EXIT_ERR_RE = re.compile(r"(?:^|\n)\s*(?:Process exited with code|Exit code:)\s*([1-9]\d*)\b")
 _CODEX_ROLLOUT_ID_RE = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([A-Za-z0-9][A-Za-z0-9_.-]{0,127})$")
 _CODEX_META_HEAD_BYTES = 256 << 10
+_CODEX_META_HEAD_LINES = 16
+_CODEX_META_LINE_MAX_BYTES = 8 << 20
 _CODEX_META_ID_RE = re.compile(r'"(?:id|session_id)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _CODEX_FALLBACK_SCAN_MAX = 200
 
@@ -2029,14 +2031,19 @@ def _codex_head_session_id(path: Path) -> str:
     """Read session_meta id/session_id from the opening bytes of a Codex rollout JSONL.
 
     Real Codex `session_meta` lines embed `base_instructions` (~30+ KiB), so we read up to
-    `_CODEX_META_HEAD_BYTES` and fall back to prefix regex extraction if a single line is even larger.
+    `_CODEX_META_HEAD_BYTES`. A head that ends inside one of the opening lines takes the rest of that line (up to
+    `_CODEX_META_LINE_MAX_BYTES`): JSON does not fix the order of keys, so the id may follow the large field.
+    A line that is longer still falls back to prefix regex extraction.
     """
     try:
         with open(path, "rb") as f:
-            head = f.read(_CODEX_META_HEAD_BYTES).decode("utf-8", "replace")
+            raw = f.read(_CODEX_META_HEAD_BYTES)
+            if len(raw) == _CODEX_META_HEAD_BYTES and raw.count(b"\n") < _CODEX_META_HEAD_LINES:
+                raw += f.readline(_CODEX_META_LINE_MAX_BYTES)
+            head = raw.decode("utf-8", "replace")
     except OSError:
         return ""
-    for line in head.split("\n")[:16]:
+    for line in head.split("\n")[:_CODEX_META_HEAD_LINES]:
         if not line.strip():
             continue
         try:

@@ -1660,6 +1660,25 @@ class CodexSessionsTests(unittest.TestCase):
         ])
         self.assertEqual(self.sessions.transcript({"kind": "codex", "id": huge_sid}), p_huge.resolve())
 
+    def test_codex_id_after_an_oversized_field_is_still_read(self):
+        # JSON does not fix the order of keys: a writer that sorts them puts `id` after 300 KiB of instructions,
+        # beyond the head that is read first. The caller's path must still be accepted for that id, and only for it.
+        late_sid = "late-id-sid-300k"
+        p_late = self.write_rollout("2026/11/28/rollout-2026-11-28T12-00-02-late.jsonl", [
+            {"payload": {"base_instructions": {"text": "z" * 300_000}, "cwd": "/tmp/late", "id": late_sid},
+             "timestamp": "2026-11-28T12:00:02Z", "type": "session_meta"},
+            {"timestamp": "2026-11-28T12:00:03Z", "type": "response_item",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "late question"}]}},
+            {"timestamp": "2026-11-28T12:00:04Z", "type": "response_item",
+             "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "late answer"}]}},
+        ])
+        self.assertGreater(p_late.read_bytes().index(b"late-id-sid-300k"), 256 << 10)
+        ref = {"kind": "codex", "id": late_sid, "path": str(p_late)}
+        self.assertEqual(self.sessions.transcript(ref), p_late.resolve())
+        self.assertEqual([i["text"] for i in self.sessions.turns(ref).items], ["late question", "late answer"])
+        self.assertEqual(self.sessions.transcript({"kind": "codex", "id": late_sid}), p_late.resolve())
+        self.assertIsNone(self.sessions.transcript({"kind": "codex", "id": "another-sid-1", "path": str(p_late)}))
+
     def test_codex_sessions_for_restart_prior_sessions_here_and_non_ascii_id(self):
         clock = FakeClock()
         ctx = make_ctx(self.tmp / "ctx", clock=clock, hc=FakeHc(clock=clock, server_running=False), tui=FakeTui())
