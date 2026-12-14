@@ -430,7 +430,9 @@ class DirectThreadSteerFastPathTests(unittest.TestCase):
         res = self._project_send("u-direct-1", "[@Task 1](thread:#1) 请顺手补一个边界单测")
         elapsed_ms = (time.monotonic() - t0) * 1000.0
 
-        self.assertLess(elapsed_ms, 100.0)
+        # The direct path takes a few milliseconds; a loaded 3-core runner measured 101.5. The limit only tells it
+        # from a send that waits for the PM, and `routed` below says which path it took.
+        self.assertLess(elapsed_ms, 1000.0)
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "accepted")
         self.assertEqual(res["routed"], "direct_thread")
