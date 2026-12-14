@@ -22,7 +22,7 @@ Or build and install a standalone wheel:
 
 ```bash
 uv build --wheel
-uv pip install dist/pmlib-0.1.0-py3-none-any.whl
+uv pip install dist/pmlib-0.2.0-py3-none-any.whl
 ```
 
 ## Entry Points
@@ -43,10 +43,26 @@ Each request is a single JSON line (`{"jsonrpc": "2.0", "id": 1, "method": "..."
 
 ## Running Tests
 
-Always run tests with isolated temporary `HOME` and `PM_HOME` directories:
-
 ```bash
-TMP_TEST=$(mktemp -d)
-HOME="$TMP_TEST/home" PM_HOME="$TMP_TEST/ledger" python3 -m unittest
-rm -rf "$TMP_TEST"
+python3 tests/run_checks.py
 ```
+
+It runs every test in `tests/` in parallel, each shard in its own process with its own empty `HOME`, `PM_HOME` and
+`TMPDIR`, so no test reaches your real ledger or your agents' sessions. Do not run a bare `python3 -m unittest`
+here: the tests would get your own home. `--only TEXT` narrows the run, `--keep` keeps the logs.
+
+The `Checks` workflow runs the same command on every pull request, on Linux and macOS, with Python 3.9 and 3.12.
+
+## Where this code is used
+
+This repository is the one place the code, the `pm` skill text and their tests are edited. Two products ship a
+copy of it, pinned to a release of this repository, and neither edits its copy:
+
+- [dudu](https://github.com/catundercar/dudu), the mod for the Herdr desktop app: `mods/pm-dash/skill/` is the
+  skill this package installs. Its releases up to v0.4.2 carry a copy made before this rule; later ones are
+  written from a tag of this repository by `scripts/vendor_pmlib.py`.
+- [dudu-app](https://github.com/catundercar/dudu-app): bundles `src/` from a pinned commit
+  (`scripts/backend-source.lock.json`).
+
+A change to the ledger, the orchestrator's rules or the skill text goes here first, is released as a tag, and
+each product then moves its pin.

@@ -27,7 +27,7 @@ except ImportError:  # Windows
 
 # The UTF-8 re-run on Windows and `pm.py --home <dir>` happen in the launcher (scripts/pm.py), before this is imported.
 WINDOWS = os.name == "nt"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 def engine_search_path(env):
