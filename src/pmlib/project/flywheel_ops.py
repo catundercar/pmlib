@@ -64,6 +64,7 @@ WATCH_BUSY_WAIT = 120.0
 WATCH_PENDING_WAIT = 3600.0
 
 FLYWHEEL_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
     "auto": False,
     "min_hours": 24,
     "min_new_closed": 8,
@@ -86,11 +87,13 @@ def _positive_int(value: Any, default: int) -> int:
 
 
 def flywheel_config(ctx: Context) -> dict[str, Any]:
-    """Read `flywheel` settings from `config.json` with safe defaults (`flywheel.auto` defaults to False)."""
+    """Read `flywheel` settings from `config.json` with safe defaults (`flywheel.enabled` / `flywheel.auto` default to False)."""
     raw = ctx.config.get("flywheel") if ctx.config is not None else None
     cfg = raw if isinstance(raw, dict) else {}
     profile = cfg.get("profile")
     return {
+        # Local-only gate for the pre-sliced read model and its cache: only a literal `true` opens it.
+        "enabled": cfg.get("enabled") is True,
         "auto": bool(cfg.get("auto", FLYWHEEL_DEFAULTS["auto"])),
         "min_hours": _positive_int(cfg.get("min_hours"), FLYWHEEL_DEFAULTS["min_hours"]),
         "min_new_closed": _positive_int(cfg.get("min_new_closed"), FLYWHEEL_DEFAULTS["min_new_closed"]),

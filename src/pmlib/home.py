@@ -392,6 +392,14 @@ class Home:
         return self.root / "cache" / "token-analytics.json"
 
     @property
+    def flywheel_analytics_cache(self) -> Path:
+        return self.root / "cache" / "flywheel-analytics.json"
+
+    @property
+    def flywheel_analytics_lock(self) -> Path:
+        return self.root / "cache" / "flywheel-analytics.lock"
+
+    @property
     def turn_log(self) -> Path:
         return self.root / "turns.log"
 

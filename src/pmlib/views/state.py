@@ -514,6 +514,16 @@ def dash_state(ctx=None, *, operations=False):
                 dep_fields["waiting_on"] = [d["id"] for d in dep_info["waiting"] + dep_info["broken"]]
             if dep_info["broken"]:
                 dep_fields["deps_broken"] = True
+        question_fields = {}
+        if isinstance(t.get("options"), list) and t["options"]:
+            question_fields["options"] = t["options"]
+            if isinstance(t.get("option_notes"), list) and t["option_notes"]:
+                question_fields["option_notes"] = t["option_notes"]
+            if t.get("recommended") is True:
+                question_fields["recommended"] = True
+            rec_idx = t.get("recommended_index")
+            if isinstance(rec_idx, int) and not isinstance(rec_idx, bool) and rec_idx >= 0:
+                question_fields["recommended_index"] = rec_idx
         tasks.append({k: t.get(k) or "" for k in ("id", "title", "project", "status", "owner", "pane", "agent",
                                                    "branch", "updated", "parent")}
                      | ({"number": task_number(t)} if task_number(t) else {})
@@ -525,6 +535,7 @@ def dash_state(ctx=None, *, operations=False):
                      | ({"answered": True} if t["id"] in answered else {})
                      # when the ledger last asked the user (asked_at): pm-project's answers to it come after
                      | ({"asked_at": asked[t["id"]]} if asked.get(t["id"]) else {})
+                     | question_fields
                      # a review thread (`pm.py review`): the task it reviews; the views fold it into that task
                      | ({"review_of": t["review_of"]} if t.get("review_of") else {})
                      # how its worker got there and how many reviews it has been through: the thread list's tip

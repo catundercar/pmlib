@@ -2239,6 +2239,20 @@ class FlywheelStore:
     def stats(self, *, range_name: str = "30d") -> dict[str, Any]:
         """Compute module profile ROI, review-gate escape rate, reviewer precision/recall, and PM 4-hop SLA."""
         rng = range_name if range_name in ("7d", "30d", "all") else "30d"
+        return {
+            "slug": self.slug,
+            "range": rng,
+            "db_path": str(self.db_path),
+            **compute_flywheel_stats(self.stats_rows(range_name=rng)),
+        }
+
+    def stats_rows(self, *, range_name: str = "30d") -> dict[str, list[tuple[Any, ...]]]:
+        """Load the raw `outcomes / rounds / findings / relay` rows one `stats` window aggregates.
+
+        Rows from several projects can be merged with `merge_stats_rows` and fed to `compute_flywheel_stats`,
+        so a cross-project bucket keeps exact percentiles instead of averaging per-project ones.
+        """
+        rng = range_name if range_name in ("7d", "30d", "all") else "30d"
         cutoff_iso, cutoff_ms = _range_cutoff_iso(self.ctx.clock.datetime_now(), rng)
         con = self._connect()
         try:
@@ -2263,51 +2277,11 @@ class FlywheelStore:
                 ).fetchall()
 
             task_ids = {r[0] for r in outcomes}
-            task_map: dict[str, dict[str, Any]] = {}
-            for r in outcomes:
-                try:
-                    mods = json.loads(r[13] or "[]")
-                    if not isinstance(mods, list):
-                        mods = []
-                except ValueError:
-                    mods = []
-                task_map[r[0]] = {
-                    "task_id": r[0],
-                    "number": r[1],
-                    "created_at": r[2],
-                    "closed_at": r[3],
-                    "final_status": r[4],
-                    "initial_profile": r[5] or "(unset)",
-                    "final_profile": r[6] or "(unset)",
-                    "had_review_step": int(r[7] or 0),
-                    "no_review": int(r[8] or 0),
-                    "auto_triaged": int(r[9] or 0),
-                    "small_diff": int(r[10] or 0),
-                    "source_lines": int(r[11] or 0),
-                    "total_lines": int(r[12] or 0),
-                    "top_modules": mods,
-                    "review_rounds": int(r[14] or 0),
-                    "escalations_count": int(r[15] or 0),
-                    "clarification_blocks": int(r[16] or 0),
-                    "advise_calls": int(r[17] or 0),
-                    "land_verify_fails": int(r[18] or 0),
-                    "reworked_within_48h": int(r[19] or 0),
-                    "worker_tokens": int(r[20] or 0),
-                    "reviewer_tokens": int(r[21] or 0),
-                    "worker_usd": float(r[22] or 0.0),
-                    "reviewer_usd": float(r[23] or 0.0),
-                    "is_code_task": int(r[24] or 0),
-                    "pm_caught": int(r[25] or 0),
-                }
-
             all_rounds = con.execute(
                 "SELECT task_id, round_no, worker_profile, reviewer_kind, reviewer_model, verdict, "
                 "test_fix_commits, pm_action, reviewer_usd, reported_at FROM review_rounds"
             ).fetchall()
             rounds = [r for r in all_rounds if r[0] in task_ids]
-            rounds_by_task: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
-            for r in rounds:
-                rounds_by_task[r[0]].append(r)
 
             all_findings = con.execute(
                 "SELECT task_id, round_no, category, module_prefix, outcome FROM review_findings"
@@ -2329,6 +2303,55 @@ class FlywheelStore:
                 ).fetchall()
         finally:
             con.close()
+        return {"outcomes": list(outcomes), "rounds": rounds, "findings": findings, "relay": list(relay_rows)}
+
+    @staticmethod
+    def compute_stats(rows: Mapping[str, Sequence[Sequence[Any]]]) -> dict[str, Any]:
+        """Pure aggregation over `stats_rows` output (no I/O)."""
+        outcomes = list(rows.get("outcomes") or ())
+        rounds = list(rows.get("rounds") or ())
+        findings = list(rows.get("findings") or ())
+        relay_rows = list(rows.get("relay") or ())
+        task_map: dict[str, dict[str, Any]] = {}
+        for r in outcomes:
+            try:
+                mods = json.loads(r[13] or "[]")
+                if not isinstance(mods, list):
+                    mods = []
+            except ValueError:
+                mods = []
+            task_map[r[0]] = {
+                "task_id": r[0],
+                "number": r[1],
+                "created_at": r[2],
+                "closed_at": r[3],
+                "final_status": r[4],
+                "initial_profile": r[5] or "(unset)",
+                "final_profile": r[6] or "(unset)",
+                "had_review_step": int(r[7] or 0),
+                "no_review": int(r[8] or 0),
+                "auto_triaged": int(r[9] or 0),
+                "small_diff": int(r[10] or 0),
+                "source_lines": int(r[11] or 0),
+                "total_lines": int(r[12] or 0),
+                "top_modules": mods,
+                "review_rounds": int(r[14] or 0),
+                "escalations_count": int(r[15] or 0),
+                "clarification_blocks": int(r[16] or 0),
+                "advise_calls": int(r[17] or 0),
+                "land_verify_fails": int(r[18] or 0),
+                "reworked_within_48h": int(r[19] or 0),
+                "worker_tokens": int(r[20] or 0),
+                "reviewer_tokens": int(r[21] or 0),
+                "worker_usd": float(r[22] or 0.0),
+                "reviewer_usd": float(r[23] or 0.0),
+                "is_code_task": int(r[24] or 0),
+                "pm_caught": int(r[25] or 0),
+            }
+
+        rounds_by_task: dict[str, list[Any]] = defaultdict(list)
+        for r in rounds:
+            rounds_by_task[r[0]].append(r)
 
         # 1. Summary KPIs
         finding_counts: dict[str, int] = defaultdict(int)
@@ -2538,8 +2561,18 @@ class FlywheelStore:
         all_h2 = [int(x[5] or 0) for x in relay_rows]
         all_h3 = [int(x[6] or 0) for x in relay_rows]
         all_h4 = [int(x[7] or 0) for x in relay_rows]
+        all_relay_only = [x for x in relay_rows if str(x[9] or "")]
         pm_relay = {
             "turns": len(relay_rows),
+            "relay_turns": len(all_relay_only),
+            "one_step_relay_rate": (
+                round(sum(1 for x in all_relay_only if int(x[8] or 0) <= 1) / len(all_relay_only), 4)
+                if all_relay_only else None
+            ),
+            "async_rate": (
+                round(sum(1 for x in all_relay_only if int(x[10] or 0) > 0) / len(all_relay_only), 4)
+                if all_relay_only else None
+            ),
             "pre_busy_rate": round(sum(1 for x in relay_rows if int(x[3] or 0) > 0) / len(relay_rows), 4) if relay_rows else 0.0,
             "hop1_p50_ms": _percentile(all_h1, 0.50),
             "hop1_p90_ms": _percentile(all_h1, 0.90),
@@ -2553,9 +2586,6 @@ class FlywheelStore:
         }
 
         return {
-            "slug": self.slug,
-            "range": rng,
-            "db_path": str(self.db_path),
             "summary": summary,
             "module_profile_roi": module_profile_roi,
             "review_gate": review_gate,
@@ -2629,6 +2659,25 @@ class FlywheelStore:
 
 
 # --- M3: Zero-extra-tool-call read-only online routing hints (<5ms, silent when no match) ---
+
+def compute_flywheel_stats(rows: Mapping[str, Sequence[Sequence[Any]]]) -> dict[str, Any]:
+    """`summary / module_profile_roi / review_gate / reviewer_models / pm_relay` for raw `stats_rows`."""
+    return FlywheelStore.compute_stats(rows)
+
+
+def merge_stats_rows(
+    by_slug: Mapping[str, Mapping[str, Sequence[Sequence[Any]]]],
+) -> dict[str, list[tuple[Any, ...]]]:
+    """Merge per-project `stats_rows` into one bundle; task ids are namespaced `<slug>/<task_id>` so equal
+    ids in two projects never share rounds or findings."""
+    merged: dict[str, list[tuple[Any, ...]]] = {"outcomes": [], "rounds": [], "findings": [], "relay": []}
+    for slug in sorted(by_slug):
+        rows = by_slug[slug]
+        for key in ("outcomes", "rounds", "findings"):
+            merged[key].extend((f"{slug}/{r[0]}", *tuple(r)[1:]) for r in rows.get(key) or ())
+        merged["relay"].extend(tuple(r) for r in rows.get("relay") or ())
+    return merged
+
 
 def _connect_readonly_db(db_path: Path) -> sqlite3.Connection | None:
     """Open an existing `flywheel.sqlite3` strictly read-only without creating files or syncing."""

@@ -1,0 +1,1085 @@
+{
+  "contract_version": 1,
+  "version": 1,
+  "enabled": true,
+  "generated_at": "2026-12-08 12:00:00",
+  "proposals_updated_at": "2026-12-08 12:00:00",
+  "scan_ms": 0,
+  "scope": "all",
+  "synced": false,
+  "lang": "en",
+  "ranges": [
+    "7d",
+    "30d",
+    "all"
+  ],
+  "projects": {
+    "alpha": {
+      "slug": "alpha",
+      "project": "Alpha",
+      "pm_name": "pm-alpha",
+      "archived": false,
+      "error": "",
+      "pending_proposals_count": 1,
+      "proposals": [
+        {
+          "id": "p-a1",
+          "kind": "path_hint",
+          "fingerprint": "fp-p-a1",
+          "status": "pending",
+          "created_at": "2026-12-07 09:00:00",
+          "updated_at": "2026-12-07 09:00:00",
+          "module": "src/events",
+          "title": "Add check hint for src/events",
+          "rationale": "2 confirmed review findings",
+          "evidence": [
+            {
+              "task_id": "shared-1",
+              "finding_id": 1,
+              "source": "tp_fixed"
+            }
+          ],
+          "payload": {
+            "hint_id": "hint-p-a1",
+            "globs": [
+              "src/events/*.py"
+            ],
+            "kind": "check",
+            "category": "correctness",
+            "roles": [
+              "worker",
+              "reviewer"
+            ],
+            "text": "Check bounds"
+          },
+          "slug": "alpha"
+        }
+      ],
+      "ranges": {
+        "7d": {
+          "summary": {
+            "tasks": 1,
+            "code_tasks": 1,
+            "merged_tasks": 1,
+            "reviewed_tasks": 1,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 0,
+            "reworks_48h": 0,
+            "review_rounds": 1,
+            "findings_total": 1,
+            "tp_fixed": 1,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 1.0,
+            "reviewer_usd": 0.5,
+            "relay_turns": 2
+          },
+          "pm_relay": {
+            "turns": 2,
+            "relay_turns": 2,
+            "one_step_relay_rate": 0.5,
+            "async_rate": 0.0,
+            "pre_busy_rate": 0.5,
+            "hop1_p50_ms": 100,
+            "hop1_p90_ms": 200,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 2,
+                "relay_turns": 2,
+                "pre_busy_rate": 0.5,
+                "hop1_p50_ms": 100,
+                "hop1_p90_ms": 200,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 0.5,
+                "async_rate": 0.0
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/events",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 1.5,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 1,
+              "reviewed_tasks": 1,
+              "tp_rounds": 1,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.0,
+              "tp_findings": 1,
+              "reviewer_usd": 0.5,
+              "usd_per_tp": 0.5
+            }
+          ]
+        },
+        "30d": {
+          "summary": {
+            "tasks": 2,
+            "code_tasks": 2,
+            "merged_tasks": 2,
+            "reviewed_tasks": 2,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 1,
+            "reworks_48h": 0,
+            "review_rounds": 2,
+            "findings_total": 2,
+            "tp_fixed": 2,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 1.5,
+            "reviewer_usd": 0.75,
+            "relay_turns": 3
+          },
+          "pm_relay": {
+            "turns": 3,
+            "relay_turns": 3,
+            "one_step_relay_rate": 0.6667,
+            "async_rate": 0.3333,
+            "pre_busy_rate": 0.3333,
+            "hop1_p50_ms": 200,
+            "hop1_p90_ms": 300,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 3,
+                "relay_turns": 3,
+                "pre_busy_rate": 0.3333,
+                "hop1_p50_ms": 200,
+                "hop1_p90_ms": 300,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 0.6667,
+                "async_rate": 0.3333
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/events",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 1.5,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/ui",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 0.75,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 1,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 2,
+              "reviewed_tasks": 2,
+              "tp_rounds": 2,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.5,
+              "tp_findings": 2,
+              "reviewer_usd": 0.75,
+              "usd_per_tp": 0.375
+            }
+          ]
+        },
+        "all": {
+          "summary": {
+            "tasks": 3,
+            "code_tasks": 3,
+            "merged_tasks": 3,
+            "reviewed_tasks": 3,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 1,
+            "reworks_48h": 0,
+            "review_rounds": 3,
+            "findings_total": 3,
+            "tp_fixed": 3,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 2.0,
+            "reviewer_usd": 1.0,
+            "relay_turns": 4
+          },
+          "pm_relay": {
+            "turns": 4,
+            "relay_turns": 4,
+            "one_step_relay_rate": 0.75,
+            "async_rate": 0.25,
+            "pre_busy_rate": 0.25,
+            "hop1_p50_ms": 300,
+            "hop1_p90_ms": 400,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 4,
+                "relay_turns": 4,
+                "pre_busy_rate": 0.25,
+                "hop1_p50_ms": 300,
+                "hop1_p90_ms": 400,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 0.75,
+                "async_rate": 0.25
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/events",
+              "initial_profile": "standard",
+              "tasks": 2,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 1.125,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/ui",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 0.75,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 1,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 3,
+              "reviewed_tasks": 3,
+              "tp_rounds": 3,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.3333,
+              "tp_findings": 3,
+              "reviewer_usd": 1.0,
+              "usd_per_tp": 0.3333
+            }
+          ]
+        }
+      }
+    },
+    "beta": {
+      "slug": "beta",
+      "project": "Beta",
+      "pm_name": "pm-beta",
+      "archived": false,
+      "error": "",
+      "pending_proposals_count": 1,
+      "proposals": [
+        {
+          "id": "p-b1",
+          "kind": "path_hint",
+          "fingerprint": "fp-p-b1",
+          "status": "pending",
+          "created_at": "2026-12-07 09:00:00",
+          "updated_at": "2026-12-07 09:00:00",
+          "module": "src/api",
+          "title": "Add check hint for src/api",
+          "rationale": "2 confirmed review findings",
+          "evidence": [
+            {
+              "task_id": "shared-1",
+              "finding_id": 1,
+              "source": "tp_fixed"
+            }
+          ],
+          "payload": {
+            "hint_id": "hint-p-b1",
+            "globs": [
+              "src/api/*.py"
+            ],
+            "kind": "check",
+            "category": "correctness",
+            "roles": [
+              "worker",
+              "reviewer"
+            ],
+            "text": "Check bounds"
+          },
+          "slug": "beta"
+        }
+      ],
+      "ranges": {
+        "7d": {
+          "summary": {
+            "tasks": 1,
+            "code_tasks": 1,
+            "merged_tasks": 1,
+            "reviewed_tasks": 1,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 0,
+            "reworks_48h": 0,
+            "review_rounds": 1,
+            "findings_total": 1,
+            "tp_fixed": 1,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 2.0,
+            "reviewer_usd": 1.0,
+            "relay_turns": 2
+          },
+          "pm_relay": {
+            "turns": 2,
+            "relay_turns": 1,
+            "one_step_relay_rate": 1.0,
+            "async_rate": 0.0,
+            "pre_busy_rate": 0.0,
+            "hop1_p50_ms": 1000,
+            "hop1_p90_ms": 2000,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 2,
+                "relay_turns": 1,
+                "pre_busy_rate": 0.0,
+                "hop1_p50_ms": 1000,
+                "hop1_p90_ms": 2000,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 1.0,
+                "async_rate": 0.0
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/api",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 3.0,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 1,
+              "reviewed_tasks": 1,
+              "tp_rounds": 1,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.0,
+              "tp_findings": 1,
+              "reviewer_usd": 1.0,
+              "usd_per_tp": 1.0
+            }
+          ]
+        },
+        "30d": {
+          "summary": {
+            "tasks": 1,
+            "code_tasks": 1,
+            "merged_tasks": 1,
+            "reviewed_tasks": 1,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 0,
+            "reworks_48h": 0,
+            "review_rounds": 1,
+            "findings_total": 1,
+            "tp_fixed": 1,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 2.0,
+            "reviewer_usd": 1.0,
+            "relay_turns": 2
+          },
+          "pm_relay": {
+            "turns": 2,
+            "relay_turns": 1,
+            "one_step_relay_rate": 1.0,
+            "async_rate": 0.0,
+            "pre_busy_rate": 0.0,
+            "hop1_p50_ms": 1000,
+            "hop1_p90_ms": 2000,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 2,
+                "relay_turns": 1,
+                "pre_busy_rate": 0.0,
+                "hop1_p50_ms": 1000,
+                "hop1_p90_ms": 2000,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 1.0,
+                "async_rate": 0.0
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/api",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 3.0,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 1,
+              "reviewed_tasks": 1,
+              "tp_rounds": 1,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.0,
+              "tp_findings": 1,
+              "reviewer_usd": 1.0,
+              "usd_per_tp": 1.0
+            }
+          ]
+        },
+        "all": {
+          "summary": {
+            "tasks": 1,
+            "code_tasks": 1,
+            "merged_tasks": 1,
+            "reviewed_tasks": 1,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 0,
+            "reworks_48h": 0,
+            "review_rounds": 1,
+            "findings_total": 1,
+            "tp_fixed": 1,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 2.0,
+            "reviewer_usd": 1.0,
+            "relay_turns": 2
+          },
+          "pm_relay": {
+            "turns": 2,
+            "relay_turns": 1,
+            "one_step_relay_rate": 1.0,
+            "async_rate": 0.0,
+            "pre_busy_rate": 0.0,
+            "hop1_p50_ms": 1000,
+            "hop1_p90_ms": 2000,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 2,
+                "relay_turns": 1,
+                "pre_busy_rate": 0.0,
+                "hop1_p50_ms": 1000,
+                "hop1_p90_ms": 2000,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 1.0,
+                "async_rate": 0.0
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/api",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 3.0,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 1,
+              "reviewed_tasks": 1,
+              "tp_rounds": 1,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.0,
+              "tp_findings": 1,
+              "reviewer_usd": 1.0,
+              "usd_per_tp": 1.0
+            }
+          ]
+        }
+      }
+    },
+    "__all__": {
+      "slug": "__all__",
+      "project": "All projects",
+      "pm_name": "",
+      "archived": false,
+      "error": "",
+      "pending_proposals_count": 2,
+      "proposals": [
+        {
+          "id": "p-a1",
+          "kind": "path_hint",
+          "fingerprint": "fp-p-a1",
+          "status": "pending",
+          "created_at": "2026-12-07 09:00:00",
+          "updated_at": "2026-12-07 09:00:00",
+          "module": "src/events",
+          "title": "Add check hint for src/events",
+          "rationale": "2 confirmed review findings",
+          "evidence": [
+            {
+              "task_id": "shared-1",
+              "finding_id": 1,
+              "source": "tp_fixed"
+            }
+          ],
+          "payload": {
+            "hint_id": "hint-p-a1",
+            "globs": [
+              "src/events/*.py"
+            ],
+            "kind": "check",
+            "category": "correctness",
+            "roles": [
+              "worker",
+              "reviewer"
+            ],
+            "text": "Check bounds"
+          },
+          "slug": "alpha"
+        },
+        {
+          "id": "p-b1",
+          "kind": "path_hint",
+          "fingerprint": "fp-p-b1",
+          "status": "pending",
+          "created_at": "2026-12-07 09:00:00",
+          "updated_at": "2026-12-07 09:00:00",
+          "module": "src/api",
+          "title": "Add check hint for src/api",
+          "rationale": "2 confirmed review findings",
+          "evidence": [
+            {
+              "task_id": "shared-1",
+              "finding_id": 1,
+              "source": "tp_fixed"
+            }
+          ],
+          "payload": {
+            "hint_id": "hint-p-b1",
+            "globs": [
+              "src/api/*.py"
+            ],
+            "kind": "check",
+            "category": "correctness",
+            "roles": [
+              "worker",
+              "reviewer"
+            ],
+            "text": "Check bounds"
+          },
+          "slug": "beta"
+        }
+      ],
+      "ranges": {
+        "7d": {
+          "summary": {
+            "tasks": 2,
+            "code_tasks": 2,
+            "merged_tasks": 2,
+            "reviewed_tasks": 2,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 0,
+            "reworks_48h": 0,
+            "review_rounds": 2,
+            "findings_total": 2,
+            "tp_fixed": 2,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 3.0,
+            "reviewer_usd": 1.5,
+            "relay_turns": 4
+          },
+          "pm_relay": {
+            "turns": 4,
+            "relay_turns": 3,
+            "one_step_relay_rate": 0.6667,
+            "async_rate": 0.0,
+            "pre_busy_rate": 0.25,
+            "hop1_p50_ms": 1000,
+            "hop1_p90_ms": 2000,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 4,
+                "relay_turns": 3,
+                "pre_busy_rate": 0.25,
+                "hop1_p50_ms": 1000,
+                "hop1_p90_ms": 2000,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 0.6667,
+                "async_rate": 0.0
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/api",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 3.0,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/events",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 1.5,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 2,
+              "reviewed_tasks": 2,
+              "tp_rounds": 2,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.0,
+              "tp_findings": 2,
+              "reviewer_usd": 1.5,
+              "usd_per_tp": 0.75
+            }
+          ]
+        },
+        "30d": {
+          "summary": {
+            "tasks": 3,
+            "code_tasks": 3,
+            "merged_tasks": 3,
+            "reviewed_tasks": 3,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 1,
+            "reworks_48h": 0,
+            "review_rounds": 3,
+            "findings_total": 3,
+            "tp_fixed": 3,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 3.5,
+            "reviewer_usd": 1.75,
+            "relay_turns": 5
+          },
+          "pm_relay": {
+            "turns": 5,
+            "relay_turns": 4,
+            "one_step_relay_rate": 0.75,
+            "async_rate": 0.25,
+            "pre_busy_rate": 0.2,
+            "hop1_p50_ms": 300,
+            "hop1_p90_ms": 2000,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 5,
+                "relay_turns": 4,
+                "pre_busy_rate": 0.2,
+                "hop1_p50_ms": 300,
+                "hop1_p90_ms": 2000,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 0.75,
+                "async_rate": 0.25
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/api",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 3.0,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/events",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 1.5,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/ui",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 0.75,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 1,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 3,
+              "reviewed_tasks": 3,
+              "tp_rounds": 3,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.3333,
+              "tp_findings": 3,
+              "reviewer_usd": 1.75,
+              "usd_per_tp": 0.5833
+            }
+          ]
+        },
+        "all": {
+          "summary": {
+            "tasks": 4,
+            "code_tasks": 4,
+            "merged_tasks": 4,
+            "reviewed_tasks": 4,
+            "no_review_tasks": 0,
+            "auto_triaged_tasks": 0,
+            "verify_fails": 1,
+            "reworks_48h": 0,
+            "review_rounds": 4,
+            "findings_total": 4,
+            "tp_fixed": 4,
+            "tp_test_fix": 0,
+            "fp_overruled": 0,
+            "unmodified": 0,
+            "worker_usd": 4.0,
+            "reviewer_usd": 2.0,
+            "relay_turns": 6
+          },
+          "pm_relay": {
+            "turns": 6,
+            "relay_turns": 5,
+            "one_step_relay_rate": 0.8,
+            "async_rate": 0.2,
+            "pre_busy_rate": 0.1667,
+            "hop1_p50_ms": 300,
+            "hop1_p90_ms": 1000,
+            "hop2_p50_ms": 200,
+            "hop2_p90_ms": 200,
+            "hop3_p50_ms": 300,
+            "hop3_p90_ms": 300,
+            "hop4_p50_ms": 400,
+            "hop4_p90_ms": 400,
+            "by_model": [
+              {
+                "pm_engine": "claude",
+                "pm_model": "model-pm",
+                "turns": 6,
+                "relay_turns": 5,
+                "pre_busy_rate": 0.1667,
+                "hop1_p50_ms": 300,
+                "hop1_p90_ms": 1000,
+                "hop2_p50_ms": 200,
+                "hop2_p90_ms": 200,
+                "hop3_p50_ms": 300,
+                "hop3_p90_ms": 300,
+                "hop4_p50_ms": 400,
+                "hop4_p90_ms": 400,
+                "one_step_relay_rate": 0.8,
+                "async_rate": 0.2
+              }
+            ]
+          },
+          "module_profile_roi": [
+            {
+              "module": "src/events",
+              "initial_profile": "standard",
+              "tasks": 2,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 1.125,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/api",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 3.0,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 0,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            },
+            {
+              "module": "src/ui",
+              "initial_profile": "standard",
+              "tasks": 1,
+              "fpr": 0.0,
+              "retry_or_escalate_rate": 1.0,
+              "mean_total_usd": 0.75,
+              "mean_source_lines": 20.0,
+              "verify_escapes": 1,
+              "reworks_48h": 0,
+              "recommend_profile": ""
+            }
+          ],
+          "review_gate": {
+            "ungated_tasks": 0,
+            "ungated_escapes": 0,
+            "escape_rate": 0.0,
+            "by_module": []
+          },
+          "reviewer_models": [
+            {
+              "worker_profile": "standard",
+              "reviewer_kind": "claude",
+              "reviewer_model": "model-review",
+              "rounds": 4,
+              "reviewed_tasks": 4,
+              "tp_rounds": 4,
+              "fp_overruled_rounds": 0,
+              "precision": 1.0,
+              "escape_rate": 0.25,
+              "tp_findings": 4,
+              "reviewer_usd": 2.0,
+              "usd_per_tp": 0.5
+            }
+          ]
+        }
+      }
+    }
+  }
+}

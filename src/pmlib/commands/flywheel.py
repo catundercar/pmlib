@@ -1,4 +1,4 @@
-"""Data flywheel CLI commands (`pm.py flywheel sync | stats | findings | proposals | apply | dismiss | undo | run | ingest | export-dataset | eval-router`). Layer 4.
+"""Data flywheel CLI commands (`pm.py flywheel sync | stats | view | findings | proposals | apply | dismiss | undo | run | ingest | export-dataset | eval-router`). Layer 4.
 
 Bridges Layer 4 `views/tokens_cache.py` & `views/tokens.py` thread-level Token/USD costs into
 Layer 2 `FlywheelStore.sync(costs=...)` so Layer 2 never imports `views`.
@@ -8,17 +8,19 @@ from __future__ import annotations
 from collections import defaultdict
 import contextlib
 import datetime
+import json
 from pathlib import Path
 import sqlite3
 import sys
-from typing import Any
+from typing import Any, Mapping
 
 from ..context import Context
+from ..contracts import FLYWHEEL_CONTRACT_VERSION
 from ..errors import IdentityError, PmError, Refused, StoreError
 from ..helpers.service import HelperStartRequest, Helpers
 from ..home import project_slug
 from ..ledger.ledger import Ledger
-from ..project.flywheel import FlywheelStore
+from ..project.flywheel import FlywheelStore, compute_flywheel_stats, merge_stats_rows
 from ..project.flywheel_export import (
     DEFAULT_MAX_TOKENS,
     SHADOW_GATE_THRESHOLD,
@@ -32,13 +34,15 @@ from ..project.flywheel_ops import (
     flywheel_config,
 )
 from ..project.project import ProjectRegistry
-from ..store import valid_slug
+from ..store import file_lock, lock_file, unlock_file, valid_slug, write_atomic
 from ..views.tokens import _attribute_files, _build_project_index, estimate_cost_and_savings
 from ..views.tokens_cache import sync_token_cache
 from .emit import exit_with
 
 FLYWHEEL_RANGES = ("7d", "30d", "all")
 PROPOSAL_STATUS_CHOICES = ("pending", "applied", "dismissed", "undone", "all")
+ALL_PROJECTS_KEY = "__all__"
+FLYWHEEL_CACHE_MODE = 0o600
 
 FLYWHEEL_HELPER_PROMPT_EN = """You are inducing concise path-specific review hints from confirmed flywheel findings.
 
@@ -260,6 +264,253 @@ def _pct(val: float | None) -> str:
     return f"{val * 100:.1f}%"
 
 
+# --- Pre-sliced read model (`pm.py flywheel view`) and its `cache/flywheel-analytics.json` ---
+
+def _view_slice(stats: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "summary": stats["summary"],
+        "pm_relay": stats["pm_relay"],
+        "module_profile_roi": stats["module_profile_roi"],
+        "review_gate": stats["review_gate"],
+        "reviewer_models": stats["reviewer_models"],
+    }
+
+
+def _pending_proposals(ctx: Context, slug: str, repo: str) -> list[dict[str, Any]]:
+    items = FlywheelProposals(ctx, slug=slug, repo=repo).list_proposals(status="pending")
+    return [{**p, "slug": slug} for p in items]
+
+
+def _view_projects(ctx: Context, project_arg: str | None) -> list[tuple[str, dict[str, Any]]]:
+    """`(slug, registration)` for `--project <slug>` or every active (non-archived) registered project."""
+    if project_arg:
+        slug, repo = _resolve_project(ctx, project_arg)
+        rec = dict(ctx.store.registration(slug) or {})
+        rec.setdefault("repo", repo)
+        return [(slug, rec)]
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for rec in ProjectRegistry(ctx).pm_records():
+        if rec.get("archived"):
+            continue
+        slug = str(rec.get("slug") or project_slug(rec.get("repo") or ""))
+        if not valid_slug(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        out.append((slug, rec))
+    return sorted(out, key=lambda kv: kv[0])
+
+
+def flywheel_view(
+    ctx: Context,
+    *,
+    project: str | None = None,
+    sync: bool = True,
+    costs: bool = True,
+) -> dict[str, Any]:
+    """One pre-sliced payload: per project and `__all__`, every `7d/30d/all` window plus pending proposals.
+
+    Reads only the project flywheel ledgers (incremental sync, no PM wake, no `pm.py state` path); without
+    `--project` it also replaces `<PM_HOME>/cache/flywheel-analytics.json` atomically.
+    """
+    t0 = ctx.clock.monotonic()
+    if not flywheel_config(ctx)["enabled"]:
+        # Gate closed: no ledger is opened or created and no cache is written.
+        return {
+            "contract_version": FLYWHEEL_CONTRACT_VERSION,
+            "version": 1,
+            "enabled": False,
+            "generated_at": ctx.clock.now_sec(),
+            "scope": str(project or "all"),
+        }
+    targets = _view_projects(ctx, project)
+    thread_costs = load_thread_costs(ctx, "") if (sync and costs and targets) else None
+    rows_by_range: dict[str, dict[str, Any]] = {rn: {} for rn in FLYWHEEL_RANGES}
+    projects: dict[str, Any] = {}
+    for slug, rec in targets:
+        repo = str(rec.get("repo") or "")
+        entry: dict[str, Any] = {
+            "slug": slug,
+            "project": str(rec.get("project") or rec.get("display_name") or slug),
+            "pm_name": str(rec.get("name") or ""),
+            "archived": bool(rec.get("archived")),
+            "error": "",
+            "pending_proposals_count": 0,
+            "proposals": [],
+            "ranges": {},
+        }
+        try:
+            store = FlywheelStore(ctx, slug=slug, repo=repo)
+            if sync:
+                store.sync(costs=thread_costs)
+            mine = {rn: store.stats_rows(range_name=rn) for rn in FLYWHEEL_RANGES}
+        except (StoreError, sqlite3.Error, OSError) as err:
+            # A failing project contributes to no window of `__all__`, not to some of them.
+            entry["error"] = str(err)[:200]
+            mine = {rn: {} for rn in FLYWHEEL_RANGES}
+        else:
+            for rn in FLYWHEEL_RANGES:
+                rows_by_range[rn][slug] = mine[rn]
+        entry["ranges"] = {rn: _view_slice(compute_flywheel_stats(mine[rn])) for rn in FLYWHEEL_RANGES}
+        projects[slug] = entry
+
+    projects[ALL_PROJECTS_KEY] = {
+        "slug": ALL_PROJECTS_KEY,
+        "project": ctx.config.tr("All projects", "全部项目") if ctx.config is not None else "All projects",
+        "pm_name": "",
+        "archived": False,
+        "error": "",
+        "pending_proposals_count": 0,
+        "proposals": [],
+        "ranges": {
+            rn: _view_slice(compute_flywheel_stats(merge_stats_rows(rows_by_range[rn])))
+            for rn in FLYWHEEL_RANGES
+        },
+    }
+    scope = targets[0][0] if project and targets else "all"
+    payload: dict[str, Any] = {
+        "contract_version": FLYWHEEL_CONTRACT_VERSION,
+        "version": 1,
+        "enabled": True,
+        "generated_at": ctx.clock.now_sec(),
+        "proposals_updated_at": ctx.clock.now_sec(),
+        "scan_ms": max(0, int(round((ctx.clock.monotonic() - t0) * 1000.0))),
+        "scope": scope,
+        "synced": bool(sync),
+        "lang": ctx.config.tr("en", "zh") if ctx.config is not None else "en",
+        "ranges": list(FLYWHEEL_RANGES),
+        "projects": projects,
+    }
+    repos = {slug: str(rec.get("repo") or "") for slug, rec in targets}
+    if project:
+        _attach_pending(ctx, projects, repos)
+        return payload
+    with file_lock(ctx.home.flywheel_analytics_lock, timeout=10.0, lock_fn=lock_file, unlock_fn=unlock_file):
+        # Read pending proposals only now, under the cache lock, so an `apply`/`dismiss` that finished while the
+        # stats were computed is never written back as still pending.
+        _attach_pending(ctx, projects, repos)
+        _write_flywheel_cache(ctx, payload)
+    return payload
+
+
+def _attach_pending(ctx: Context, projects: dict[str, Any], repos: Mapping[str, str]) -> None:
+    merged: list[dict[str, Any]] = []
+    for slug in sorted(repos):
+        pending = _pending_proposals(ctx, slug, repos[slug])
+        projects[slug]["proposals"] = pending
+        projects[slug]["pending_proposals_count"] = len(pending)
+        merged.extend(pending)
+    projects[ALL_PROJECTS_KEY]["proposals"] = merged
+    projects[ALL_PROJECTS_KEY]["pending_proposals_count"] = len(merged)
+
+
+def _write_flywheel_cache(ctx: Context, payload: Mapping[str, Any]) -> None:
+    write_atomic(
+        ctx.home.flywheel_analytics_cache,
+        (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"),
+        mode=FLYWHEEL_CACHE_MODE,
+    )
+
+
+def refresh_flywheel_cache_proposals(ctx: Context, slug: str, repo: str) -> str:
+    """After `apply`/`dismiss`, rewrite the cached pending proposals of `slug` (and `__all__`) in place.
+
+    Returns `disabled` (`flywheel.enabled` is not true: the cache is not touched), `refreshed`, `absent` (no cache yet),
+    or `invalidated` (unreadable cache or a project it does not
+    hold: the file is removed so the next `flywheel view` rebuilds it). Stats slices are left untouched.
+    """
+    if not flywheel_config(ctx)["enabled"]:
+        return "disabled"
+    path = ctx.home.flywheel_analytics_cache
+    with file_lock(ctx.home.flywheel_analytics_lock, timeout=10.0, lock_fn=lock_file, unlock_fn=unlock_file):
+        if not path.is_file():
+            return "absent"
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            projects = doc["projects"]
+            entry = projects[slug]
+            all_entry = projects[ALL_PROJECTS_KEY]
+            if not (isinstance(entry, dict) and isinstance(all_entry, dict)):
+                raise TypeError("project entry is not an object")
+        except (OSError, ValueError, KeyError, TypeError):
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return "invalidated"
+        pending = _pending_proposals(ctx, slug, repo)
+        entry["proposals"] = pending
+        entry["pending_proposals_count"] = len(pending)
+        merged: list[dict[str, Any]] = []
+        for key in sorted(k for k in projects if k != ALL_PROJECTS_KEY):
+            items = projects[key].get("proposals") if isinstance(projects[key], dict) else None
+            merged.extend(p for p in items or () if isinstance(p, dict))
+        all_entry["proposals"] = merged
+        all_entry["pending_proposals_count"] = len(merged)
+        doc["proposals_updated_at"] = ctx.clock.now_sec()
+        _write_flywheel_cache(ctx, doc)
+        return "refreshed"
+
+
+def _proposal_receipt(
+    ctx: Context, action: str, slug: str, repo: str, proposal_id: str, res: Mapping[str, Any]
+) -> dict[str, Any]:
+    dry_run = bool(res.get("dry_run"))
+    cache_state = "skipped" if dry_run else refresh_flywheel_cache_proposals(ctx, slug, repo)
+    pending = FlywheelProposals(ctx, slug=slug, repo=repo).list_proposals(status="pending")
+    return {
+        **res,
+        "ok": True,
+        "action": action,
+        "proposal_id": proposal_id,
+        "slug": slug,
+        "pending_proposals_count": len(pending),
+        "cache": cache_state,
+    }
+
+
+def _fail_json(ctx: Context, action: str, slug: str, proposal_id: str, err: PmError) -> None:
+    ctx.out.json({
+        "ok": False,
+        "action": action,
+        "proposal_id": proposal_id,
+        "slug": slug,
+        "error": str(err),
+    })
+    sys.exit(err.code or 1)
+
+
+def cmd_flywheel_view(a: Any, ctx: Context | None = None) -> None:
+    ctx = Context.from_env() if ctx is None else ctx
+    try:
+        data = flywheel_view(
+            ctx,
+            project=getattr(a, "project", None),
+            sync=not getattr(a, "no_sync", False),
+            costs=not getattr(a, "no_costs", False),
+        )
+    except (StoreError, IdentityError):
+        raise
+    except PmError as err:
+        exit_with(ctx, err)
+    if getattr(a, "json", False):
+        ctx.out.json(data)
+        return
+    if not data.get("enabled"):
+        ctx.out.line(ctx.config.tr(
+            "flywheel view is disabled (set flywheel.enabled to true in config.json on this machine)",
+            "飞轮视图未开启（仅在本机 config.json 中把 flywheel.enabled 设为 true 后生效）",
+        ))
+        return
+    for key, entry in data["projects"].items():
+        s = entry["ranges"]["30d"]["summary"]
+        r = entry["ranges"]["30d"]["pm_relay"]
+        err_part = f" error={entry['error']}" if entry.get("error") else ""
+        ctx.out.line(
+            f"flywheel view ({key}, 30d): {s['tasks']} tasks, {s['review_rounds']} rounds, "
+            f"relay {r['turns']} turns hop1 p50={r['hop1_p50_ms']}ms, "
+            f"pending proposals {entry['pending_proposals_count']}{err_part}"
+        )
+
+
 def cmd_flywheel_sync(a: Any, ctx: Context | None = None) -> None:
     ctx = Context.from_env() if ctx is None else ctx
     slug, repo = _resolve_project(ctx, getattr(a, "project", None))
@@ -424,9 +675,12 @@ def cmd_flywheel_apply(a: Any, ctx: Context | None = None) -> None:
     except (StoreError, IdentityError):
         raise
     except PmError as err:
+        if getattr(a, "json", False):
+            _fail_json(ctx, "apply", slug, str(a.id), err)
         exit_with(ctx, err)
+    receipt = _proposal_receipt(ctx, "apply", slug, props.repo, str(res.get("id") or a.id), res)
     if getattr(a, "json", False):
-        ctx.out.json(res)
+        ctx.out.json(receipt)
         return
     prefix = "dry-run " if res["dry_run"] else ""
     run_part = f" (run={res['run_id']})" if res.get("run_id") else ""
@@ -442,9 +696,12 @@ def cmd_flywheel_dismiss(a: Any, ctx: Context | None = None) -> None:
     except (StoreError, IdentityError):
         raise
     except PmError as err:
+        if getattr(a, "json", False):
+            _fail_json(ctx, "dismiss", slug, str(a.id), err)
         exit_with(ctx, err)
+    receipt = _proposal_receipt(ctx, "dismiss", slug, props.repo, str(res.get("id") or a.id), res)
     if getattr(a, "json", False):
-        ctx.out.json(res)
+        ctx.out.json(receipt)
         return
     ctx.out.line(f"flywheel dismiss ({slug}): {res['id']} blacklisted ({res['fingerprint']})")
 
@@ -649,6 +906,7 @@ def cmd_flywheel(a: Any, ctx: Context | None = None) -> None:
     handlers = {
         "sync": cmd_flywheel_sync,
         "stats": cmd_flywheel_stats,
+        "view": cmd_flywheel_view,
         "findings": cmd_flywheel_findings,
         "proposals": cmd_flywheel_proposals,
         "apply": cmd_flywheel_apply,
@@ -680,6 +938,14 @@ def register_flywheel_commands(sub: Any) -> None:
     fstats.add_argument("--no-sync", action="store_true", help="query existing flywheel.sqlite3 without running sync first")
     fstats.add_argument("--no-costs", action="store_true", help="skip reading thread-level costs from token-usage-v1.db")
     fstats.add_argument("--json", action="store_true", help="print JSON output")
+
+    fview = fsub.add_parser(
+        "view", help="pre-sliced 7d/30d/all stats + pending proposals per project and __all__ (writes the analytics cache)"
+    )
+    fview.add_argument("--project", default=None, help="only this project slug, name, or folder (cache is not written)")
+    fview.add_argument("--no-sync", action="store_true", help="read existing flywheel.sqlite3 without syncing first")
+    fview.add_argument("--no-costs", action="store_true", help="skip reading thread-level costs from token-usage-v1.db")
+    fview.add_argument("--json", action="store_true", help="print JSON output")
 
     ffind = fsub.add_parser("findings", help="list attributed review findings")
     ffind.add_argument("--project", default=None, help="project slug, name, or folder")

@@ -575,6 +575,16 @@
         "paused_from": { "type": "string" },
         "answered": { "type": "boolean" },
         "asked_at": { "type": "string" },
+        "options": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "option_notes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "recommended": { "type": "boolean" },
+        "recommended_index": { "type": "integer", "minimum": 0 },
         "review_of": { "type": "string" },
         "escalations": {
           "type": "array",

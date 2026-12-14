@@ -76,8 +76,8 @@ def request_model(paths, options, env, prompt, timeout, *, engine="agy"):
     return _native_request(paths, options, prompt, deadline, timeout, engine, native_env, env)
 
 
-VERIFIED_VERSIONS = {"agy": b"1.5.21", "claude": b"2.1.333 (Claude Code)",
-                     "pi": b"1.3.0", "codex": b"codex-cli 0.171.0"}
+VERIFIED_VERSIONS = {"agy": b"1.5.29", "claude": b"2.1.346 (Claude Code)",
+                     "pi": b"1.3.0", "codex": b"codex-cli 0.174.0"}
 
 
 def verified_engine(engine, work, env, timeout):

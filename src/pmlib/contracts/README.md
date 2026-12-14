@@ -9,6 +9,7 @@
 | `state` (`pm.py state` / `dash_state`) | `pmlib.views.state` | `state.schema.json` | `fixtures/state.fixture.json` | `1` |
 | `tokens` (`pm.py tokens --json` / `token_analytics`) | `pmlib.views.tokens` | `tokens.schema.json` | `fixtures/tokens.fixture.json` | `1` |
 | `remote-states` (`<ledger_home>/cache/remote-states.json`) | `mods/pm-nav` (`WRITE_REMOTE_CACHE`) | `remote-states.schema.json` | `fixtures/remote-states.fixture.json` | `1` |
+| `flywheel` (`pm.py flywheel view --json` / `<ledger_home>/cache/flywheel-analytics.json`) | `pmlib.commands.flywheel.flywheel_view` | `flywheel.schema.json` | `fixtures/flywheel.fixture.json` | `1` |
 
 ## Versioning Policy
 
@@ -53,6 +54,14 @@ weighted_tokens = round(
 2. **Envelope**: `{"contract_version": 1, "at": <epoch_ms>, "states": {<machine>: <state_payload>}}`. Readers tolerate legacy `{at, states}` envelopes (and `pm-list` tolerates bare `{machine: state}` maps) during transition, and return `null` on unreadable/corrupt payloads so callers retain the last good snapshot.
 3. **Read-failure retention**: When a connected machine's poll fails or returns invalid JSON, `pm-nav` retains its previous snapshot in `remoteStates` rather than dropping it. Only machines no longer in `connected` state are deleted.
 4. **Locking & atomic replacement**: `WRITE_REMOTE_CACHE` acquires an exclusive advisory lock on `<cache_dir>/.remote-states.lock` (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows; lock file is never unlinked), rejects stale writes where `existing.at > at` (unless `existing.at > now_ms + 60_000`, allowing recovery after a system clock rollback), skips unchanged `states` rewrites, writes to a sibling temporary file with `flush()` + `os.fsync()`, and atomically replaces `remote-states.json` via `os.replace()` (with Windows sharing-violation retry).
+
+## Flywheel Read Model (`flywheel-analytics.json`)
+
+- **Local-only gate**: nothing is built unless this machine's `config.json` has `"flywheel": {"enabled": true}` (literal `true`; default `false`). Closed, `pm.py flywheel view` opens or creates no ledger, writes no cache and returns `{contract_version, version, enabled: false, generated_at, scope}`; `apply|dismiss` receipts report `cache: "disabled"`. The cache file is always written with mode `0600`.
+- One payload holds every active (non-archived) project plus the `__all__` bucket, each with `7d`, `30d` and `all` slices (`summary`, `pm_relay`, `module_profile_roi`, `review_gate`, `reviewer_models`) and its `pending` proposals tagged with `slug`.
+- `__all__` slices are computed from the merged raw rows of all projects (task ids namespaced `<slug>/<task_id>`), so hop P50/P90 are exact, not averages of per-project percentiles.
+- Only a full `pm.py flywheel view` (no `--project`) replaces the cache, atomically, under `cache/flywheel-analytics.lock`; pending proposals are read after taking that lock, so a concurrent `apply|dismiss` is never written back as pending. A project whose ledger cannot be read reports `error`, has empty slices and is left out of every `__all__` window. `pm.py flywheel apply|dismiss` rewrites only the cached proposal lists and `proposals_updated_at`; an unreadable cache is removed so the next view rebuilds it.
+- `apply|dismiss --json` receipts follow `$defs/receipt`: `{ok, action, proposal_id, slug, pending_proposals_count, cache}` on top of the legacy result keys; a failure prints `{ok: false, action, proposal_id, slug, error}` and exits non-zero.
 
 ## Regenerating Golden Fixtures
 

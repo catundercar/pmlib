@@ -1,0 +1,839 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dudu.local/contracts/flywheel.schema.json",
+  "title": "pm.py flywheel view --json contract",
+  "description": "Cross-language contract for `pm.py flywheel view --json` and `<PM_HOME>/cache/flywheel-analytics.json`: per project and the `__all__` bucket, `7d/30d/all` flywheel slices plus pending proposals. `__all__` slices are computed from merged raw rows, so its percentiles are exact, not averages of project percentiles. Local-only: produced only when `flywheel.enabled` is `true` in this machine's config.json; otherwise the disabled shape. The cache file is written with mode 0600.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/disabled"
+    },
+    {
+      "$ref": "#/$defs/view"
+    }
+  ],
+  "$defs": {
+    "view": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "version",
+        "enabled",
+        "generated_at",
+        "proposals_updated_at",
+        "scan_ms",
+        "scope",
+        "synced",
+        "lang",
+        "ranges",
+        "projects"
+      ],
+      "properties": {
+        "contract_version": {
+          "type": "integer",
+          "const": 1,
+          "description": "Incremented only on breaking changes."
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "enabled": {
+          "type": "boolean",
+          "const": true
+        },
+        "machine": {
+          "type": "string"
+        },
+        "generated_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"
+        },
+        "proposals_updated_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$",
+          "description": "Last time the proposal lists were rewritten (a view build, or `flywheel apply|dismiss`). Stats slices keep `generated_at`."
+        },
+        "scan_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "description": "`all`, or the single project slug of `--project`."
+        },
+        "synced": {
+          "type": "boolean"
+        },
+        "lang": {
+          "type": "string",
+          "enum": [
+            "en",
+            "zh"
+          ]
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "7d",
+              "30d",
+              "all"
+            ]
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "projects": {
+          "type": "object",
+          "required": [
+            "__all__"
+          ],
+          "minProperties": 1,
+          "properties": {
+            "__all__": {
+              "$ref": "#/$defs/project"
+            }
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/project"
+          }
+        }
+      }
+    },
+    "disabled": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "`flywheel.enabled` is not `true` in this machine's config.json: nothing was read, created or cached.",
+      "required": [
+        "contract_version",
+        "version",
+        "enabled",
+        "generated_at",
+        "scope"
+      ],
+      "properties": {
+        "contract_version": {
+          "type": "integer",
+          "const": 1,
+          "description": "Incremented only on breaking changes."
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "enabled": {
+          "type": "boolean",
+          "const": false
+        },
+        "generated_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "machine": {
+          "type": "string"
+        }
+      }
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slug",
+        "project",
+        "pm_name",
+        "archived",
+        "error",
+        "pending_proposals_count",
+        "proposals",
+        "ranges"
+      ],
+      "properties": {
+        "slug": {
+          "type": "string",
+          "minLength": 1
+        },
+        "project": {
+          "type": "string"
+        },
+        "pm_name": {
+          "type": "string"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string",
+          "description": "Empty unless this project's ledger could not be read; its slices are then empty."
+        },
+        "pending_proposals_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "proposals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/proposal"
+          }
+        },
+        "ranges": {
+          "$ref": "#/$defs/ranges"
+        }
+      }
+    },
+    "ranges": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "7d",
+        "30d",
+        "all"
+      ],
+      "properties": {
+        "7d": {
+          "$ref": "#/$defs/slice"
+        },
+        "30d": {
+          "$ref": "#/$defs/slice"
+        },
+        "all": {
+          "$ref": "#/$defs/slice"
+        }
+      }
+    },
+    "slice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "pm_relay",
+        "module_profile_roi",
+        "review_gate",
+        "reviewer_models"
+      ],
+      "properties": {
+        "summary": {
+          "$ref": "#/$defs/summary"
+        },
+        "pm_relay": {
+          "$ref": "#/$defs/pm_relay"
+        },
+        "module_profile_roi": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/module_profile"
+          }
+        },
+        "review_gate": {
+          "$ref": "#/$defs/review_gate"
+        },
+        "reviewer_models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reviewer_model"
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tasks",
+        "code_tasks",
+        "merged_tasks",
+        "reviewed_tasks",
+        "no_review_tasks",
+        "auto_triaged_tasks",
+        "verify_fails",
+        "reworks_48h",
+        "review_rounds",
+        "findings_total",
+        "tp_fixed",
+        "tp_test_fix",
+        "fp_overruled",
+        "unmodified",
+        "worker_usd",
+        "reviewer_usd",
+        "relay_turns"
+      ],
+      "properties": {
+        "tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "code_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "merged_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reviewed_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "no_review_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "auto_triaged_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verify_fails": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reworks_48h": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "review_rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "findings_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tp_fixed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tp_test_fix": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fp_overruled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unmodified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "worker_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reviewer_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "relay_turns": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "pm_relay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "turns",
+        "relay_turns",
+        "one_step_relay_rate",
+        "async_rate",
+        "pre_busy_rate",
+        "hop1_p50_ms",
+        "hop1_p90_ms",
+        "hop2_p50_ms",
+        "hop2_p90_ms",
+        "hop3_p50_ms",
+        "hop3_p90_ms",
+        "hop4_p50_ms",
+        "hop4_p90_ms",
+        "by_model"
+      ],
+      "properties": {
+        "turns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "relay_turns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "one_step_relay_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "async_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "pre_busy_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "hop1_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop1_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop2_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop2_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop3_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop3_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop4_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop4_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_model": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relay_model"
+          }
+        }
+      }
+    },
+    "relay_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pm_engine",
+        "pm_model",
+        "turns",
+        "relay_turns",
+        "pre_busy_rate",
+        "hop1_p50_ms",
+        "hop1_p90_ms",
+        "hop2_p50_ms",
+        "hop2_p90_ms",
+        "hop3_p50_ms",
+        "hop3_p90_ms",
+        "hop4_p50_ms",
+        "hop4_p90_ms",
+        "one_step_relay_rate",
+        "async_rate"
+      ],
+      "properties": {
+        "pm_engine": {
+          "type": "string"
+        },
+        "pm_model": {
+          "type": "string"
+        },
+        "turns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "relay_turns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pre_busy_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "hop1_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop1_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop2_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop2_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop3_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop3_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop4_p50_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hop4_p90_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "one_step_relay_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "async_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "module_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "module",
+        "initial_profile",
+        "tasks",
+        "fpr",
+        "retry_or_escalate_rate",
+        "mean_total_usd",
+        "mean_source_lines",
+        "verify_escapes",
+        "reworks_48h",
+        "recommend_profile"
+      ],
+      "properties": {
+        "module": {
+          "type": "string"
+        },
+        "initial_profile": {
+          "type": "string"
+        },
+        "tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fpr": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "retry_or_escalate_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "mean_total_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "mean_source_lines": {
+          "type": "number",
+          "minimum": 0
+        },
+        "verify_escapes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reworks_48h": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "recommend_profile": {
+          "type": "string",
+          "enum": [
+            "",
+            "hard",
+            "standard"
+          ]
+        }
+      }
+    },
+    "review_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ungated_tasks",
+        "ungated_escapes",
+        "escape_rate",
+        "by_module"
+      ],
+      "properties": {
+        "ungated_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ungated_escapes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escape_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "by_module": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gate_module"
+          }
+        }
+      }
+    },
+    "gate_module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "module",
+        "tasks",
+        "verify_fails",
+        "reworks_48h",
+        "pm_caught",
+        "escapes",
+        "escape_rate",
+        "tighten_candidate"
+      ],
+      "properties": {
+        "module": {
+          "type": "string"
+        },
+        "tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verify_fails": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reworks_48h": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pm_caught": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escapes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escape_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "tighten_candidate": {
+          "type": "boolean"
+        }
+      }
+    },
+    "reviewer_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "worker_profile",
+        "reviewer_kind",
+        "reviewer_model",
+        "rounds",
+        "reviewed_tasks",
+        "tp_rounds",
+        "fp_overruled_rounds",
+        "precision",
+        "escape_rate",
+        "tp_findings",
+        "reviewer_usd",
+        "usd_per_tp"
+      ],
+      "properties": {
+        "worker_profile": {
+          "type": "string"
+        },
+        "reviewer_kind": {
+          "type": "string"
+        },
+        "reviewer_model": {
+          "type": "string"
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reviewed_tasks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tp_rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fp_overruled_rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "precision": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "escape_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "tp_findings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reviewer_usd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "usd_per_tp": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "proposal": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "A pending proposal from `flywheel/proposals.json`, tagged with its project `slug`. Extra keys are kept as written by `pmlib`.",
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "slug",
+        "module",
+        "title",
+        "evidence",
+        "payload"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "path_hint",
+            "graduate_verify",
+            "risk_path",
+            "profile_recommend"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "const": "pending"
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "payload": {
+          "type": "object"
+        }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "ok",
+        "action",
+        "proposal_id",
+        "slug"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "apply",
+            "dismiss"
+          ]
+        },
+        "proposal_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pending_proposals_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache": {
+          "type": "string",
+          "enum": [
+            "refreshed",
+            "absent",
+            "invalidated",
+            "skipped",
+            "disabled"
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
