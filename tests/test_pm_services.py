@@ -30,6 +30,7 @@ from pmlib.project.services import Services, group_members, hc_terminal_name, pr
 from tests.fakes import make_ctx
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "src" / "pm.py"
+LISTENER = Path(__file__).resolve().parent / "http_listener.py"
 POSIX = os.name == "posix"
 
 
@@ -81,6 +82,15 @@ def _serves(port):
             return res.status == 200
     except OSError:
         return False
+
+
+def _why_not(port):
+    """What one more request says, for the message of a failed wait."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
+            return f"port {port} answers {res.status} now"
+    except OSError as exc:
+        return f"port {port}: {exc!r}"
 
 
 SERVICE = {"pid": 4242, "command": "npm run dev", "kind": "service", "age_s": 900, "ports": [5173]}
@@ -357,7 +367,7 @@ class RealProcessClassification(unittest.TestCase):
         self.port = _free_port()
         script = (
             "import os, subprocess, sys, time\n"
-            f"srv = subprocess.Popen([sys.executable, '-m', 'http.server', '{self.port}', '--bind', '127.0.0.1'],"
+            f"srv = subprocess.Popen([sys.executable, {str(LISTENER)!r}, '{self.port}'],"
             " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
             "job = subprocess.Popen(['sleep', '300'], start_new_session=True)\n"
             "watch = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)', '--watch'],"
@@ -369,7 +379,7 @@ class RealProcessClassification(unittest.TestCase):
                                       start_new_session=True)
         self.addCleanup(self._cleanup)
         self.srv, self.job, self.watch = map(int, self.agent.stdout.readline().split())
-        self.assertTrue(_wait(lambda: _serves(self.port)))
+        self.assertTrue(_wait(lambda: _serves(self.port)), _why_not(self.port))
         self.info = {"pid": self.agent.pid, "status": {"app": "codex", "state": "idle"}}
 
     def _cleanup(self):
@@ -419,10 +429,10 @@ class HostedServiceOutlivesTerminalHangup(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HC_", "HERDR", "CLAUDE", "PM_"))}
         env["PM_HOME"] = str(home)
         script = (
-            f"{sys.executable} -m http.server {inline_port} --bind 127.0.0.1 >/dev/null 2>&1 &\n"
+            f"{sys.executable} {LISTENER} {inline_port} >/dev/null 2>&1 &\n"
             f"echo $! > {tmp}/inline.pid\n"
             f"{sys.executable} {LAUNCHER} service start web --json -- "
-            f"{sys.executable} -m http.server {hosted_port} --bind 127.0.0.1 > {tmp}/start.json 2> {tmp}/start.err\n"
+            f"{sys.executable} {LISTENER} {hosted_port} > {tmp}/start.json 2> {tmp}/start.err\n"
             f"touch {tmp}/ready\n"
             "exec sleep 300\n"
         )
@@ -451,7 +461,8 @@ class HostedServiceOutlivesTerminalHangup(unittest.TestCase):
             started = (tmp / "start.json").read_text()
             self.assertTrue(started, (tmp / "start.err").read_text())
             hosted = json.loads(started)["pid"]
-            self.assertTrue(_wait(lambda: _serves(inline_port) and _serves(hosted_port)))
+            self.assertTrue(_wait(lambda: _serves(inline_port) and _serves(hosted_port)),
+                            f"{_why_not(inline_port)}; {_why_not(hosted_port)}")
             sess_rows = subprocess.run(["ps", "-o", "pid=,ppid=,pgid=,tty=", "-p", f"{inline},{hosted}"],
                                        capture_output=True, text=True).stdout.split("\n")
             rows = {int(r.split()[0]): r.split() for r in sess_rows if r.strip()}
@@ -652,7 +663,7 @@ class OrphanInThePmGroup(unittest.TestCase):
         pidfile = self.tmp / "server.pid"
         script = (
             "import subprocess, sys, time\n"
-            f"subprocess.run(['/bin/sh', '-c', '{sys.executable} -m http.server {self.port} --bind 127.0.0.1"
+            f"subprocess.run(['/bin/sh', '-c', '{sys.executable} {LISTENER} {self.port}"
             f" >/dev/null 2>&1 & echo $! > {pidfile}'])\n"
             "time.sleep(300)\n"
         )
@@ -660,7 +671,7 @@ class OrphanInThePmGroup(unittest.TestCase):
         self.addCleanup(self._cleanup)
         self.assertTrue(_wait(lambda: pidfile.exists() and pidfile.read_text().strip()))
         self.server = int(pidfile.read_text())
-        self.assertTrue(_wait(lambda: _serves(self.port)))
+        self.assertTrue(_wait(lambda: _serves(self.port)), _why_not(self.port))
         row = subprocess.run(["ps", "-o", "ppid=,pgid=", "-p", str(self.server)], capture_output=True,
                              text=True).stdout.split()
         self.assertNotEqual(int(row[0]), self.agent.pid)  # re-parented away from the PM

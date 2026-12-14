@@ -1805,14 +1805,15 @@ class WorkbenchCliTests(unittest.TestCase):
         self.assertEqual(raised_text.exception.error_code, "timeout")
         self.assertEqual(len(srv.requests), before_reqs)
 
-        # 2. Moderately slow `hc get` (55ms) leaves only ~35ms of 90ms budget -> preflight gets remaining budget,
-        #    and `--ms 60` fails with `timeout` without sleeping 60ms.
+        # 2. Moderately slow `hc get` (550ms) leaves only ~350ms of 900ms budget -> preflight gets remaining budget,
+        #    and `--ms 600` fails with `timeout` without sleeping 600ms. (Hundreds of milliseconds, not tens: on a
+        #    loaded machine a 55 ms sleep can take 100 ms and eat a 90 ms budget before the preflight.)
         partial_timeouts: list[float] = []
 
         def partial_hc_runner(*args, **kwargs):
             if "timeout" in kwargs:
                 partial_timeouts.append(float(kwargs["timeout"]))
-            time.sleep(0.055)
+            time.sleep(0.55)
             return {"address": "t42", "labels": {"pm": "demo"}}
 
         ctx_partial = context.Context.from_env(
@@ -1822,14 +1823,14 @@ class WorkbenchCliTests(unittest.TestCase):
         ctx_partial.hc = HcHost(runner=partial_hc_runner)
         t0 = time.monotonic()
         with self.assertRaises(WorkbenchError) as raised_partial:
-            WorkbenchClient(ctx_partial).wait(sid, ms=60, timeout_ms=90)
+            WorkbenchClient(ctx_partial).wait(sid, ms=600, timeout_ms=900)
         elapsed = time.monotonic() - t0
         self.assertEqual(raised_partial.exception.error_code, "timeout")
-        self.assertLess(elapsed, 0.25)
+        self.assertLess(elapsed, 2.5)
         self.assertEqual(len(partial_timeouts), 1)
-        self.assertLessEqual(partial_timeouts[0], 0.095)
+        self.assertLessEqual(partial_timeouts[0], 0.95)
         self.assertEqual(len(srv.requests), before_reqs + 1)
-        self.assertLessEqual(srv.requests[-1]["deadlineMs"], 50)
+        self.assertLessEqual(srv.requests[-1]["deadlineMs"], 500)
         srv.close()
 
     def test_conditional_wait_bounds_deadline_and_socket_timeout(self) -> None:

@@ -819,7 +819,9 @@ class AutoTriageReviewTests(unittest.TestCase):
 
     def test_auto_triage_approves_safe_small_diff_with_green_verify_without_waking_pm(self) -> None:
         self._set_config({"delivery": {"coalesce_seconds": 0, "auto_triage_review": [self.slug]}})
-        self._set_verify("python3 -c 'import app; assert app.greet() == \"hello\"'\n")
+        # -B: a check that leaves files in the worktree (here __pycache__) makes it dirty, and a dirty worktree
+        # is never approved automatically. Apple's python3 keeps bytecode elsewhere; others write it beside app.py.
+        self._set_verify("python3 -B -c 'import app; assert app.greet() == \"hello\"'\n")
 
         # Also plant an earlier passive merged event to confirm auto-triage does NOT skip past it!
         Ledger(self.ctx).save({

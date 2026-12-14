@@ -427,6 +427,18 @@ class TargetedProcessLookups(unittest.TestCase):
         with contextlib.suppress(OSError):
             os.kill(pid, 9)
 
+    @staticmethod
+    def _agent_named(folder: Path, name: str) -> str:
+        """Shell words for a process that stays alive for 30 s under the command name `name`."""
+        agent = folder / name
+        os.symlink("/bin/sleep", agent)
+        if subprocess.run([str(agent), "0"], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0:
+            return f"'{agent}' 30"
+        # A `sleep` that refuses to run under another name (uutils coreutils, Ubuntu 26.04): the interpreter does.
+        agent.unlink()
+        os.symlink(sys.executable, agent)
+        return f"'{agent}' -c 'import time; time.sleep(30)'"
+
     def _wait_for(self, pred, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -464,11 +476,11 @@ class TargetedProcessLookups(unittest.TestCase):
     def test_launcher_agent_alive_finds_the_agent_in_a_real_subtree_without_a_faked_table(self) -> None:
         self.assertIs(procs_mod._process_table, procs_mod._DEFAULT_PROCESS_TABLE)
         with tempfile.TemporaryDirectory() as tmp:
-            agent = Path(tmp) / "claude"
-            os.symlink("/bin/sleep", agent)
-            launcher = self._spawn(["/bin/sh", "-c", f"'{agent}' 30; exit 0"], start_new_session=True)
+            launcher = self._spawn(["/bin/sh", "-c", f"{self._agent_named(Path(tmp), 'claude')}; exit 0"],
+                                   start_new_session=True)
             self.assertTrue(self._wait_for(lambda: len(osutil.descendant_pids(launcher.pid)) >= 2))
-            self.assertTrue(procs_mod.launcher_agent_alive(launcher.pid, "claude"))
+            # The child exists before it has become the agent (fork, then exec): wait for the hand-off itself.
+            self.assertTrue(self._wait_for(lambda: procs_mod.launcher_agent_alive(launcher.pid, "claude")))
             self.assertFalse(procs_mod.launcher_agent_alive(launcher.pid, "codex"))
 
             idle = self._spawn(["/bin/sh", "-c", "sleep 30; exit 0"], start_new_session=True)

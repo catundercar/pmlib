@@ -807,7 +807,8 @@ class PatchAuditRepoIntegrationTests(unittest.TestCase):
         baseline_path = patch_audit.default_baseline_path(SCRIPTS_DIR)
         baseline = patch_audit.load_baseline(baseline_path)
         report = patch_audit.audit(SCRIPTS_DIR, baseline=baseline)
-        self.assertLess(report.elapsed_ms, 5000.0, f"patch_audit took too long: {report.elapsed_ms:.0f}ms")
+        # Not a benchmark (about 3 s alone, 10 s seen on a loaded 4-core runner): only catches a blow-up.
+        self.assertLess(report.elapsed_ms, 60000.0, f"patch_audit took too long: {report.elapsed_ms:.0f}ms")
         self.assertEqual(
             report.errors,
             [],

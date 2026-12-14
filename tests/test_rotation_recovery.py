@@ -1,4 +1,6 @@
 """Fixed-seat rotation, detached exit evidence, and mailbox readback against an isolated terminal."""
+from __future__ import annotations
+
 import json
 import os
 import shutil

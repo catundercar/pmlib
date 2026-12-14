@@ -1964,7 +1964,7 @@ class OutsideReads(unittest.TestCase):
         home.mkdir(parents=True)
         with mock.patch.object(Path, "home", lambda *_: home):
             wide_cases = [Path("/"), home, home.parent, Path("/tmp"), Path(tempfile.gettempdir())]
-            if os.name != "nt":
+            if sys.platform == "darwin":  # where /tmp is a link to it
                 wide_cases.append(Path("/private/tmp"))
             for wide in wide_cases:
                 self.assertTrue(reads_mod.wide_folder(wide), wide)

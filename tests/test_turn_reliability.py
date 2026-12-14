@@ -20,7 +20,6 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "src"
-REPO_ROOT = SCRIPTS.parents[3]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -1148,7 +1147,7 @@ class TurnAndDeliveryReliabilityTest(unittest.TestCase):
         self.assertEqual(pm_replies2[-1]["text"], "回答新问题")
         self.assertNotIn("after", pm_replies2[-1])
 
-    def test_internal_project_files_include_pm_turn_in_both_python_and_js(self) -> None:
+    def test_internal_project_files_include_the_pm_turn_files(self) -> None:
         self.assertIn("pm-turn.json", INTERNAL_PROJECT_FILES)
         shared = (
             "conversation.jsonl", "receipts.json", "delivered.json", "turn-cause.json",
@@ -1157,15 +1156,8 @@ class TurnAndDeliveryReliabilityTest(unittest.TestCase):
         )
         for shared_internal in shared:
             self.assertIn(shared_internal, INTERNAL_PROJECT_FILES)
-        js_path = REPO_ROOT / "mods" / "pm-project" / "model.js"
-        if js_path.is_file():
-            js_src = js_path.read_text(encoding="utf-8")
-            m = re.search(r"INTERNAL_PROJECT_FILES\s*=\s*new Set\(\[([\s\S]*?)\]\)", js_src)
-            self.assertIsNotNone(m)
-            assert m is not None
-            js_files = set(re.findall(r"'([^']+)'", m.group(1)))
-            for shared_internal in shared:
-                self.assertIn(shared_internal, js_files)
+        # A client that lists a project's files (dudu's pm-project mod) hides the same names; its own tests
+        # compare its list with this one.
 
 
 class Phase5LegacyCleanupCompatTests(unittest.TestCase):

@@ -31,7 +31,6 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "src"
-REPO_ROOT = SCRIPTS.parents[3] if len(SCRIPTS.parents) > 3 and (SCRIPTS.parents[3] / "mods").is_dir() else None
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 if str(HERE) not in sys.path:
@@ -855,24 +854,6 @@ class ContractsTest(unittest.TestCase):
             if match is not None:
                 self.fail(f"unsanitized token {match.group(0)!r} found in {p}")
         self.assertGreaterEqual(checked, 6)
-
-    def test_remote_states_single_writer_invariant(self):
-        if REPO_ROOT is None:
-            self.skipTest("standalone pmlib layout has no mods/ directory")
-        writers = []
-        write_pat = re.compile(r"remote-states\.json")
-        mut_pat = re.compile(r"(WRITE_REMOTE_CACHE|writeTextFile\s*\([^)]*remote-states|os\.replace\(|mkstemp\([^)]*remote-states)")
-        for path in sorted((REPO_ROOT / "mods").rglob("*")):
-            if not path.is_file() or path.suffix not in (".js", ".mjs", ".py"):
-                continue
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            if rel.endswith(".test.mjs") or "/tests/" in rel:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if write_pat.search(text) and mut_pat.search(text):
-                writers.append(rel)
-        self.assertTrue(all(w.startswith("mods/pm-nav/") for w in writers), f"unexpected writers of remote-states.json: {writers}")
-        self.assertGreaterEqual(len(writers), 1)
 
 
 if __name__ == "__main__":
