@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "src"
 if str(SCRIPTS) not in sys.path:
@@ -18,7 +19,9 @@ if str(TESTS_DIR) not in sys.path:
 
 from fakes import FakeClock, FakeHc, FakeProcs, make_ctx  # noqa: E402
 from pmlib.events.stalls import StallWatcher  # noqa: E402
-from pmlib.home import project_slug  # noqa: E402
+from pmlib.home import project_slug
+from pmlib.messaging.typist import TypistLease
+from test_screen import AGY_STARTUP  # noqa: E402
 from pmlib.messaging.address import parse_legacy_endpoint, safe_endpoint_uid  # noqa: E402
 from pmlib.messaging.transport import ObserveBatch  # noqa: E402
 from pmlib.messaging.transports.local_hc import LocalHcTransport  # noqa: E402
@@ -199,6 +202,33 @@ class WorkerSupervisionTests(unittest.TestCase):
         self.assertEqual(st["turn"]["phase"], "generating")
         self.assertIn(st["turn"]["health"], ("ok", "slow"))
 
+    def test_worker_rechecks_trust_menu_inside_lease(self) -> None:
+        tree = "/host-a/project-a/task-1"
+        ctx, hc, task = self._setup_worker(screen=AGY_STARTUP.format(directory=tree), worktree=tree)
+        row = hc.terminals["t20"]
+        take = TypistLease.try_acquire
+
+        def switch(lease, **kw):
+            acquired = take(lease, **kw)
+            row["screen"] = AGY_STARTUP.format(directory="/other/repo-a")
+            return acquired
+
+        watcher = StallWatcher(ctx)
+        cfg = watcher._worker_cfg(self._store_for(ctx), task)
+        with mock.patch.object(TypistLease, "try_acquire", switch):
+            watcher._try_unblock_safe_prompt(task, "t20", {}, cfg)
+        self.assertFalse(row.get("keys"))
+
+    def test_blocked_worker_respects_disabled_trust_recovery(self) -> None:
+        tree = "/host-a/project-a/task-1"
+        ctx, hc, task = self._setup_worker(screen=AGY_STARTUP.format(directory=tree), worktree=tree,
+                                          extra_config={"worker": {"recovery": {"allow_trust": False}}})
+        hc.terminals["t20"]["status"] = {"state": "blocked"}
+        watcher, stops, bases = StallWatcher(ctx, stall_grace=0), {}, {}
+        for _ in range(3):
+            watcher.watch_workers([task], stops, bases)
+        self.assertFalse(hc.terminals["t20"].get("keys"))
+
     def test_worker_frozen_screen_auto_unblocks_safe_trust_dialog(self) -> None:
         wt = str(Path.home() / ".herdr" / "worktrees" / "dudu" / "dev-worker-sup-wt")
         ctx, hc, task = self._setup_worker(screen=AGY_TRUST_SCREEN.format(directory=wt), worktree=wt)
@@ -320,6 +350,35 @@ class WorkerSupervisionTests(unittest.TestCase):
         st = self._store_for(ctx).read()
         self.assertEqual(st["link_state"], "disconnected")
         self.assertEqual([e for e in Conversation(ctx, self.repo).events() if e.get("type") == "stall"], [])
+
+    def test_worker_api_error_screen_is_not_blocked_dialog_and_strips_env_anchor(self) -> None:
+        api_err_screen = (
+            "> #env_01d289835838_9ca57986\n"
+            "  Can the platform knowledge base also be used as agent knowledge?\n"
+            "\n"
+            "  Ran 2 shell commands · 1 failed\n"
+            "\n"
+            ":: API Error: The response stopped arriving. The response above may be incomplete.\n"
+            "\n"
+            "────────────────────────────────────\n"
+            "────────────────────────────────────\n"
+        )
+        ctx, hc, task = self._setup_worker(screen=api_err_screen)
+        watcher = StallWatcher(ctx, stall_grace=0)
+        stops, bases = {}, {}
+
+        for _ in range(25):
+            watcher.watch_workers([task], stops, bases)
+            self.clk.advance(10.0)
+
+        st = self._store_for(ctx).read()
+        self.assertNotEqual(st["turn"]["phase"], "blocked")
+        self.assertFalse(hc.terminals["t20"].get("keys"))
+        stalls = [e for e in Conversation(ctx, self.repo).events() if e.get("type") == "stall"]
+        self.assertTrue(stalls)
+        self.assertIn("API error", stalls[-1]["text"])
+        self.assertIn("The response stopped arriving", stalls[-1]["text"])
+        self.assertNotIn("#env_", stalls[-1]["text"])
 
 
 if __name__ == "__main__":

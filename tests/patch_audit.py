@@ -520,6 +520,23 @@ class ProdIndex:
         return defs[0].kind
 
 
+def _module_level_stmts(body: list[ast.stmt]):
+    """Yield the statements that bind module attributes, including those inside module-level `try`/`if` blocks
+    (`try: import ctypes` / `except ImportError: ctypes = None` still defines `ctypes` on the module)."""
+    for stmt in body:
+        if isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
+            yield from _module_level_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _module_level_stmts(handler.body)
+            yield from _module_level_stmts(stmt.orelse)
+            yield from _module_level_stmts(stmt.finalbody)
+        elif isinstance(stmt, ast.If):
+            yield from _module_level_stmts(stmt.body)
+            yield from _module_level_stmts(stmt.orelse)
+        else:
+            yield stmt
+
+
 def _detect_shim(tree: ast.Module) -> str | None:
     """Detect `_sys.modules[__name__] = _impl` shim files like `pm_events.py`."""
     imports: dict[str, str] = {}
@@ -585,7 +602,7 @@ def build_prod_index(scripts_dir: Path) -> ProdIndex:
         idx.modules[mod_name] = minfo
         minfo.scope_names = _module_scope_names(tree.body)
 
-        for stmt in tree.body:
+        for stmt in _module_level_stmts(tree.body):
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 sdef = SymbolDef(
                     name=stmt.name,

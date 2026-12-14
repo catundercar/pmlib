@@ -80,9 +80,9 @@ class TestLegacyEndpointParser(unittest.TestCase):
         self.assertIsNotNone(tui_slash)
         self.assertEqual((tui_slash.runtime, tui_slash.terminal), ("tui", "sess/%5"))
 
-        remote = parse_legacy_endpoint("mac-mini/t3")
+        remote = parse_legacy_endpoint("remote-a/t3")
         self.assertIsNotNone(remote)
-        self.assertEqual((remote.runtime, remote.machine, remote.terminal), ("hc", "mac-mini", "t3"))
+        self.assertEqual((remote.runtime, remote.machine, remote.terminal), ("hc", "remote-a", "t3"))
 
         sh = parse_legacy_endpoint("sh:gpu1/w2")
         self.assertIsNotNone(sh)
@@ -157,6 +157,9 @@ class TestEvaluateBatchReadiness(unittest.TestCase):
 
         dlg = EndpointSnapshot(agent_state="idle", can_report_status=True, blocking_dialog=True)
         self.assertEqual(evaluate_batch_readiness(dlg), (False, False, "blocked_prompt"))
+
+        err = EndpointSnapshot(agent_state="error", can_report_status=True)
+        self.assertEqual(evaluate_batch_readiness(err), (False, False, "pm is error"))
 
         bg = EndpointSnapshot(
             agent_state="working", status_msg="2 shells still running",

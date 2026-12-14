@@ -35,9 +35,11 @@ from pmlib import cli, hooks, store as store_mod  # noqa: E402
 from pmlib.caller import Caller  # noqa: E402
 from pmlib.commands import ledger as ledger_cmd, workers as workers_cmd  # noqa: E402
 from pmlib.context import StdOutput, now as wall_now  # noqa: E402
+from pmlib.contracts import validate_contract  # noqa: E402
 from pmlib.gitrepo import GitRepo  # noqa: E402
 from pmlib.home import project_slug  # noqa: E402
 from pmlib.ledger.ledger import Ledger  # noqa: E402
+from pmlib.ledger.question import QUESTION_FIELDS  # noqa: E402
 from pmlib.memory.candidates import CANDIDATE_GRACE  # noqa: E402
 from pmlib.project import readmodel  # noqa: E402
 from pmlib.project.conversation import Conversation  # noqa: E402
@@ -465,6 +467,59 @@ class ProjectView(ViewCase):
         # Where dispatch makes this project's worktrees: the project view lists the sessions inside.
         self.assertEqual(Path(pms["pm-view"]["worktrees"]), self.base / "wt" / Path(repo).name)
         self.assertEqual(pms["pm-norepo"]["worktrees"], "")
+
+    def test_dash_state_exposes_question_options_and_clears_on_update(self):
+        self.question_task("问题卡透传")
+        state_ctx = self.make(tui=QuietTui([]))
+
+        def state_task():
+            payload = state_view.dash_state(ctx=state_ctx)
+            self.assertEqual(validate_contract("state", payload), [])
+            return {t["id"]: t for t in payload["tasks"]}[self.tid]
+
+        # Without options: question card fields are omitted.
+        plain = state_task()
+        for f in QUESTION_FIELDS:
+            self.assertNotIn(f, plain)
+
+        # Blocked with options, option_notes and --recommend (first option): exposed without recommended_index.
+        self.update(
+            status="blocked",
+            note="选哪个方案？",
+            recommend=True,
+            option=["方案 A", "方案 B"],
+            why={0: "更快落地", 1: "改动更小"},
+        )
+        asked_first = state_task()
+        self.assertEqual(asked_first["options"], ["方案 A", "方案 B"])
+        self.assertEqual(asked_first["option_notes"], ["更快落地", "改动更小"])
+        self.assertIs(asked_first["recommended"], True)
+        self.assertNotIn("recommended_index", asked_first)
+
+        # Inline recommendation on a non-first option exposes recommended_index.
+        self.update(
+            status="blocked",
+            note="再确认一次？",
+            option=["延后", "立即合入 (Recommended)"],
+            why={1: "单测已绿"},
+        )
+        asked_second = state_task()
+        self.assertEqual(asked_second["options"], ["延后", "立即合入"])
+        self.assertEqual(asked_second["option_notes"], ["", "单测已绿"])
+        self.assertIs(asked_second["recommended"], True)
+        self.assertEqual(asked_second["recommended_index"], 1)
+
+        # Moving status on clears all question card fields from dash_state.
+        self.update(status="in_progress", note="用户选了立即合入")
+        cleared = state_task()
+        for f in QUESTION_FIELDS:
+            self.assertNotIn(f, cleared)
+
+        # Blocking again without --option keeps question card fields absent.
+        self.update(status="blocked", note="还有什么补充？")
+        open_ended = state_task()
+        for f in QUESTION_FIELDS:
+            self.assertNotIn(f, open_ended)
 
 
 class LedgerCase(unittest.TestCase):
@@ -2209,6 +2264,55 @@ class LibraryAndMemoryTests(unittest.TestCase):
         self.assertNotEqual(self.pm("file", "proj", "--root", "repo", "--", ".env", ok=False).returncode, 0)
         self.assertNotEqual(self.pm("file", "proj", "--root", "repo", "--", "node_modules/pkg/index.js", ok=False).returncode, 0)
 
+    def test_repo_preview_chinese_untracked_in_nested_git_subdir_and_nongit_dir(self):
+        # The parent directory is a git repo, project folder is a non-.git subdir containing untracked Chinese docs.
+        parent = Path(self.tmp.name) / "parent-git"
+        subdir = parent / "issues"
+        subdir.mkdir(parents=True)
+        self.put(parent, ".gitignore", "*.log\n")
+        self._init_git(parent)
+        # Keep Chinese docs untracked inside the nested subdir
+        self.put(subdir, "案例A/1128负载高/问题报告.md", "# 案例A master 负载升高\n")
+        self.put(subdir, "案例A/1128 负载高/附 件.md", "# 含空格中文附件\n")
+        self.put(subdir, "案例A/1128负载高/debug.log", "ignored log\n")
+
+        # Register project pointing at the nested subdir
+        reg_path = self.root / "pms" / "issues.json"
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        reg_path.write_text(json.dumps({
+            "name": "pm-issues",
+            "project": "issues",
+            "repo": str(subdir),
+            "folders": [{"alias": "issues", "path": str(subdir)}],
+        }), encoding="utf-8")
+
+        got_files = self.pm("files", "issues")
+        self.assertIn("案例A/1128负载高/问题报告.md", got_files["files"])
+        self.assertIn("案例A/1128 负载高/附 件.md", got_files["files"])
+        self.assertNotIn("案例A/1128负载高/debug.log", got_files["files"])
+
+        doc = self.pm("file", "issues", "--root", "repo", "--", "案例A/1128负载高/问题报告.md")
+        self.assertIn("案例A master 负载升高", doc["text"])
+        spaced = self.pm("file", "issues", "--root", "repo", "--", "案例A/1128 负载高/附 件.md")
+        self.assertIn("含空格中文附件", spaced["text"])
+        self.assertNotEqual(self.pm("file", "issues", "--root", "repo", "--", "案例A/1128负载高/debug.log", ok=False).returncode, 0)
+        self.assertNotEqual(self.pm("file", "issues", "--root", "repo", "--", "../.gitignore", ok=False).returncode, 0)
+
+        # Also verify a completely non-git plain directory with Chinese + spaces
+        plain = Path(self.tmp.name) / "plain-issues"
+        plain.mkdir(parents=True)
+        self.put(plain, "案例A/1128负载高/问题报告.md", "# 非 Git 目录报告\n")
+        self.put(plain, ".secret.md", "hidden\n")
+        (self.root / "pms" / "plain.json").write_text(json.dumps({
+            "name": "pm-plain",
+            "project": "plain",
+            "repo": str(plain),
+            "folders": [{"alias": "plain", "path": str(plain)}],
+        }), encoding="utf-8")
+        plain_doc = self.pm("file", "plain", "--root", "repo", "--", "案例A/1128负载高/问题报告.md")
+        self.assertIn("非 Git 目录报告", plain_doc["text"])
+        self.assertNotEqual(self.pm("file", "plain", "--root", "repo", "--", ".secret.md", ok=False).returncode, 0)
+
     def _init_git(self, repo: Path) -> None:
         for cmd in (["git", "-C", str(repo), "init"],
                     ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
@@ -2400,6 +2504,572 @@ class DashTurnWireEventsTests(unittest.TestCase):
             self.assertFalse(any("2026-11-20" in e.get("at", "") for e in alpha_wires))
             beta_wires = [e for e in st["events"] if e.get("pm") == "pm-beta" and e.get("kind") in ("prompt", "reply")]
             self.assertEqual([(e["kind"], e["at"]) for e in beta_wires], [("reply", "2026-11-26 21:59")])
+
+    def test_state_exposes_global_advisor_profiles_and_per_pm_effective_advisor(self):
+        from pmlib.views.state import dash_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a, repo_b, repo_c = root / "alpha", root / "beta", root / "gamma"
+            for r in (repo_a, repo_b, repo_c):
+                r.mkdir()
+
+            cfg = {
+                "lang": "en",
+                "advisor": {"profile": "fable-adv", "max_calls": 3},
+                "profiles": {
+                    "fable-adv": {"kind": "claude", "model": "fable", "effort": "high"},
+                    "neon": {"kind": "agy", "model": "gemini-4-neon", "effort": "high"},
+                },
+            }
+            ctx = make_ctx(root / "ledger", config=cfg)
+            ctx.home.registrations.mkdir(parents=True, exist_ok=True)
+            ctx.home.registration("alpha").write_text(json.dumps({
+                "name": "pm-alpha", "slug": "alpha", "project": "alpha", "repo": str(repo_a),
+                "advisor": {"profile": "neon", "max_calls": 5},
+            }), encoding="utf-8")
+            ctx.home.registration("beta").write_text(json.dumps({
+                "name": "pm-beta", "slug": "beta", "project": "beta", "repo": str(repo_b),
+            }), encoding="utf-8")
+            ctx.home.registration("gamma").write_text(json.dumps({
+                "name": "pm-gamma", "slug": "gamma", "project": "gamma", "repo": str(repo_c),
+                "advisor": {"profile": ""},
+            }), encoding="utf-8")
+
+            st = dash_state(ctx)
+            self.assertEqual(st["advisor"], {"profile": "fable-adv", "max_calls": 3})
+            by_prof = {p["name"]: p for p in st["profiles"]}
+            self.assertEqual(
+                by_prof["neon"],
+                {"name": "neon", "kind": "agy", "model": "gemini-4-neon", "effort": "high"},
+            )
+            self.assertIn("deep", by_prof)
+            self.assertIn("fable-adv", by_prof)
+
+            by_pm = {p["name"]: p for p in st["pms"]}
+            self.assertEqual(
+                by_pm["pm-alpha"]["advisor"],
+                {"profile": "neon", "max_calls": 5, "source": "project", "override": {"profile": "neon", "max_calls": 5}},
+            )
+            self.assertEqual(
+                by_pm["pm-beta"]["advisor"],
+                {"profile": "fable-adv", "max_calls": 3, "source": "global", "override": None},
+            )
+            self.assertEqual(
+                by_pm["pm-gamma"]["advisor"],
+                {"profile": "", "max_calls": 3, "source": "none", "override": {"profile": "", "max_calls": None}},
+            )
+
+            # Without global advisor and with fable=false: source="none" for unoverridden PM and deep is omitted.
+            ctx.config.path().write_text(json.dumps({"lang": "en", "fable": False}), encoding="utf-8")
+            st2 = dash_state(ctx)
+            self.assertEqual(st2["advisor"], {"profile": "", "max_calls": 2})
+            self.assertNotIn("deep", [p["name"] for p in st2["profiles"]])
+            by_pm2 = {p["name"]: p for p in st2["pms"]}
+            self.assertEqual(
+                by_pm2["pm-beta"]["advisor"],
+                {"profile": "", "max_calls": 2, "source": "none", "override": None},
+            )
+
+
+class DashShellPmStatusBackfillTests(unittest.TestCase):
+    """Shell-hosted hc PM status backfill from `turn_view` when `hc` reports `status=None` (#759)."""
+
+    def _setup_pm(self, tmp: str, *, term_row: dict, agent: str = "claude") -> tuple:
+        from pmlib.home import project_slug
+
+        root = Path(tmp)
+        repo = root / "demo"
+        repo.mkdir(exist_ok=True)
+        clk = FakeClock("2026-12-07 12:00:00")
+        hc = FakeHc(terminals={"t7": dict(term_row)}, clock=clk)
+        ctx = make_ctx(root / "ledger", hc=hc, clock=clk)
+        slug = project_slug(repo)
+        ctx.home.registrations.mkdir(parents=True, exist_ok=True)
+        ctx.home.registration(slug).write_text(json.dumps({
+            "name": f"pm-{slug}",
+            "slug": slug,
+            "project": "demo",
+            "repo": str(repo),
+            "runtime": "hc",
+            "terminal": "t7",
+            "pane": "hc:t7",
+            "agent": agent,
+        }), encoding="utf-8")
+        return ctx, repo, slug, clk
+
+    def test_shell_hosted_pm_null_status_backfills_working_and_idle_from_turn_view(self) -> None:
+        from pmlib.events.supervisor import touch_heartbeat
+        from pmlib.project.turn_state import TurnTracker
+        from pmlib.views.state import dash_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            term_row = {
+                "address": "t7",
+                "state": "live",
+                "argv": ["/bin/zsh"],
+                "foreground": {"pid": 4200, "name": "claude", "argv": ["claude", "--resume", "s1"]},
+                "labels": {"pm": "demo"},
+                "status": None,
+            }
+            ctx, repo, slug, clk = self._setup_pm(tmp, term_row=term_row)
+            tracker = TurnTracker(ctx, str(repo), slug=slug)
+            t0_ms = int(clk.time() * 1000)
+
+            # 1. Supervised working turn (hook_prompt without hook_stop): backfills working.
+            touch_heartbeat(ctx.home.project(slug).pm_turn_beat, clk.time())
+            tracker.append_observation({"src": "hook", "kind": "hook_prompt", "t": t0_ms, "cause": "user"}, reduce_now=True)
+            st_working = dash_state(ctx)
+            pm_working = st_working["pms"][0]
+            self.assertTrue(pm_working["supervised"])
+            self.assertEqual(pm_working["turn"]["phase"], "working")
+            self.assertEqual(pm_working["status"], "working")
+
+            # 2. Supervised turn finishes -> idle: backfills idle instead of staying empty.
+            tracker.append_observation(
+                {"src": "hook", "kind": "hook_stop", "t": t0_ms + 3000, "has_reply": True},
+                reduce_now=True,
+            )
+            st_idle = dash_state(ctx)
+            pm_idle = st_idle["pms"][0]
+            self.assertTrue(pm_idle["supervised"])
+            self.assertEqual(pm_idle["turn"]["phase"], "idle")
+            self.assertEqual(pm_idle["status"], "idle")
+
+            # 3. Unsupervised (stale heartbeat) but foreground is still `claude`: still backfills idle.
+            clk.advance(30)
+            st_degraded_idle = dash_state(ctx)
+            pm_degraded = st_degraded_idle["pms"][0]
+            self.assertFalse(pm_degraded["supervised"])
+            self.assertEqual(pm_degraded["turn"]["phase"], "idle")
+            self.assertEqual(pm_degraded["status"], "idle")
+
+            # 4. Supervised with foreground/argv omitted from hc payload: supervised acts as fallback.
+            ctx.hc.terminals["t7"].pop("foreground", None)
+            ctx.hc.terminals["t7"].pop("argv", None)
+            touch_heartbeat(ctx.home.project(slug).pm_turn_beat, clk.time())
+            st_sup_only = dash_state(ctx)
+            self.assertTrue(st_sup_only["pms"][0]["supervised"])
+            self.assertEqual(st_sup_only["pms"][0]["status"], "idle")
+
+    def test_supervised_bare_shell_after_agent_exit_does_not_backfill_idle(self) -> None:
+        from pmlib.events.supervisor import touch_heartbeat
+        from pmlib.project.turn_state import TurnTracker
+        from pmlib.views.state import dash_state
+
+        for label, term_row in (
+            ("foreground_minus_zsh", {
+                "address": "t7",
+                "state": "live",
+                "argv": ["/bin/zsh"],
+                "foreground": {"pid": 1001, "name": "zsh", "argv": ["-zsh"]},
+                "labels": {"pm": "demo"},
+                "status": None,
+            }),
+            ("argv_zsh_no_foreground", {
+                "address": "t7",
+                "state": "live",
+                "argv": ["/bin/zsh"],
+                "labels": {"pm": "demo"},
+                "status": None,
+            }),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                ctx, repo, slug, clk = self._setup_pm(tmp, term_row=term_row)
+                tracker = TurnTracker(ctx, str(repo), slug=slug)
+                t0_ms = int(clk.time() * 1000)
+                tracker.append_observation({"src": "hook", "kind": "hook_prompt", "t": t0_ms, "cause": "user"}, reduce_now=True)
+                tracker.append_observation(
+                    {"src": "hook", "kind": "hook_stop", "t": t0_ms + 2000, "has_reply": True},
+                    reduce_now=True,
+                )
+                touch_heartbeat(ctx.home.project(slug).pm_turn_beat, clk.time())
+
+                st = dash_state(ctx)
+                pm = st["pms"][0]
+                self.assertTrue(pm["supervised"])
+                self.assertEqual(pm["turn"]["phase"], "idle")
+                self.assertEqual(pm["status"], "")
+
+    def test_bare_shell_without_foreground_agent_or_supervisor_is_not_mislabeled_idle(self) -> None:
+        from pmlib.views.state import dash_state
+
+        for label, term_row in (
+            ("bare_zsh_foreground", {
+                "address": "t7",
+                "state": "live",
+                "argv": ["/bin/zsh"],
+                "foreground": {"pid": 1001, "name": "zsh", "argv": ["-zsh"]},
+                "labels": {"pm": "demo"},
+                "status": None,
+            }),
+            ("bare_zsh_no_foreground", {
+                "address": "t7",
+                "state": "live",
+                "argv": ["/bin/zsh"],
+                "labels": {"pm": "demo"},
+                "status": None,
+            }),
+            ("minimal_live_no_argv_no_foreground", {
+                "address": "t7",
+                "state": "live",
+                "labels": {"pm": "demo"},
+                "status": None,
+            }),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                ctx, _repo, _slug, _clk = self._setup_pm(tmp, term_row=term_row)
+                st = dash_state(ctx)
+                pm = st["pms"][0]
+                self.assertFalse(pm["supervised"])
+                self.assertEqual(pm["status"], "")
+
+    def test_explicit_status_is_never_overwritten_by_turn_view(self) -> None:
+        from pmlib.events.supervisor import touch_heartbeat
+        from pmlib.project.turn_state import TurnTracker
+        from pmlib.views.state import dash_state
+
+        for explicit, journal_kind in (
+            ("blocked", "hook_stop"),
+            ("working", "hook_stop"),
+            ("idle", "hook_prompt"),
+            ("exited", "hook_stop"),
+            ("unknown", "hook_stop"),
+        ):
+            with self.subTest(explicit=explicit), tempfile.TemporaryDirectory() as tmp:
+                term_row = {
+                    "address": "t7",
+                    "state": "live",
+                    "argv": ["/bin/zsh"],
+                    "foreground": {"pid": 4200, "name": "claude", "argv": ["claude"]},
+                    "labels": {"pm": "demo"},
+                    "status": {"state": explicit, "app": "claude-code"},
+                }
+                ctx, repo, slug, clk = self._setup_pm(tmp, term_row=term_row)
+                touch_heartbeat(ctx.home.project(slug).pm_turn_beat, clk.time())
+                tracker = TurnTracker(ctx, str(repo), slug=slug)
+                t0_ms = int(clk.time() * 1000)
+                if journal_kind == "hook_prompt":
+                    tracker.append_observation({"src": "hook", "kind": "hook_prompt", "t": t0_ms, "cause": "user"}, reduce_now=True)
+                else:
+                    tracker.append_observation({"src": "hook", "kind": "hook_prompt", "t": t0_ms, "cause": "user"}, reduce_now=True)
+                    tracker.append_observation({"src": "hook", "kind": "hook_stop", "t": t0_ms + 1000, "has_reply": True}, reduce_now=True)
+
+                st = dash_state(ctx)
+                self.assertEqual(st["pms"][0]["status"], explicit)
+
+    def test_exited_terminal_stays_offline_and_never_backfills(self) -> None:
+        from pmlib.events.supervisor import touch_heartbeat
+        from pmlib.views.state import _backfill_pm_status_from_turn_view, dash_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            term_row = {
+                "address": "t7",
+                "state": "exited",
+                "argv": ["/bin/zsh"],
+                "foreground": {"pid": 4200, "name": "claude", "argv": ["claude"]},
+                "labels": {"pm": "demo"},
+                "status": None,
+            }
+            ctx, _repo, slug, clk = self._setup_pm(tmp, term_row=term_row)
+            touch_heartbeat(ctx.home.project(slug).pm_turn_beat, clk.time())
+            st = dash_state(ctx)
+            self.assertEqual(st["pms"][0]["status"], "offline")
+
+        # Defensive check: even if alive=True were passed with a non-live term_row, backfill declines.
+        self.assertEqual(
+            _backfill_pm_status_from_turn_view(
+                alive=True,
+                status="",
+                turn_view={"turn": {"phase": "idle"}, "supervised": True},
+                term_row={"state": "exited", "foreground": {"argv": ["claude"]}},
+            ),
+            "",
+        )
+        # Starting / offline phases never backfill to idle/working.
+        self.assertEqual(
+            _backfill_pm_status_from_turn_view(
+                alive=True,
+                status="",
+                turn_view={"turn": {"phase": "starting"}, "supervised": True},
+                term_row={"state": "live", "foreground": {"argv": ["claude"]}},
+            ),
+            "",
+        )
+        self.assertEqual(
+            _backfill_pm_status_from_turn_view(
+                alive=True,
+                status="",
+                turn_view={"turn": {"phase": "blocked"}, "supervised": True},
+                term_row={"state": "live", "foreground": {"argv": ["claude"]}},
+            ),
+            "blocked",
+        )
+
+
+class DashProviderCatalogTests(unittest.TestCase):
+    """Sanitized `provider_catalog` projection in `dash_state` from `config.json`."""
+
+    def test_empty_or_unrelated_config_omits_provider_catalog(self) -> None:
+        from pmlib.contracts import validate_contract
+        from pmlib.views.state import dash_state
+
+        for label, cfg in (
+            ("empty", {}),
+            ("unrelated", {"lang": "zh", "fable": False, "advisor": {"profile": "hard", "max_calls": 2}}),
+            ("builtin_argv_only", {"agents": {"claude": {"argv": ["claude", "--yes"], "env": {"API_KEY": "nope"}}}}),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                ctx = make_ctx(Path(tmp) / "ledger", config=cfg)
+                st = dash_state(ctx)
+                self.assertNotIn("provider_catalog", st)
+                self.assertEqual(validate_contract("state", st), [])
+
+    def test_provider_labels_shorthand_and_agent_label_precedence(self) -> None:
+        from pmlib.agents.base import agent_kinds
+        from pmlib.contracts import validate_contract
+        from pmlib.views.state import dash_state
+
+        cfg = {
+            "provider_labels": {
+                "agy": "Antigravity",
+                "codex": "  My Codex  ",
+                "empty": "   ",
+                "non_str": 42,
+                "bad/path": "Ignored Path Key",
+                "raw arg": "Ignored Argv Key",
+            },
+            "agents": {
+                "agy": {"label": "Antigravity Pro"},
+                "pi": {"label": "   "},
+                "claude": {"label": "Claude\tTeam\n"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_ctx(Path(tmp) / "ledger", config=cfg)
+            st = dash_state(ctx)
+            self.assertEqual(validate_contract("state", st), [])
+            cat = st["provider_catalog"]
+            self.assertEqual(
+                cat["labels"],
+                {
+                    "agy": "Antigravity Pro",
+                    "codex": "My Codex",
+                    "claude": "Claude Team",
+                },
+            )
+            self.assertEqual(
+                cat["agents"],
+                [
+                    {"kind": "agy", "label": "Antigravity Pro"},
+                    {"kind": "claude", "label": "Claude Team"},
+                ],
+            )
+            self.assertEqual(cat["profiles"], [])
+            # Built-in `agy` without argv override keeps its built-in command line intact.
+            self.assertEqual(agent_kinds(cfg)["agy"]["argv"], ["agy"])
+
+    def test_custom_agent_and_models_normalization_and_filtering(self) -> None:
+        from pmlib.contracts import validate_contract
+        from pmlib.views.state import dash_state
+
+        cfg = {
+            "agents": {
+                "mine": {
+                    "argv": ["mine", "--yes"],
+                    "label": "Mine CLI",
+                    "primary": True,
+                    "models": [
+                        "mine-v1",
+                        "acme/mine-v2:latest",
+                        {"value": "mine-v3", "label": "Mine v3 Pro"},
+                        {"value": "mine-v4"},
+                        "mine-v1",  # duplicate value
+                        "",
+                        "   ",
+                        "bad\x00model",
+                        "bad\nmodel",
+                        "/opt/models/secret.gguf",
+                        "https://user:pass@example.invalid/v1",
+                        "mine-v5 --api-key secret",
+                        {"value": "", "label": "Empty"},
+                        {"value": "mine-v6", "label": "\x1b[31mMine\x07\nV6\x1b[0m"},
+                        123,
+                    ],
+                },
+                "bare-cli": {
+                    "argv": ["bare-cli", "--flag"],
+                    "primary": "yes",  # non-bool ignored
+                },
+                "secondary-cli": {
+                    "argv": ["secondary-cli"],
+                    "label": "Secondary",
+                    "primary": False,
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_ctx(Path(tmp) / "ledger", config=cfg)
+            st = dash_state(ctx)
+            self.assertEqual(validate_contract("state", st), [])
+            cat = st["provider_catalog"]
+            self.assertEqual(cat["labels"], {"mine": "Mine CLI", "secondary-cli": "Secondary"})
+            self.assertEqual(
+                cat["agents"],
+                [
+                    {
+                        "kind": "mine",
+                        "label": "Mine CLI",
+                        "primary": True,
+                        "models": [
+                            {"value": "mine-v1", "label": "mine-v1"},
+                            {"value": "acme/mine-v2:latest", "label": "acme/mine-v2:latest"},
+                            {"value": "mine-v3", "label": "Mine v3 Pro"},
+                            {"value": "mine-v4", "label": "mine-v4"},
+                            {"value": "mine-v6", "label": "Mine V6"},
+                        ],
+                    },
+                    {"kind": "bare-cli"},
+                    {"kind": "secondary-cli", "label": "Secondary", "primary": False},
+                ],
+            )
+
+    def test_profiles_catalog_export_and_invalid_entries_filtered(self) -> None:
+        from pmlib.contracts import validate_contract
+        from pmlib.views.state import dash_state
+
+        cfg = {
+            "profiles": {
+                "fast-codex": {
+                    "label": "Fast Codex",
+                    "kind": "codex",
+                    "model": "gpt-5-codex",
+                    "effort": "medium",
+                },
+                "default-claude": {
+                    "model": "opus",
+                },
+                "raw-argv-kind": {
+                    "kind": "mine --api-key secret-token",
+                    "model": "m1",
+                },
+                "path-kind": {
+                    "kind": "/opt/tools/my-agent",
+                    "model": "m1",
+                },
+                "ctrl-kind": {
+                    "kind": "\n\t",
+                    "model": "m1",
+                },
+                "bad-fields": {
+                    "kind": "claude",
+                    "model": "opus --token secret-val",
+                    "effort": "high\x00bad",
+                },
+                "bad/name": {
+                    "kind": "claude",
+                    "model": "sonnet",
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_ctx(Path(tmp) / "ledger", config=cfg)
+            st = dash_state(ctx)
+            self.assertEqual(validate_contract("state", st), [])
+            cat = st["provider_catalog"]
+            self.assertEqual(cat["labels"], {})
+            self.assertEqual(cat["agents"], [])
+            self.assertEqual(
+                cat["profiles"],
+                [
+                    {
+                        "name": "fast-codex",
+                        "label": "Fast Codex",
+                        "kind": "codex",
+                        "model": "gpt-5-codex",
+                        "effort": "medium",
+                    },
+                    {
+                        "name": "default-claude",
+                        "kind": "claude",
+                        "model": "opus",
+                    },
+                    {
+                        "name": "bad-fields",
+                        "kind": "claude",
+                    },
+                ],
+            )
+
+    def test_strict_redaction_never_leaks_argv_env_secrets_or_paths(self) -> None:
+        from pmlib.contracts import validate_contract
+        from pmlib.views.state import dash_state
+
+        sentinels = [
+            "SECRET_API_KEY_999",
+            "SECRET_TOKEN_888",
+            "SECRET_ENV_VAL_777",
+            "SECRET_HEADER_666",
+            "/opt/private/bin/mine",
+            "/opt/private/models/local.gguf",
+            "--secret-flag",
+            "EXTRA_SECRET_ARG",
+        ]
+        cfg = {
+            "provider_labels": {"codex": "Team Codex"},
+            "agents": {
+                "mine": {
+                    "argv": ["/opt/private/bin/mine", "--secret-flag", "SECRET_API_KEY_999"],
+                    "model": ["--model", "{}"],
+                    "effort": ["--effort", "{}"],
+                    "prompt_arg": True,
+                    "env": {"MINE_API_KEY": "SECRET_ENV_VAL_777"},
+                    "api_key": "SECRET_API_KEY_999",
+                    "token": "SECRET_TOKEN_888",
+                    "secret": "SECRET_TOKEN_888",
+                    "headers": {"Authorization": "Bearer SECRET_HEADER_666"},
+                    "launcher": ["zsh", "-ic", "EXTRA_SECRET_ARG"],
+                    "label": "Mine Safe",
+                    "primary": True,
+                    "models": [
+                        "safe-model",
+                        "/opt/private/models/local.gguf",
+                        "m --secret-flag SECRET_TOKEN_888",
+                    ],
+                },
+            },
+            "profiles": {
+                "team-mine": {
+                    "label": "Team Mine",
+                    "kind": "mine",
+                    "model": "safe-model",
+                    "effort": "high",
+                    "api_key": "SECRET_API_KEY_999",
+                    "token": "SECRET_TOKEN_888",
+                    "secret": "SECRET_ENV_VAL_777",
+                    "env": {"TOKEN": "SECRET_TOKEN_888"},
+                    "argv": ["/opt/private/bin/mine", "--secret-flag"],
+                    "path": "/opt/private/bin/mine",
+                    "advisor": "fable",
+                },
+                "unsafe-cmd": {
+                    "kind": "/opt/private/bin/mine --secret-flag SECRET_API_KEY_999",
+                    "model": "/opt/private/models/local.gguf",
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_ctx(Path(tmp) / "ledger", config=cfg)
+            st = dash_state(ctx)
+            self.assertEqual(validate_contract("state", st), [])
+            cat = st["provider_catalog"]
+            dumped = json.dumps(cat, ensure_ascii=False)
+            for s in sentinels:
+                self.assertNotIn(s, dumped, f"sensitive value leaked into provider_catalog: {s}")
+            for agent in cat["agents"]:
+                self.assertTrue(set(agent) <= {"kind", "label", "primary", "models"})
+            for prof in cat["profiles"]:
+                self.assertTrue(set(prof) <= {"name", "label", "kind", "model", "effort"})
 
 
 if __name__ == "__main__":

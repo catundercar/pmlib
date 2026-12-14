@@ -404,5 +404,81 @@ class WindowsCommandLines(unittest.TestCase):
             self.assertEqual(killed, [])
 
 
+@unittest.skipIf(os.name == "nt", "POSIX targeted process lookups (libproc / /proc)")
+class TargetedProcessLookups(unittest.TestCase):
+    """Real-process coverage for the no-`ps -A` lookups that `launcher_agent_alive` and `stop_pid_group` use."""
+
+    def _spawn(self, argv: list[str], **kw) -> subprocess.Popen:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+        self.addCleanup(self._reap, proc)
+        return proc
+
+    @staticmethod
+    def _reap(proc: subprocess.Popen) -> None:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, 9)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+
+    @staticmethod
+    def _kill_pid(pid: int) -> None:
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
+
+    def _wait_for(self, pred, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return pred()
+
+    def test_child_descendant_and_split_pgid_lookups_match_a_real_tree(self) -> None:
+        # Root in its own pgid; the grandchild moves to yet another pgid, like a job-control launcher child.
+        code = (
+            "import os,subprocess,sys,time\n"
+            "p=subprocess.Popen(['sleep','30'],preexec_fn=lambda: os.setpgid(0,0))\n"
+            "sys.stdout.write(str(p.pid)+'\\n');sys.stdout.flush();time.sleep(30)\n"
+        )
+        root = subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        self.addCleanup(self._reap, root)
+        grandchild = int(root.stdout.readline().strip())
+        self.addCleanup(self._kill_pid, grandchild)
+
+        self.assertEqual(osutil.direct_child_pids(root.pid), [grandchild])
+        self.assertEqual(osutil.descendant_pids(root.pid), [root.pid, grandchild])
+        self.assertTrue(procs_mod.pid_matches_or_descendant(grandchild, root.pid))
+        self.assertFalse(procs_mod.pid_matches_or_descendant(root.pid, grandchild))
+        self.assertEqual(osutil.pgrp_member_pids(os.getpgid(grandchild)), [grandchild])
+        self.assertIn(root.pid, osutil.pgrp_member_pids(root.pid))
+        self.assertNotIn(grandchild, osutil.pgrp_member_pids(root.pid))
+
+        osutil.stop_pid_group(root.pid, grace=2.0, kill_grace=2.0)
+        self.assertTrue(self._wait_for(lambda: not osutil.pid_alive(grandchild)))
+        root.wait(timeout=5)
+
+    def test_launcher_agent_alive_finds_the_agent_in_a_real_subtree_without_a_faked_table(self) -> None:
+        self.assertIs(procs_mod._process_table, procs_mod._DEFAULT_PROCESS_TABLE)
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Path(tmp) / "claude"
+            os.symlink("/bin/sleep", agent)
+            launcher = self._spawn(["/bin/sh", "-c", f"'{agent}' 30; exit 0"], start_new_session=True)
+            self.assertTrue(self._wait_for(lambda: len(osutil.descendant_pids(launcher.pid)) >= 2))
+            self.assertTrue(procs_mod.launcher_agent_alive(launcher.pid, "claude"))
+            self.assertFalse(procs_mod.launcher_agent_alive(launcher.pid, "codex"))
+
+            idle = self._spawn(["/bin/sh", "-c", "sleep 30; exit 0"], start_new_session=True)
+            self.assertTrue(self._wait_for(lambda: len(osutil.descendant_pids(idle.pid)) >= 2))
+            self.assertFalse(procs_mod.launcher_agent_alive(idle.pid, "claude"))
+
+            for kid in osutil.direct_child_pids(launcher.pid):
+                os.kill(kid, 9)
+            self.assertTrue(self._wait_for(lambda: not procs_mod.launcher_agent_alive(launcher.pid, "claude")))
+
+
 if __name__ == "__main__":
     unittest.main()

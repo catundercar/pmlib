@@ -673,3 +673,198 @@ time.sleep(90)
         self.ctx.hc.terminals[self.term].update(status={"state": "idle"}, reported=False)
         self.manager.end_session(self.term, repo_arg=self.repo, agent_pid=self.pid, timeout=12)
         self.stop.assert_not_called()
+
+    def test_abort_startup_prevents_dying_screen_clear_commit_and_allows_fallback(self):
+        txn = self.queue()
+        self.rotation.marker.unlink()
+        child = os.getppid()
+        now_ms = int(self.ctx.clock.time() * 1000)
+        write(self.files.seat_state, {"terminal": self.term, "agent_pid": child, "pid": 100,
+                                      "session_seq": 2, "kind": "agy", "started_ms": now_ms, "base_turn": 3})
+        row = self.ctx.hc.terminals[self.term]
+        row["foreground"] = {"pid": child, "argv": ["agy"]}
+        row["status"] = {"state": "blocked", "app": "agy"}
+        row["status_ms"] = now_ms + 100
+
+        # Seat times out after 60s and marks abort under rotation.lock BEFORE sending SIGTERM.
+        self.assertTrue(self.rotation.abort_startup(txn["rotation_id"], child, "successor did not become ready within 60s"))
+        pending_after_abort = read(self.rotation.pending)
+        self.assertTrue(pending_after_abort.get("aborted"))
+        self.assertEqual(pending_after_abort.get("aborted_pid"), child)
+        self.assertIn("60s", pending_after_abort.get("failure", ""))
+
+        # 56ms after SIGTERM: dying agy clears TUI screen and hc briefly reports idle/new turn while child is still alive.
+        row["status"] = {"state": "idle", "app": "agy"}
+        row["status_ms"] = now_ms + 200
+        row["turn"] = 4
+        with mock.patch.object(self.ctx.hc, "read", return_value=""):
+            self.assertEqual(self.rotation.reconcile(), "rotation_identity_unverified")
+            # Direct commit attempt must also refuse and never delete rotation-pending.json.
+            self.assertFalse(self.rotation.commit(self.reg, read(self.rotation.pending), read(self.files.seat_state)))
+
+        self.assertTrue(self.rotation.pending.exists())
+        self.assertEqual(self.ctx.store.registration(self.slug), self.reg)
+
+        # Seat then transitions to fallback (codex, session_seq=3), which clears abort state and commits cleanly.
+        self.assertTrue(self.rotation.fallback({"rotation_id": txn["rotation_id"]}, "successor did not become ready within 60s", 3))
+        fb_pending = read(self.rotation.pending)
+        self.assertFalse(fb_pending.get("aborted"))
+        self.assertNotIn("failure", fb_pending)
+        self.assertEqual((fb_pending["kind"], fb_pending["fallback_seq"]), ("codex", 3))
+
+        write(self.files.seat_state, {"terminal": self.term, "agent_pid": child, "pid": 100,
+                                      "session_seq": 3, "kind": "codex", "started_ms": now_ms + 300, "base_turn": 4})
+        row["foreground"] = {"pid": child, "argv": ["codex"]}
+        row["status"] = {"state": "idle", "app": "codex"}
+        row["status_ms"] = now_ms + 400
+        row["turn"] = 5
+        self.assertEqual(self.rotation.reconcile(), "changed")
+        self.assertFalse(self.rotation.pending.exists())
+        self.assertEqual(self.outcome(txn)["state"], "cancelled")
+        self.assertEqual(self.ctx.store.registration(self.slug)["agent"], "codex")
+
+    def test_same_engine_abort_never_commits_dying_successor_as_replacement(self):
+        self.manager.rotate(self.repo, kind="codex")
+        txn = read(self.rotation.pending)
+        self.rotation.marker.unlink()
+        child = os.getppid()
+        now_ms = int(self.ctx.clock.time() * 1000)
+        write(self.files.seat_state, {"terminal": self.term, "agent_pid": child, "pid": 100,
+                                      "session_seq": 2, "kind": "codex", "started_ms": now_ms, "base_turn": 3})
+        row = self.ctx.hc.terminals[self.term]
+        row["foreground"] = {"pid": child, "argv": ["codex"]}
+        row["status"] = {"state": "idle", "app": "codex"}
+        row["status_ms"] = now_ms + 100
+        row["turn"] = 4
+
+        self.assertTrue(self.rotation.abort_startup(txn["rotation_id"], child, "successor did not become ready within 60s"))
+        with mock.patch.object(self.ctx.hc, "read", return_value=""):
+            self.assertEqual(self.rotation.reconcile(), "rotation_identity_unverified")
+        self.assertTrue(self.rotation.pending.exists())
+        self.assertEqual(self.ctx.store.registration(self.slug), self.reg)
+
+    def test_commit_refuses_dead_or_zombie_target_process(self):
+        txn = self.queue()
+        self.rotation.marker.unlink()
+        child = os.getppid()
+        seat = {"terminal": self.term, "agent_pid": child, "pid": 100, "session_seq": 2, "kind": "agy"}
+        write(self.files.seat_state, seat)
+
+        with mock.patch("pmlib.osutil.pid_alive", return_value=False):
+            self.assertFalse(self.rotation.commit(self.reg, txn, seat))
+        self.assertTrue(self.rotation.pending.exists())
+        self.assertEqual(self.ctx.store.registration(self.slug), self.reg)
+
+        with mock.patch("pmlib.project.rotation.pid_is_zombie", return_value=True):
+            self.assertFalse(self.rotation.commit(self.reg, txn, seat))
+        self.assertTrue(self.rotation.pending.exists())
+        self.assertEqual(self.ctx.store.registration(self.slug), self.reg)
+
+    def test_abort_startup_returns_false_after_commit_so_seat_does_not_kill_live_pm(self):
+        txn = self.queue()
+        self.rotation.marker.unlink()
+        child = os.getppid()
+        now_ms = int(self.ctx.clock.time() * 1000)
+        write(self.files.seat_state, {"terminal": self.term, "agent_pid": child, "pid": 100,
+                                      "session_seq": 2, "kind": "agy", "started_ms": now_ms, "base_turn": 3})
+        row = self.ctx.hc.terminals[self.term]
+        row["foreground"] = {"pid": child, "argv": ["agy"]}
+        row["status"] = {"state": "idle", "app": "agy"}
+        row["status_ms"] = now_ms + 100
+        row["turn"] = 4
+        self.assertEqual(self.rotation.reconcile(), "changed")
+        self.assertFalse(self.rotation.pending.exists())
+        self.assertFalse(self.rotation.abort_startup(txn["rotation_id"], child, "timeout"))
+
+    def test_seat_timeout_marks_abort_before_sigterm_and_falls_back_despite_dying_screen_clear(self):
+        """End-to-end ManagerSessions.seat race test: SIGTERM causes dying agy to clear screen and
+        exit 0 while a concurrent deliverer reconciles; seat must NOT misclassify started=True or go offline."""
+        self.ctx.store.change_registration(self.slug, lambda r: dict(r, name="pm-project-a"))
+        self.reg = self.ctx.store.registration(self.slug)
+        txn = self.queue()
+        self.ctx.hc_terminal = self.term
+        self.ctx.pane = "hc:" + self.term
+        self.files.seat_state.unlink(missing_ok=True)
+        row = self.ctx.hc.terminals[self.term]
+
+        spawned_kinds: list[str] = []
+        stop_saw_aborted: list[bool] = []
+        race_reconcile_results: list[str] = []
+
+        class _FakeProc:
+            def __init__(self, pid: int, *, exit_immediately: bool = False, exit_after_polls: int | None = None) -> None:
+                self.pid = pid
+                self._rc: int | None = 0 if exit_immediately else None
+                self._polls = 0
+                self._exit_after_polls = exit_after_polls
+
+            def poll(self) -> int | None:
+                self._polls += 1
+                if self._rc is None and self._exit_after_polls is not None and self._polls > self._exit_after_polls:
+                    self._rc = 0
+                return self._rc
+
+            def wait(self) -> int:
+                if self._rc is None:
+                    self._rc = 0
+                return self._rc
+
+        proc_by_pid: dict[int, _FakeProc] = {}
+        child_pid = os.getppid()
+
+        def _fake_spawn(argv, cwd, env, win_job=None):
+            idx = len(spawned_kinds)
+            kind = self.ctx.agents.kind_from_argv(argv) or (argv[0] if argv else "")
+            spawned_kinds.append(kind)
+            if idx == 0:
+                # Outgoing codex session exits immediately after we re-write pending/marker for the seat's rotation.
+                p = _FakeProc(self.pid, exit_immediately=True)
+                write(self.rotation.marker, txn)
+                write(self.rotation.pending, dict(txn, seat_pid=os.getpid(), outgoing_pid=self.pid, session_seq=1))
+                proc_by_pid[p.pid] = p
+                return p
+            if idx == 1:
+                # Rotated-in agy successor stays blocked on Trust dialog until timed out.
+                p = _FakeProc(child_pid, exit_immediately=False)
+                row["foreground"] = {"pid": child_pid, "argv": ["agy"]}
+                row["status"] = {"state": "blocked", "app": "agy"}
+                row["screen"] = "Accessing workspace:\n/tmp/x\nDo you trust the contents of this project?\n"
+                proc_by_pid[p.pid] = p
+                return p
+            # Fallback codex session starts healthy, commits via reconcile, then exits cleanly.
+            p = _FakeProc(child_pid, exit_after_polls=2)
+            row["foreground"] = {"pid": child_pid, "argv": ["codex"]}
+            row["status"] = {"state": "idle", "app": "codex"}
+            row["status_ms"] = int(self.ctx.clock.time() * 1000) + 100
+            row["turn"] = row.get("turn", 3) + 1
+            row["screen"] = ""
+            proc_by_pid[p.pid] = p
+            return p
+
+        def _racing_stop(pid: int) -> None:
+            # Verify abort was ALREADY written before SIGTERM!
+            cur_pending = read(self.rotation.pending)
+            stop_saw_aborted.append(bool(cur_pending.get("aborted") and cur_pending.get("failure")))
+            # Simulate dying agy clearing TUI screen 56ms after SIGTERM + concurrent deliverer reconcile!
+            row["status"] = {"state": "idle", "app": "agy"}
+            row["status_ms"] = int(self.ctx.clock.time() * 1000) + 50
+            row["turn"] = row.get("turn", 3) + 1
+            row["screen"] = ""
+            race_reconcile_results.append(self.rotation.reconcile())
+            # Dying agy exits with code 0 (exactly as in #776!).
+            if pid in proc_by_pid:
+                proc_by_pid[pid]._rc = 0
+
+        self.stop.side_effect = _racing_stop
+        with mock.patch("pmlib.manager.service._spawn_seat_child", side_effect=_fake_spawn), \
+                mock.patch("pmlib.manager.service._seat_prompt_sender"):
+            self.manager.seat(self.repo, ["codex"], slug=self.slug, kind="codex")
+
+        # 1. abort_startup ran under lock BEFORE stop_pid_group sent SIGTERM.
+        self.assertEqual(stop_saw_aborted, [True])
+        # 2. Concurrent reconcile during dying screen-clear did NOT commit!
+        self.assertEqual(race_reconcile_results, ["rotation_identity_unverified"])
+        # 3. Seat did NOT treat started=True / exit offline; it fell back to codex!
+        self.assertEqual(spawned_kinds, ["codex", "agy", "codex"])
+        self.assertEqual(self.ctx.store.registration(self.slug)["agent"], "codex")
+        self.assertFalse(self.rotation.pending.exists())

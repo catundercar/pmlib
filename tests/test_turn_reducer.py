@@ -79,7 +79,7 @@ class EndpointAndIdentityTests(unittest.TestCase):
             "epoch": 2,
             "endpoint": {
                 "runtime": "hc",
-                "machine": "mac-mini",
+                "machine": "remote-a",
                 "terminal": "t9",
                 "workspace": "ws_1",
                 "fg_pid": 7711,
@@ -88,7 +88,7 @@ class EndpointAndIdentityTests(unittest.TestCase):
         }
         ep = tr.record_endpoint(rec)
         assert ep is not None
-        self.assertEqual(ep.uid, "hc:mac-mini:t9")
+        self.assertEqual(ep.uid, "hc:remote-a:t9")
         self.assertEqual(ep.agent_kind, "codex")
         self.assertEqual(ep.fg_pid, 7711)
         self.assertEqual(ep.epoch, 2)
@@ -446,6 +446,167 @@ class TurnDurationMetricsAndBudgetTests(unittest.TestCase):
         s_notified = tr.default_state_v2()
         s_notified["incident"] = {"status": "notified", "cause_kind": "deliver", "awaiting_verify": ""}
         self.assertTrue(tr.incident_holds_batch(s_notified))
+
+    def test_classify_screen_dialog_resolves_incident_and_self_reply_closes_notified(self) -> None:
+        cfg = tr.TurnConfig()
+        ep = {"runtime": "hc", "machine": None, "terminal": "t241", "workspace": "", "session_id": "", "agent_kind": "agy", "fg_pid": 52229, "epoch": 3}
+        s = tr.default_state_v2(cfg)
+        s = tr.reduce(s, {"seq": 1, "t": 100_000, "src": "supervisor", "kind": "send_submitted", "cause": "deliver", "batch": [10, 20], "started": False, "endpoint": ep}, cfg)
+        s, acts = tr.tick(s, 121_000, cfg)
+        self.assertEqual(acts[-1]["action"], "classify_screen")
+        inc_id = s["incident"]["id"]
+        inc_key = s["incident"]["key"]
+        s = tr.reduce(s, {"seq": 2, "t": 121_000, "src": "supervisor", "kind": "recovery_started", "incident_id": inc_id, "class": "W6", "stage": 0, "action": "classify_screen"}, cfg)
+        s = tr.reduce(s, {"seq": 3, "t": 121_000, "src": "supervisor", "kind": "recovery_result", "incident_id": inc_id, "class": "W6", "stage": 0, "action": "classify_screen", "outcome": "dialog", "dialog_kind": "auth", "detail": "Not logged in"}, cfg)
+        self.assertEqual(s["turn"]["phase"], "blocked")
+        self.assertIsInstance(s["incident"], dict)
+        self.assertEqual(s["incident"]["key"], inc_key)
+        self.assertEqual(s["incident"]["status"], "resolved")
+        self.assertEqual(s["incident"]["resolution"], "dialog:auth")
+        self.assertTrue(s["incident"]["folded"])
+        self.assertFalse(tr.incident_holds_batch(s))
+
+        # A previously `notified` incident also resolves cleanly once PM finishes a normal turn with a reply.
+        s2 = tr.default_state_v2(cfg)
+        tr._open_incident(s2, cls="W2", turn_id="t241:1", turn_seq=1, cause_kind="deliver", msg_ids=[], batch=[10, 20], reason="errored", now_ms=10_000, cfg=cfg)
+        s2["incident"]["status"] = "notified"
+        s2 = tr.reduce(s2, {"seq": 10, "t": 20_000, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "working", "status_ms": 20_000, "turn": 2, "reported": True, "endpoint": ep}, cfg)
+        s2 = tr.reduce(s2, {"seq": 11, "t": 25_000, "src": "watcher:agy", "kind": "step_reply", "close_turn": True}, cfg)
+        self.assertEqual(s2["turn"]["phase"], "idle")
+        self.assertEqual(s2["incident"]["status"], "resolved")
+        self.assertEqual(s2["incident"]["resolution"], "replied")
+
+    def _w5_recovering_turn(self, cfg: tr.TurnConfig, *, t0: int = 100_000) -> dict:
+        """Build a W5 incident at stage=2 (`continue_turn`) with recovery turn active (`awaiting_verify=turn_outcome`)."""
+        ep = {"runtime": "hc", "machine": None, "terminal": "t9", "workspace": "", "session_id": "s1", "agent_kind": "claude", "fg_pid": 4001, "epoch": 1}
+        s = tr.default_state_v2(cfg)
+        s = tr.reduce(s, {"seq": 1, "t": t0, "src": "hook", "kind": "hook_prompt", "cause": "user", "msg_ids": ["u-1"], "hc_turn": 1, "endpoint": ep}, cfg)
+        s = tr.reduce(s, {"seq": 2, "t": t0 + 100, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "working", "status_ms": t0 + 100, "turn": 1, "reported": True, "endpoint": ep}, cfg)
+        tr._open_incident(s, cls="W5", turn_id=s["turn"]["id"], turn_seq=s["turn"]["seq"], cause_kind="user", msg_ids=["u-1"], batch=None, reason="pty_frozen", now_ms=t0 + 50_000, cfg=cfg)
+        inc_id = s["incident"]["id"]
+        # Stage 0 classify_screen -> no_dialog -> stage 1 interrupt_turn -> stopped -> stage 2 continue_turn -> queued
+        s = tr.reduce(s, {"seq": 3, "t": t0 + 50_000, "src": "supervisor", "kind": "recovery_result", "incident_id": inc_id, "class": "W5", "stage": 0, "action": "classify_screen", "outcome": "no_dialog"}, cfg)
+        s = tr.reduce(s, {"seq": 4, "t": t0 + 51_000, "src": "supervisor", "kind": "recovery_result", "incident_id": inc_id, "class": "W5", "stage": 1, "action": "interrupt_turn", "outcome": "stopped"}, cfg)
+        s = tr.reduce(s, {"seq": 5, "t": t0 + 52_000, "src": "supervisor", "kind": "recovery_result", "incident_id": inc_id, "class": "W5", "stage": 2, "action": "continue_turn", "outcome": "queued"}, cfg)
+        # Recovery turn starts -> awaiting_verify becomes "turn_outcome"
+        s = tr.reduce(s, {"seq": 6, "t": t0 + 53_000, "src": "hook", "kind": "hook_prompt", "cause": "recovery", "msg_ids": ["u-1"], "hc_turn": 2, "endpoint": ep}, cfg)
+        s = tr.reduce(s, {"seq": 7, "t": t0 + 53_200, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "working", "status_ms": t0 + 53_200, "turn": 2, "reported": True, "endpoint": ep}, cfg)
+        self.assertEqual(s["incident"]["stage"], 2)
+        self.assertEqual(s["incident"]["step_name"], "continue_turn")
+        self.assertEqual(s["incident"]["awaiting_verify"], "turn_outcome")
+        return s
+
+    def test_hc_state_done_before_hook_stop_holds_stage_and_resolves_on_late_reply(self) -> None:
+        cfg = tr.TurnConfig()
+        t_done = 200_000
+        ep = {"runtime": "hc", "machine": None, "terminal": "t9", "workspace": "", "session_id": "s1", "agent_kind": "claude", "fg_pid": 4001, "epoch": 1}
+
+        # Case A: `hc_state(done)` arrives 500ms before `hook_stop(has_reply=True)` -> never escalates to restart_seat.
+        s = self._w5_recovering_turn(cfg)
+        s = tr.reduce(s, {"seq": 10, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "done", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        self.assertEqual(s["turn"]["phase"], "idle")
+        self.assertEqual(s["last_turn"]["outcome"], "silent")
+        self.assertEqual(s["incident"]["stage"], 2)
+        self.assertEqual(s["incident"]["step_name"], "continue_turn")
+        self.assertEqual(s["incident"]["status"], "recovering")
+        self.assertEqual(s["incident"]["awaiting_verify"], "turn_outcome")
+        self.assertEqual(s["incident"]["verify_deadline_ms"], t_done + cfg.verify_done_grace_ms)
+        self.assertEqual(s["incident"]["next_due_ms"], t_done + cfg.verify_done_grace_ms)
+
+        # Even across intermediate ticks (well past the old 2s window), no `restart_seat` is emitted.
+        for dt in (500, 2_500, 5_000, cfg.verify_done_grace_ms - 1):
+            s_probe, acts = tr.tick(s, t_done + dt, cfg)
+            self.assertEqual([a for a in acts if a.get("kind") == "recovery_action"], [], f"unexpected action at +{dt}ms")
+            self.assertEqual((s_probe["incident"]["stage"], s_probe["incident"]["step_name"]), (2, "continue_turn"))
+
+        # Late `hook_stop(has_reply=True)` arrives at +500ms -> resolves cleanly at stage=2 (not stage=3 restart_seat).
+        s = tr.reduce(s, {"seq": 11, "t": t_done + 500, "src": "hook", "kind": "hook_stop", "expected_seq": s["turn"]["seq"], "has_reply": True}, cfg)
+        self.assertEqual(s["last_turn"]["outcome"], "replied")
+        self.assertEqual(s["incident"]["status"], "resolved")
+        self.assertEqual(s["incident"]["resolution"], "replied")
+        self.assertEqual((s["incident"]["stage"], s["incident"]["step_name"]), (2, "continue_turn"))
+        s_after, acts_after = tr.tick(s, t_done + cfg.verify_done_grace_ms + 5_000, cfg)
+        self.assertEqual(acts_after, [])
+        self.assertEqual(s_after["incident"]["status"], "resolved")
+
+        # Case B: Late transcript `step_reply` arrives at +3s (no `hook_stop`) -> resolves cleanly at stage=2.
+        sb = self._w5_recovering_turn(cfg)
+        sb = tr.reduce(sb, {"seq": 10, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "done", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        sb, acts_b1 = tr.tick(sb, t_done + 2_500, cfg)
+        self.assertEqual(acts_b1, [])
+        sb = tr.reduce(sb, {"seq": 11, "t": t_done - 100, "src": "transcript:claude", "kind": "step_reply"}, cfg)
+        self.assertEqual(sb["last_turn"]["outcome"], "replied")
+        self.assertEqual(sb["incident"]["status"], "resolved")
+        self.assertEqual((sb["incident"]["stage"], sb["incident"]["step_name"]), (2, "continue_turn"))
+
+        # Case C: Recovery turn had transient `step_error(retrying=True)` before direct reply, then `hc_state(done)`
+        # arrives before `hook_stop(has_reply=True)` -> still holds stage=2 during grace and resolves cleanly.
+        sc = self._w5_recovering_turn(cfg)
+        sc = tr.reduce(sc, {"seq": 10, "t": t_done - 10_000, "src": "transcript:claude", "kind": "step_error", "retrying": True, "attempt": 3, "message": "upstream api-request retrying (attempt 3)"}, cfg)
+        sc = tr.reduce(sc, {"seq": 11, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "done", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        self.assertEqual((sc["incident"]["stage"], sc["incident"]["step_name"]), (2, "continue_turn"))
+        sc, acts_c1 = tr.tick(sc, t_done + 1_000, cfg)
+        self.assertEqual(acts_c1, [])
+        sc = tr.reduce(sc, {"seq": 12, "t": t_done + 1_200, "src": "hook", "kind": "hook_stop", "expected_seq": sc["turn"]["seq"], "has_reply": True}, cfg)
+        self.assertEqual(sc["last_turn"]["outcome"], "replied")
+        self.assertEqual(sc["incident"]["status"], "resolved")
+        self.assertEqual((sc["incident"]["stage"], sc["incident"]["step_name"]), (2, "continue_turn"))
+
+    def test_hc_state_done_grace_expiry_escalation_and_guards(self) -> None:
+        cfg = tr.TurnConfig()
+        t_done = 200_000
+        ep = {"runtime": "hc", "machine": None, "terminal": "t9", "workspace": "", "session_id": "s1", "agent_kind": "claude", "fg_pid": 4001, "epoch": 1}
+
+        # Case A: Truly no reply -> after `verify_done_grace_ms` (8s), escalates to stage=3 `restart_seat`.
+        s = self._w5_recovering_turn(cfg)
+        s = tr.reduce(s, {"seq": 10, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "done", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        # Follow-up `hc_state(idle)` while already idle must not disturb the grace deadline.
+        s = tr.reduce(s, {"seq": 11, "t": t_done + 1_000, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "idle", "status_ms": t_done + 1_000, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        s, acts_before = tr.tick(s, t_done + cfg.verify_done_grace_ms - 1, cfg)
+        self.assertEqual(acts_before, [])
+        self.assertEqual((s["incident"]["stage"], s["incident"]["step_name"]), (2, "continue_turn"))
+        s, acts_exp = tr.tick(s, t_done + cfg.verify_done_grace_ms, cfg)
+        self.assertEqual((s["incident"]["stage"], s["incident"]["step_name"]), (3, "restart_seat"))
+        rec = [a for a in acts_exp if a.get("kind") == "recovery_action"]
+        self.assertEqual(len(rec), 1)
+        self.assertEqual((rec[0]["class"], rec[0]["stage"], rec[0]["action"]), ("W5", 3, "restart_seat"))
+
+        # Case B: `hc_state(idle)` (not `done`) still advances immediately with the short 2s floor.
+        si = self._w5_recovering_turn(cfg)
+        si = tr.reduce(si, {"seq": 10, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "idle", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        self.assertEqual((si["incident"]["stage"], si["incident"]["step_name"]), (3, "restart_seat"))
+        self.assertEqual(si["incident"]["next_due_ms"], t_done + 2_000)
+
+        # Case C: Explicit `hook_stop(outcome="errored")` during grace window escalates immediately.
+        se = self._w5_recovering_turn(cfg)
+        se = tr.reduce(se, {"seq": 10, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "done", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        se = tr.reduce(se, {"seq": 11, "t": t_done + 500, "src": "hook", "kind": "hook_stop", "expected_seq": se["turn"]["seq"], "outcome": "errored"}, cfg)
+        self.assertEqual((se["incident"]["stage"], se["incident"]["step_name"]), (3, "restart_seat"))
+
+        # Case D: New user turn starting during the grace window must NOT trigger `restart_seat` mid-turn.
+        sn = self._w5_recovering_turn(cfg)
+        sn = tr.reduce(sn, {"seq": 10, "t": t_done, "src": "supervisor", "kind": "hc_state", "state": "live", "status": "done", "status_ms": t_done, "turn": 3, "reported": True, "endpoint": ep}, cfg)
+        sn = tr.reduce(sn, {"seq": 11, "t": t_done + 2_000, "src": "hook", "kind": "hook_prompt", "cause": "user", "msg_ids": ["u-2"], "hc_turn": 3, "endpoint": ep}, cfg)
+        sn, acts_mid = tr.tick(sn, t_done + cfg.verify_done_grace_ms + 1_000, cfg)
+        self.assertEqual([a for a in acts_mid if a.get("kind") == "recovery_action"], [])
+        self.assertEqual(sn["incident"]["stage"], 2)
+        sn = tr.reduce(sn, {"seq": 12, "t": t_done + 12_000, "src": "hook", "kind": "hook_stop", "expected_seq": sn["turn"]["seq"], "has_reply": True}, cfg)
+        self.assertEqual(sn["incident"]["status"], "resolved")
+
+    def test_repeated_step_error_retrying_preserves_waiting_upstream_phase_since_ms(self) -> None:
+        cfg = tr.TurnConfig()
+        su = tr.reduce(self._state(), {"seq": 1, "t": T0, "kind": "hc_state", "state": "live", "status": "working", "status_ms": T0, "turn": 1, "reported": True}, cfg)
+        su = tr.reduce(su, {"seq": 2, "t": T0 + 5_000, "kind": "step_error", "retrying": True, "attempt": 3, "message": "upstream api-request retrying (attempt 3)"}, cfg)
+        self.assertEqual(su["turn"]["phase"], "waiting_upstream")
+        self.assertEqual(su["turn"]["phase_since_ms"], T0 + 5_000)
+        self.assertEqual(su["turn"]["activity"]["summary"], "retry:3")
+        su = tr.reduce(su, {"seq": 3, "t": T0 + 20_000, "kind": "step_error", "retrying": True, "attempt": 4, "message": "upstream api-request retrying (attempt 4)"}, cfg)
+        self.assertEqual(su["turn"]["phase"], "waiting_upstream")
+        self.assertEqual(su["turn"]["phase_since_ms"], T0 + 5_000)
+        self.assertEqual(su["turn"]["activity"]["summary"], "retry:4")
+        # Upstream timeout triggers 300s after entering `waiting_upstream`, not reset by attempt 4.
+        su, acts = tr.tick(su, T0 + 5_000 + cfg.upstream_stall_ms, cfg)
+        self.assertEqual((su["turn"]["health"], acts[0]["class"], acts[0]["reason"]), ("stalled", "W1", "upstream_timeout"))
 
 
 if __name__ == "__main__":

@@ -17,8 +17,12 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fakes import make_ctx
-from pmlib.agents.codex_hooks import worker_hook_args
+from pmlib.agents.codex_hooks import inject_codex_hook_args, worker_hook_args
 from pmlib.agents.profiles import WorkerSpec
+from pmlib.helpers.advisor import Advisor
+from pmlib.helpers.service import HelperStartRequest, Helpers
+from pmlib.manager.launch import pm_argv
+from pmlib.quick.service import QuickSessions
 from pmlib.workers.dispatch import worker_argv_for
 from pmlib.installer import stage_skill
 from pmlib.workers.remote import MachineProfile, RemotePrep, RemoteWorkspace
@@ -305,6 +309,84 @@ class CodexHookTrust(unittest.TestCase):
         changed = statuses()
         self.assertEqual(changed[f"{self.source}:session_start:1:0"], "modified")
         self.assertEqual(changed[f"{self.source}:session_start:1:1"], "untrusted")
+
+    def test_helper_advisor_quick_and_pm_launch_paths_inject_codex_hook_args(self):
+        expected_flag = worker_hook_args(self.ctx, "codex", self.work, self.repo)[1]
+        self.assertIn(":pre_tool_use:0:0", expected_flag)
+
+        # Register a local project and live PM terminal so helper/advisor paths can build real launch argv.
+        self.ctx.home.registrations.mkdir(parents=True, exist_ok=True)
+        pm_term = self.ctx.hc.start_terminal("pm-demo", self.repo, ["claude"], (), labels=("pm=demo",))
+        self.ctx.pane = f"hc:{pm_term}"
+        self.ctx.hc_terminal = pm_term
+        self.ctx.store.change_registration("demo", lambda _cur: {
+            "repo": str(self.repo),
+            "project": "demo",
+            "slug": "demo",
+            "runtime": "hc",
+            "terminal": pm_term,
+            "pane": f"hc:{pm_term}",
+            "pane_id": f"hc:{pm_term}",
+        })
+        self.ctx.git.roots[str(self.repo)] = str(self.repo)
+        self.ctx.git.roots[str(self.work)] = str(self.repo)
+
+        # 1. Helper dry-run and real start both pass local_cwd and receive -c hooks.state={...}.
+        helpers = Helpers(self.ctx)
+        dry = helpers.start(HelperStartRequest(
+            prompt="Inspect demo", name="dry-codex", kind="codex", cwd=str(self.work), repo=str(self.repo), pm=True, dry_run=True,
+        ))
+        self.assertIsNotNone(dry.dry_run_plan)
+        self.assertIn(expected_flag, dry.dry_run_plan["argv"])
+
+        started_argvs = []
+        orig_start = self.ctx.hc.start_terminal
+
+        def _spy_start(name, cwd, argv, placement=(), labels=(), env=None, **kw):
+            started_argvs.append(list(argv))
+            kw.pop("on", None)
+            return orig_start(name, cwd, argv, placement=placement, labels=labels, env=env, **kw)
+
+        with mock.patch.object(self.ctx.hc, "start_terminal", side_effect=_spy_start):
+            helpers.start(HelperStartRequest(
+                prompt="Inspect demo", name="live-codex", kind="codex", cwd=str(self.work), repo=str(self.repo), pm=True, async_=True,
+            ))
+            self.assertIn(expected_flag, started_argvs[-1])
+
+            # 2. Advisor helper launch also passes local_cwd and receives -c hooks.state={...}.
+            adv = Advisor(self.ctx)
+            spec = WorkerSpec(kind="codex", model="gpt-5-codex", effort="high")
+            result_path = self.root / "advisor.md"
+            with mock.patch.object(adv._workers, "send_when_ready", return_value=True):
+                adv._spawn_advisor_helper(
+                    owner_kind="pm", owner_id="pm-demo", owner_dir="pm", repo=str(self.repo), slug="demo",
+                    parent_term=pm_term, cwd=self.work, spec=spec, result_path=result_path,
+                    round_num=1, ask_text="Check boundary", opening_prompt="Check boundary",
+                )
+            self.assertIn(expected_flag, started_argvs[-1])
+
+            # 3. QuickSession injects hook trust for local codex, never for remote machine launches.
+            qs = QuickSessions(self.ctx)
+            qs._spawn_agent("q-local", str(self.work), ["codex", "-m", "gpt-5-codex"], kind="codex")
+            self.assertIn(expected_flag, started_argvs[-1])
+            qs._spawn_agent("q-remote", str(self.work), ["codex", "-m", "gpt-5-codex"], kind="codex", machine="box")
+            self.assertFalse(any(str(a).startswith("hooks.state=") for a in started_argvs[-1]))
+
+        # 4. Codex PM argv injects hook trust idempotently and replaces stale overrides.
+        pm_once = pm_argv("codex", ["codex", "-m", "gpt-5-codex"], self.repo, slug="demo", ctx=self.ctx)
+        self.assertIn(expected_flag, pm_once)
+        pm_twice = pm_argv("codex", pm_once, self.repo, slug="demo", ctx=self.ctx)
+        self.assertEqual(sum(1 for a in pm_twice if str(a).startswith("hooks.state=")), 1)
+        replaced = inject_codex_hook_args(
+            self.ctx, "codex", ["codex", "-c", "hooks.state={stale=1}", "-m", "gpt-5-codex"], self.work, self.repo,
+        )
+        self.assertNotIn("hooks.state={stale=1}", replaced)
+        self.assertIn(expected_flag, replaced)
+
+    def test_worker_hook_args_respects_isolated_codex_sessions_without_env(self):
+        isolated = make_ctx(self.root / "isolated-ledger")
+        # isolated.codex_sessions points to <tmp>/codex/sessions (no hooks.json there); must not read ~/.codex.
+        self.assertEqual(worker_hook_args(isolated, "codex", self.work, self.repo), [])
 
 
 if __name__ == "__main__":

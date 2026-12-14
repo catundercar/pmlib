@@ -623,7 +623,7 @@ class WheelBuildAndInstallTests(unittest.TestCase):
                 "from pmlib.views.dash import DASH_HTML; "
                 "from pmlib.manager.launch import PI_COMPACT_EXT; "
                 "from pmlib.workers.dispatch import THIN_BRIEF_REFERENCES; "
-                "assert pmlib.__version__ == '0.1.0'; "
+                f"assert pmlib.__version__ == {__version__!r}; "
                 "assert 'site-packages' in pmlib.__file__; "
                 "assert DASH_HTML.is_file(), DASH_HTML; "
                 "assert PI_COMPACT_EXT.is_file(), PI_COMPACT_EXT; "

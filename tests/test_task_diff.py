@@ -1,4 +1,6 @@
 """Isolated task repository ownership and wire contract tests."""
+from __future__ import annotations
+
 import concurrent.futures
 import json
 import os
@@ -502,3 +504,104 @@ class TaskDiffTests(unittest.TestCase):
         self.assertEqual(summary["repos"][0]["files"], 0)
         self.assertEqual(summary["touched"][0]["path"], "notes-a")
         self.assertEqual(summary["state"], "ok")
+
+    def test_legacy_string_session_and_prior_sessions_on_sibling_tasks(self):
+        root = self.repo(self.base / "repo-a")
+        wt = self.base / "wt-a"
+        self.git(root, "worktree", "add", "-b", "branch-b", str(wt))
+        self.reg["folders"] = [dict(path=str(root), alias="repo-a")]
+        self.task.update(repo=str(root), worktree=str(wt), base="branch-a", branch="branch-b")
+        snap = dispatch_snapshot({"diff_epoch": 1}, self.reg, wt, "new_worktree", [])
+        bind_dispatch(self.task, snap)
+        (wt / "file-a").write_text("updated\n")
+        self.git(wt, "add", "file-a")
+        self.git(wt, "commit", "-qm", "update file-a")
+        self.save()
+        # Sibling tasks with legacy str session (TUI name) and varied prior_sessions shapes.
+        siblings = [
+            {"id": "task-legacy-1", "title": "legacy", "project": "project-a", "project_slug": "project-a",
+             "status": "done", "session": "main", "prior_sessions": "prior-bare-str"},
+            {"id": "task-legacy-2", "title": "legacy-2", "project": "project-a", "project_slug": "project-a",
+             "status": "done", "session": "default", "prior_sessions": [{"id": "prior-dict-id"}, "prior-list-id", None, 42]},
+            {"id": "task-legacy-3", "title": "legacy-3", "project": "project-a", "project_slug": "project-a",
+             "status": "done", "session": 123, "prior_sessions": {"unexpected": True}},
+        ]
+        for sibling in siblings:
+            (self.state / "tasks" / (sibling["id"] + ".json")).write_text(json.dumps(sibling))
+
+        summary = json.loads(self.cli("project", "change", "project-a", "task-a", "--format", "task-diff-v1"))
+        self.assertEqual(summary["state"], "ok")
+        card = next(c for c in summary["repos"] if c["branch"] == "branch-b")
+        self.assertEqual(card["counts"]["committed"], 1)
+        files = json.loads(self.cli("project", "change", "project-a", "task-a", "--format", "task-diff-v1",
+                                    "--view", "files", "--snapshot", summary["snapshot"],
+                                    "--repo-id", card["repo_id"]))["files"]
+        self.assertEqual([f["path"] for f in files], ["file-a"])
+
+        # A dict prior_sessions entry on a sibling still excludes that session ID from transcript binding.
+        plain = self.base / "work-shared"
+        shared = self.repo(plain / "repo-s")
+        self.reg["folders"] = [dict(path=str(plain))]
+        (shared / "shared-a").write_text("edited\n")
+        self.task = {"id": "task-a", "title": "task-a", "project_slug": "project-a", "repo": "",
+                     "project": "project-a", "status": "in_progress", "owner": "pm"}
+        self.transcript(plain, [("Write", {"file_path": "repo-s/shared-a"}, True)])
+        (self.state / "tasks" / "task-claimer.json").write_text(json.dumps({
+            "id": "task-claimer", "title": "claimer", "project": "project-a", "project_slug": "project-a",
+            "status": "done", "prior_sessions": [{"id": "session-a"}],
+        }))
+        claimed = json.loads(self.cli("diff", "task-a", "--json"))
+        self.assertIn("evidence_partial", [w["code"] for w in claimed["warnings"]])
+
+    def test_target_task_string_fields_do_not_crash_diff(self):
+        plain = self.base / "work-b"
+        root = self.repo(plain / "repo-a")
+        (root / "file-a").write_text("changed\n")
+        self.reg["folders"] = [dict(path=str(plain), alias="work-b")]
+        self.task.update(
+            session="main",
+            prior_sessions="old-session",
+            worker="claude",
+            diff_workspace=str(plain),
+            endpoint="hc:t1",
+            repos=[str(root), {"node": "local", "epoch": 1}, "not-a-path", 99],
+        )
+        self.save()
+        summary = json.loads(self.cli("project", "change", "project-a", "task-a", "--format", "task-diff-v1"))
+        self.assertIn(summary["state"], ("ok", "partial"))
+        self.assertTrue(any(c["alias"] == "repo-a" for c in summary["repos"]))
+
+        # Bare string repos is also accepted defensively without AttributeError.
+        self.task["repos"] = str(root)
+        self.save()
+        summary_str = json.loads(self.cli("project", "change", "project-a", "task-a", "--format", "task-diff-v1"))
+        self.assertTrue(any(c["alias"] == "repo-a" for c in summary_str["repos"]))
+
+    def test_evidence_tolerates_string_message_metadata_and_worker(self):
+        plain = self.base / "work-c"
+        root = self.repo(plain / "repo-a")
+        (root / "new-a").write_text("written\n")
+        self.reg["folders"] = [dict(path=str(plain))]
+        self.task["worker"] = "claude"
+        self.transcript(plain, [("Write", {"file_path": "repo-a/new-a"}, True)])
+        tpath = Path(self.task["session"]["path"])
+        extra = json.dumps({"sessionId": "session-a", "cwd": str(plain), "type": "assistant", "message": "plain-str"}) + "\n"
+        tpath.write_text(extra + tpath.read_text())
+        summary = json.loads(self.cli("diff", "task-a", "--json"))
+        card = next(c for c in summary["repos"] if c["alias"] == "repo-a")
+        self.assertEqual(card["unconfirmed"], 1)
+
+    def test_caller_task_resolution_ignores_legacy_string_session(self):
+        from pmlib.caller import Caller
+        from pmlib.context import Context
+
+        self.task["session"] = {"kind": "claude", "id": "sid-active-1"}
+        self.save()
+        (self.state / "tasks" / "task-legacy.json").write_text(json.dumps({
+            "id": "task-legacy", "title": "legacy", "project": "project-a", "project_slug": "project-a",
+            "status": "in_progress", "session": "main",
+        }))
+        ctx = Context.from_env(env={**self.env, "CLAUDE_CODE_SESSION_ID": "sid-active-1"})
+        resolved = Caller(ctx).own_task
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["id"], "task-a")

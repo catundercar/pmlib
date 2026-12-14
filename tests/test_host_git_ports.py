@@ -177,6 +177,38 @@ class TerminalInfoAndHcHostTest(unittest.TestCase):
         self.assertIsNone(host.get(addr))
         self.assertEqual(host.server_status(), {"running": True})
 
+    def test_hc_host_start_terminal_captures_error_diagnostics(self):
+        # 1. Structured JSON error from runner (e.g. name_taken) is preserved on last_start_error.
+        host_json = hc_mod.HcHost(
+            runner=lambda *args, errors=False, **kw: (
+                {"error": {"kind": "name_taken", "message": "name 'quick-q-1' is already taken"}}
+                if errors
+                else None
+            ),
+        )
+        self.assertIsNone(host_json.start_terminal("quick-q-1", "/tmp", ["claude"]))
+        self.assertEqual(
+            host_json.last_start_error,
+            {"kind": "name_taken", "message": "name 'quick-q-1' is already taken"},
+        )
+
+        # 2. Real subprocess non-JSON stderr and missing binary both populate last_start_error cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            bad_hc = Path(td) / "fake-hc"
+            bad_hc.write_text("#!/bin/sh\necho 'socket connect refused' >&2\nexit 1\n", encoding="utf-8")
+            bad_hc.chmod(0o755)
+            host_cli = hc_mod.HcHost({"hc": str(bad_hc)})
+            self.assertIsNone(host_cli.start_terminal("quick-q-2", td, ["claude"]))
+            self.assertEqual(
+                host_cli.last_start_error,
+                {"kind": "cli_error", "message": "socket connect refused"},
+            )
+
+            host_missing = hc_mod.HcHost({"hc": str(Path(td) / "no-such-hc")})
+            self.assertIsNone(host_missing.start_terminal("quick-q-3", td, ["claude"]))
+            self.assertIsNotNone(host_missing.last_start_error)
+            self.assertEqual(host_missing.last_start_error["kind"], "hc_unavailable")
+
     def test_hc_host_desktop_tabs_and_rename_via_core(self):
         clk = FakeClock("2026-11-22 12:00:00")
         app_calls: list[tuple[str, ...]] = []

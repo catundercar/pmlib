@@ -234,6 +234,36 @@ class PatchAuditUnitTests(unittest.TestCase):
         })
         self.assertEqual(sorted((f.code, f.attr) for f in report.errors), [("MISSING_ATTR", "winreg")])
 
+    def test_module_level_try_and_if_bindings_are_module_attrs(self):
+        report = self._run_toy({
+            "pmlib/__init__.py": "",
+            "pmlib/guarded.py": """
+                try:
+                    import ctypes
+                except ImportError:
+                    ctypes = None
+                if ctypes is not None:
+                    LIMIT = 1
+                else:
+                    LIMIT = 0
+
+                def limit():
+                    return LIMIT
+            """,
+            "tests/test_guarded.py": """
+                from unittest import mock
+                from pmlib import guarded
+
+                def test_guarded():
+                    with mock.patch.object(guarded, "ctypes", None), mock.patch.object(guarded, "LIMIT", 2):
+                        pass
+                    with mock.patch.object(guarded, "gone_forever", None):
+                        pass
+            """,
+        })
+        codes = sorted((f.code, f.attr) for f in report.errors)
+        self.assertEqual(codes, [("MISSING_ATTR", "gone_forever")])
+
     def test_flags_bypass_risk_for_manual_review(self):
         report = self._run_toy({
             "pmlib/__init__.py": "",

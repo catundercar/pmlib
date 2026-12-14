@@ -354,7 +354,8 @@ class ProjectRegistryAndConversationTests(unittest.TestCase):
 
     def test_hc_pm_preserves_cwd_when_terminal_info_raw_is_empty(self):
         class _EmptyRawHc:
-            def get(self, _term):
+            def get(self, _term, *, timeout: float = 60):
+                _ = timeout
                 return TerminalInfo(
                     address="t10",
                     state="live",

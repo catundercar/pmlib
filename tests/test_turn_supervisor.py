@@ -122,6 +122,148 @@ class RuntimeAdaptersTests(unittest.TestCase):
             self.assertEqual(fb.steps(c_path, 0), ([], 0))
             self.assertEqual(fb.screen_hint("12,400 tokens"), "")
 
+    def test_claude_consecutive_api_request_retries_and_reset_boundaries(self) -> None:
+        from pmlib.project import turn_reducer as tr
+
+        def _append(path: Path, rows: list[dict]) -> None:
+            with open(path, "a", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row) + "\n")
+
+        with tempfile.TemporaryDirectory(prefix="pm-claude-retry-") as tmp:
+            root = Path(tmp)
+            claude = adapter_for("claude")
+
+            # 1. Incremental polls: >=3 consecutive no-output `api-request` rows emit step_error(retrying=True, attempt=N)
+            #    even when interleaved with metadata rows (`api-request-blob`, `api-request-route`).
+            p1 = root / "retry_burst.jsonl"
+            _append(p1, [
+                {"type": "user", "timestamp": "2026-11-25T12:00:00Z", "message": {"content": "check status"}},
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:01Z", "querySource": "repl_main_thread"},
+            ])
+            obs1, off = claude.steps(p1, 0)
+            self.assertEqual(obs1, [])
+
+            # Empty poll must not lose streak state.
+            obs_empty, off_same = claude.steps(p1, off)
+            self.assertEqual((obs_empty, off_same), ([], off))
+
+            _append(p1, [
+                {"type": "api-request-blob", "hash": "abc"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:05Z", "querySource": "repl_main_thread"},
+            ])
+            obs2, off = claude.steps(p1, off)
+            self.assertEqual(obs2, [])
+
+            _append(p1, [
+                {"type": "api-request-route", "provider": "upstream"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:06Z", "querySource": "repl_main_thread"},
+            ])
+            obs3, off = claude.steps(p1, off)
+            self.assertEqual(len(obs3), 1)
+            self.assertEqual(obs3[0]["kind"], "step_error")
+            self.assertTrue(obs3[0]["retrying"])
+            self.assertEqual(obs3[0]["attempt"], 3)
+            self.assertIn("retrying", obs3[0]["message"])
+
+            _append(p1, [
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:08Z", "querySource": "repl_main_thread"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:12Z", "querySource": "repl_main_thread"},
+            ])
+            obs45, off = claude.steps(p1, off)
+            self.assertEqual([(o["kind"], o.get("retrying"), o.get("attempt")) for o in obs45], [
+                ("step_error", True, 4),
+                ("step_error", True, 5),
+            ])
+
+            # Feeding these observations into turn_reducer transitions cleanly to `waiting_upstream`.
+            cfg = tr.TurnConfig()
+            st = tr.default_state_v2(cfg)
+            st = tr.reduce(st, {"seq": 1, "t": obs3[0]["t"] - 5_000, "kind": "hc_state", "state": "live", "status": "working", "status_ms": obs3[0]["t"] - 5_000, "turn": 1, "reported": True}, cfg)
+            st = tr.reduce(st, {"seq": 2, **obs3[0]}, cfg)
+            self.assertEqual(st["turn"]["phase"], "waiting_upstream")
+            self.assertEqual(st["turn"]["health"], "slow")
+            self.assertEqual(st["turn"]["health_reason"], "upstream_retry")
+            self.assertEqual(st["turn"]["activity"]["summary"], "retry:3")
+            st = tr.reduce(st, {"seq": 3, **obs45[0]}, cfg)
+            self.assertEqual(st["turn"]["activity"]["summary"], "retry:4")
+
+            # Assistant output resets the streak -> next 2 `api-request`s do NOT falsely emit `step_error`.
+            _append(p1, [
+                {"type": "assistant", "timestamp": "2026-11-25T12:00:15Z", "message": {"content": [{"type": "text", "text": "Recovered"}]}},
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:16Z"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:00:18Z"},
+            ])
+            obs_reset, off = claude.steps(p1, off)
+            self.assertEqual(obs_reset, [])
+
+            # 2. Normal multi-turn & tool-calling transcript must NEVER false-trigger.
+            p2 = root / "normal_multi_turn.jsonl"
+            _append(p2, [
+                {"type": "user", "timestamp": "2026-11-25T12:01:00Z", "message": {"content": "turn 1"}},
+                {"type": "api-request", "timestamp": "2026-11-25T12:01:01Z"},
+                {"type": "assistant", "timestamp": "2026-11-25T12:01:03Z", "message": {"content": [
+                    {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}},
+                ]}},
+                {"type": "progress", "timestamp": "2026-11-25T12:01:04Z", "data": {"type": "bash_progress"}},
+                {"type": "user", "timestamp": "2026-11-25T12:01:05Z", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "tu1", "content": "ok"},
+                ]}},
+                {"type": "api-request", "timestamp": "2026-11-25T12:01:06Z"},
+                {"type": "assistant", "timestamp": "2026-11-25T12:01:08Z", "message": {"stop_reason": "end_turn", "content": [
+                    {"type": "text", "text": "Done 1"},
+                ]}},
+                {"type": "system", "subtype": "turn_duration", "timestamp": "2026-11-25T12:01:08Z"},
+                {"type": "user", "timestamp": "2026-11-25T12:01:20Z", "message": {"content": "turn 2"}},
+                {"type": "api-request", "timestamp": "2026-11-25T12:01:21Z"},
+                {"type": "assistant", "timestamp": "2026-11-25T12:01:25Z", "message": {"stop_reason": "end_turn", "content": [
+                    {"type": "text", "text": "Done 2"},
+                ]}},
+            ])
+            obs_norm, _ = claude.steps(p2, 0)
+            self.assertEqual([o["kind"] for o in obs_norm], ["step_tool_start", "step_tool_end", "step_reply", "step_reply"])
+
+            # 3. Sidechain `api-request` rows and stale gaps (>120s) do not trigger false retries;
+            #    tool progress resets an in-flight streak.
+            p3 = root / "edge_cases.jsonl"
+            _append(p3, [
+                {"type": "api-request", "timestamp": "2026-11-25T12:02:00Z"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:02:02Z", "isSidechain": True},
+                {"type": "api-request", "timestamp": "2026-11-25T12:02:03Z"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:05:30Z"},  # >120s gap resets streak to 1
+                {"type": "api-request", "timestamp": "2026-11-25T12:05:35Z"},  # streak = 2
+                {"type": "progress", "timestamp": "2026-11-25T12:05:36Z", "data": {"type": "tool_progress"}},  # resets to 0
+                {"type": "api-request", "timestamp": "2026-11-25T12:05:37Z"},  # streak = 1
+                {"type": "api-request", "timestamp": "2026-11-25T12:05:39Z"},  # streak = 2
+            ])
+            obs_edge, _ = claude.steps(p3, 0)
+            self.assertEqual(obs_edge, [])
+
+            # 4. Separate files interleaved on the singleton adapter track streaks independently,
+            #    and re-reading from offset=0 starts clean.
+            p_a = root / "sess_a.jsonl"
+            p_b = root / "sess_b.jsonl"
+            _append(p_a, [
+                {"type": "api-request", "timestamp": "2026-11-25T12:10:00Z"},
+                {"type": "api-request", "timestamp": "2026-11-25T12:10:02Z"},
+            ])
+            _append(p_b, [
+                {"type": "api-request", "timestamp": "2026-11-25T12:10:01Z"},
+            ])
+            obs_a1, off_a = claude.steps(p_a, 0)
+            obs_b1, off_b = claude.steps(p_b, 0)
+            self.assertEqual((obs_a1, obs_b1), ([], []))
+            _append(p_a, [{"type": "api-request", "timestamp": "2026-11-25T12:10:04Z"}])
+            _append(p_b, [{"type": "api-request", "timestamp": "2026-11-25T12:10:05Z"}])
+            obs_a2, _ = claude.steps(p_a, off_a)
+            obs_b2, _ = claude.steps(p_b, off_b)
+            self.assertEqual(len(obs_a2), 1)
+            self.assertEqual(obs_a2[0]["attempt"], 3)
+            self.assertEqual(obs_b2, [])
+            # Re-reading from offset=0 does not carry prior streak into line 1.
+            p_a.write_text(json.dumps({"type": "api-request", "timestamp": "2026-11-25T12:10:06Z"}) + "\n", encoding="utf-8")
+            self.assertEqual(claude.steps(p_a, 0)[0], [])
+
 
 class SupervisorAndReaderContractTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -319,6 +461,53 @@ class SupervisorAndReaderContractTests(unittest.TestCase):
             replayed = tr.reduce(replayed, json.loads(line))
         self.assertEqual(replayed["turn"]["phase"], "idle")
         self.assertEqual(replayed["last_turn"]["outcome"], "replied")
+
+    def test_supervisor_claude_consecutive_api_requests_enter_waiting_upstream(self) -> None:
+        tpath = self.root / "claude-session.jsonl"
+        tpath.write_text("", encoding="utf-8")
+        rec = self._register_pm(agent="claude")
+        rec["agent_session"] = {"id": "sess-1", "path": str(tpath)}
+        self.ctx.store.change_registration(self.slug, lambda _cur: rec)
+        sup = ProjectSupervisor(self.ctx, self.repo)
+
+        # Start an active Claude turn.
+        self.ctx.hc.terminals["t12"]["status"] = {"state": "working", "app": "claude"}
+        self.ctx.hc.terminals["t12"]["status_ms"] = int(self.clock.time() * 1000)
+        sup.observe_and_reduce(rec, self.ctx.hc.terminals["t12"])
+
+        # Append 3 consecutive no-output `api-request` retries across separate supervisor polls.
+        for idx in range(3):
+            self.clock.advance(3.0)
+            with open(tpath, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "type": "api-request",
+                    "timestamp": int(self.clock.time() * 1000),
+                    "querySource": "repl_main_thread",
+                }) + "\n")
+            state, _ = sup.observe_and_reduce(rec, self.ctx.hc.terminals["t12"])
+            if idx < 2:
+                self.assertEqual(state["turn"]["phase"], "generating")
+            else:
+                self.assertEqual(state["turn"]["phase"], "waiting_upstream")
+                self.assertEqual(state["turn"]["health"], "slow")
+                self.assertEqual(state["turn"]["health_reason"], "upstream_retry")
+                self.assertEqual(state["turn"]["activity"]["summary"], "retry:3")
+
+        # Once upstream recovers with assistant `end_turn` + `hc_state(done)`, turn closes cleanly as replied.
+        self.clock.advance(4.0)
+        with open(tpath, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "assistant",
+                "timestamp": int(self.clock.time() * 1000),
+                "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "All clear."}]},
+            }) + "\n")
+        self.ctx.hc.terminals["t12"]["status"] = {"state": "done", "app": "claude"}
+        self.ctx.hc.terminals["t12"]["status_ms"] = int(self.clock.time() * 1000)
+        self.ctx.hc.terminals["t12"]["turn"] = 455
+        state_done, _ = sup.observe_and_reduce(rec, self.ctx.hc.terminals["t12"])
+        self.assertEqual(state_done["turn"]["phase"], "idle")
+        self.assertEqual(state_done["last_turn"]["outcome"], "replied")
+        self.assertIsNone(state_done.get("incident"))
 
 
 class IdleHeartbeatReproTests(unittest.TestCase):

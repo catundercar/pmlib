@@ -316,7 +316,7 @@ class ManagerSessionsTest(unittest.TestCase):
     def test_old_zero_folder_seat_drains_only_after_matching_live_probe(self) -> None:
         from tests.fakes import run_main
 
-        slug = "cp019"
+        slug = "alpha-sub"
         live = {"state": "live", "status": {"app": "codex", "state": "done"},
                 "labels": {"pm": slug, "pm.seat": "1"}, "foreground": {"pid": 1278}}
         hc = FakeHc(terminals={"t11c": live})
@@ -569,12 +569,12 @@ class ManagerSessionsTest(unittest.TestCase):
 
         ctx = self._ctx()
         parent = self.tmp / "project"
-        old = {"repo": str(parent.resolve()), "display_name": "工单处理",
+        old = {"repo": str(parent.resolve()), "display_name": "旧项目归档",
                "name": "pm-project", "archived": "2026-11-28"}
         ctx.store.change_registration("project", lambda _: old)
-        for name, slug_args in (("CP019", []), ("CP020", ["--slug", "cp020-custom"])):
+        for name, slug_args in (("SUB01", []), ("SUB02", ["--slug", "sub02-custom"])):
             with self.subTest(name=name):
-                child = parent / "iterations" / ("V300R005C21" + name)
+                child = parent / "iterations" / ("rel-1-" + name)
                 child.mkdir(parents=True)
                 if slug_args:
                     ctx.git.roots[str(child.resolve())] = str(parent.resolve())
@@ -860,7 +860,7 @@ class ManagerSessionsTest(unittest.TestCase):
                 orig_get_raw = hc.get_raw
                 app_calls: list[tuple[str, dict]] = []
 
-                def custom_get_raw(addr: str, *, _orig=orig_get_raw, _mode=probe_mode):
+                def custom_get_raw(addr: str, *, errors=False, timeout=60, _orig=orig_get_raw, _mode=probe_mode):
                     if addr == "t_other":
                         if _mode == "none":
                             return None
@@ -870,7 +870,7 @@ class ManagerSessionsTest(unittest.TestCase):
                             return {"address": "t_other", "state": "starting"}
                         if _mode == "finished":
                             return {"address": "t_other", "state": "finished"}
-                    return _orig(addr)
+                    return _orig(addr, errors=errors, timeout=timeout)
 
                 hc.get_raw = custom_get_raw  # type: ignore[method-assign]
                 hc.app_spaces = lambda: [  # type: ignore[method-assign]

@@ -631,6 +631,64 @@ class AdvisorModeTest(unittest.TestCase):
         self.assertEqual(reg_after["advisor_usage"]["calls"], 1)
         self.assertEqual(reg_after["advisor_usage"]["profile"], "agy-adv")
 
+    def test_advisor_hook_review_closes_blocked_terminal_and_avoids_orphan_on_retry(self) -> None:
+        hook_screen = (
+            "  Hooks need review\n"
+            "  1 hook is new or changed.\n"
+            "  Hooks can run outside the sandbox after you trust them.\n\n"
+            "› 1. Review hooks\n"
+            "  2. Trust all and continue\n"
+            "  3. Continue without trusting (hooks won't run)\n\n"
+            "  enter confirm · esc skip\n"
+        )
+        cfg = {
+            **self.cfg,
+            "profiles": {
+                **self.cfg["profiles"],
+                "codex-adv": {"kind": "codex", "model": "gpt-5-codex", "effort": "high"},
+            },
+        }
+        wctx = self._ctx_for(self.worker_term, cfg=cfg)
+        spawned: list[str] = []
+        orig_start = self.hc.start_terminal
+
+        def _spawn_blocked(name, cwd, argv, placement=(), labels=(), env=None):
+            made = orig_start(name, cwd, argv, placement=placement, labels=labels, env=env)
+            spawned.append(made)
+            self.hc.terminals[made].update(
+                reported=True,
+                status=None,
+                records={"startup/hooks": {"app": "codex", "kind": "permission", "state": "blocked"}},
+                screen=hook_screen,
+            )
+            return made
+
+        from unittest import mock
+
+        with mock.patch.object(self.hc, "start_terminal", side_effect=_spawn_blocked):
+            with self.assertRaises(Refused) as cm:
+                Advisor(wctx).advise(AdviseRequest(ask="Check boundary", profile="codex-adv", repo=str(self.repo)))
+        self.assertIn("hook review", str(cm.exception).lower())
+        self.assertEqual(len(spawned), 1)
+        first_term = spawned[0]
+        # The blocked advisor terminal must be closed before finalizing as blocked so no orphan remains.
+        self.assertNotEqual(self.hc.terminals[first_term]["state"], "live")
+        task_rec = wctx.store.task(self.task_id)
+        assert task_rec is not None
+        first_entry = next(h for h in helper_entries(task_rec) if h["terminal"] == first_term)
+        self.assertEqual(first_entry["status"], "blocked")
+
+        # Retrying after hooks are reviewed leaves only the single newly spawned advisor terminal live.
+        self._install_auto_reply(["Advice after hook review"], mode="stop_hook")
+        res = Advisor(wctx).advise(AdviseRequest(ask="Check boundary", profile="codex-adv", repo=str(self.repo)))
+        self.assertIn("Advice after hook review", res.advice)
+        live_advisors = [
+            t for t, row in self.hc.terminals.items()
+            if row.get("state") == "live" and (row.get("labels") or {}).get("helper.mode") == "advisor"
+        ]
+        self.assertEqual(len(live_advisors), 1)
+        self.assertNotEqual(live_advisors[0], first_term)
+
 
 if __name__ == "__main__":
     unittest.main()

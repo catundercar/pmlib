@@ -2860,3 +2860,136 @@ class AgyManagedWorktreeTrust(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _agy_menu_at_width(directory: str, width: int, *, cursor_on_yes: bool = True, status: str = "") -> str:
+    """Agy 1.5.24+'s workspace trust menu as a pane `width` columns wide shows it (hc read rows)."""
+    path_rows = [directory[i:i + width] for i in range(0, len(directory), width)]
+    words, rows, row = "Antigravity CLI requires permission to read, edit, and execute files here.".split(), [], ""
+    for word in words:
+        if row and len(row) + 1 + len(word) > width:
+            rows.append(row)
+            row = word
+        else:
+            row = f"{row} {word}" if row else word
+    rows.append(row)
+    yes, no = ("> ", "  ") if cursor_on_yes else ("  ", "> ")
+    return "\n".join(["Accessing workspace:", *path_rows, "Do you trust the contents of this project?", *rows,
+                      f"{yes}Yes, I trust this folder", f"{no}No, exit", "  ↑/↓ Navigate · enter Confirm",
+                      status.rjust(width) if status else ""])
+
+
+class AgyManagedWorktreeTrust(unittest.TestCase):
+    """dispatch confirms Agy's own trust menu for the worktree it just made (one repository or a --folder one),
+    even wrapped in a narrow pane and seen half-drawn first, and holds every other menu for a person."""
+
+    branch = "fix/agy-auto-trust-for-a-long-branch-name"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pm-agy-trust-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo_a = init_empty_repo(self.root / "repos" / "repo-a")
+        self.repo_b = init_empty_repo(self.root / "repos" / "repo-b")
+        self.trees = self.root / "worktrees"
+
+    def _dispatch(self, frames_for, **given):
+        """frames_for(cwd) -> frames shown until a key is pressed; after Enter the worker is an idle Agy."""
+        test = self
+
+        class _AgyHc(_ScriptedDispatchHc):
+            looks = 0
+            pressed: list = []
+
+            def _dispatch_raw(self, *args):
+                if args[0] == "read" and not self.pressed:
+                    frames = frames_for(test.cwd)
+                    _AgyHc.looks += 1
+                    return {"text": frames[min(_AgyHc.looks - 1, len(frames) - 1)]}
+                if args[0] == "read":
+                    return {"text": "> "}
+                return super()._dispatch_raw(*args)
+
+            def run(self, argv, *, cwd="", **kw):
+                test.cwd = str(cwd)
+                return super().run(argv, cwd=cwd, **kw)
+
+            def keys(self, term, *keys, errors=False):
+                self.pressed.append(list(keys))
+                return {"ok": True}
+
+        hc = _AgyHc(clock=FakeClock())
+        hc.pressed = []
+        git = GitRepo(worktree_base=self.trees, worktree_home_fn=lambda r: self.trees / Path(r).name)
+        ctx = make_ctx(self.root / "ledger", pane="hc:t48", hc=hc, tui=FakeTui(server_ok=False), git=git,
+                       clock=FakeClock(), out=StdOutput())
+        ctx.agents.outside_reads = lambda *a, **kw: []
+        ctx.home.registrations.mkdir(parents=True, exist_ok=True)
+        ctx.home.project("project-a").root.mkdir(parents=True, exist_ok=True)
+        ctx.home.registration("project-a").write_text(json.dumps({
+            "name": "pm-project-a", "slug": "project-a", "project": "project-a", "repo": str(self.repo_a),
+            "folders": [{"path": str(self.repo_a), "alias": "repo-a", "git": True},
+                        {"path": str(self.repo_b), "alias": "repo-b", "git": True}],
+        }), encoding="utf-8")
+        brief = self.root / "brief.md"
+        brief.write_text("Write one line.")
+        a = argparse.Namespace(**{
+            "repo": "project-a", "brief": str(brief), "branch": self.branch, "base": None, "prep": None,
+            "name": "w", "title": "agy trust", "label": "p", "kind": "agy", "model": None, "effort": None,
+            "profile": None, "advisor": None, "confirmed": False, **given,
+        })
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                dispatch_cmd.cmd_dispatch(a, ctx=ctx)
+            except SystemExit as stop:
+                out.write(f"\nexit: {stop.code}")
+        sent = [c for c in hc.raw_calls if c[0] == "send"]
+        task = next(iter(Ledger(ctx).all_tasks()))
+        return out.getvalue(), hc.pressed, sent, task
+
+    def test_new_worktree_in_either_folder_is_confirmed_through_wrapping_and_a_half_drawn_frame(self):
+        for folder, width in (("repo-a", 120), ("repo-b", 60), ("repo-b", 44)):
+            with self.subTest(folder=folder, width=width):
+                self.setUp()
+
+                def frames(cwd, width=width):
+                    full = _agy_menu_at_width(cwd, width, status="Gemini 4 Neon · medium")
+                    return ["Accessing workspace:\n" + cwd[:width], full, full]
+
+                out, pressed, sent, task = self._dispatch(frames, folder=folder)
+                expected = self.trees / folder / self.branch.replace("/", "-")
+                self.assertEqual(task["worktree"], str(expected), out)
+                self.assertEqual(pressed, [["enter"]], out)
+                self.assertEqual(len(sent), 1, out)
+                self.assertEqual(task["status"], "in_progress", out)
+
+    def test_in_place_linked_folder_is_confirmed_and_pretrusted(self):
+        out, pressed, sent, task = self._dispatch(
+            lambda cwd: [_agy_menu_at_width(cwd, 60, status="auto · Gemini 4 Neon · high")],
+            folder="repo-b", here=True,
+        )
+        self.assertEqual(task["in_place"], str(self.repo_b), out)
+        self.assertEqual(pressed, [["enter"]], out)
+        self.assertEqual(len(sent), 1, out)
+        self.assertEqual(task["status"], "in_progress", out)
+
+    def test_other_folder_no_cursor_and_permission_menus_are_held(self):
+        own = lambda folder: str(self.trees / folder / self.branch.replace("/", "-"))  # noqa: E731
+        cases = (
+            ("the other folder's worktree", {"folder": "repo-b"}, lambda cwd: _agy_menu_at_width(own("repo-a"), 60)),
+            ("the other linked folder under --here", {"folder": "repo-b", "here": True},
+             lambda cwd: _agy_menu_at_width(str(self.repo_a), 60)),
+            ("cursor moved to No", {"folder": "repo-b"}, lambda cwd: _agy_menu_at_width(cwd, 60, cursor_on_yes=False)),
+            ("a permission menu", {"folder": "repo-b"},
+             lambda cwd: _agy_menu_at_width(cwd, 60).replace("> Yes, I trust this folder", "> Allow this command")),
+            ("never finishes drawing", {"folder": "repo-b"}, lambda cwd: "Accessing workspace:\n" + cwd[:60]),
+        )
+        for name, given, screen in cases:
+            with self.subTest(name):
+                self.setUp()
+                out, pressed, sent, task = self._dispatch(lambda cwd: [screen(cwd)], **given)
+                self.assertEqual(pressed, [], out)
+                self.assertEqual(sent, [], out)
+                self.assertEqual(task["status"], "blocked", out)
+                self.assertIn("Agy", out)

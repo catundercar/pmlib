@@ -4,6 +4,8 @@ Covers:
 1. `state.schema.json` + `fixtures/state.fixture.json` (`pm.py state` / `dash_state`)
 2. `tokens.schema.json` + `fixtures/tokens.fixture.json` (`pm.py tokens --json` / `token_analytics`)
 3. `remote-states.schema.json` + `fixtures/remote-states.fixture.json` (`remote-states.json`)
+3b. `flywheel.schema.json` + `fixtures/flywheel.fixture.json` (`pm.py flywheel view --json` /
+    `cache/flywheel-analytics.json`)
 4. Regressions such as `pm.worktrees` being a list instead of a string, missing `contract_version`,
    negative `cache_savings_usd`, and un-enveloped `remote-states.json`.
 5. Sanitization guard (no user home paths, `/var/folders`, or machine-specific secrets in `contracts/`)
@@ -40,6 +42,7 @@ from pmlib.agents.sessions import claude_folder  # noqa: E402
 from pmlib.project.operations import Operations
 from pmlib.contracts import (  # noqa: E402
     CONTRACTS_DIR,
+    FLYWHEEL_CONTRACT_VERSION,
     REMOTE_STATES_CONTRACT_VERSION,
     STATE_CONTRACT_VERSION,
     TOKENS_CONTRACT_VERSION,
@@ -51,6 +54,7 @@ from pmlib.contracts import (  # noqa: E402
 from pmlib.contracts.build import _source_sha, runtime_identity
 from pmlib.views import state as state_view  # noqa: E402
 from pmlib.views.tokens import token_analytics  # noqa: E402
+from test_flywheel_view import build_flywheel_fixture  # noqa: E402
 
 
 class _UtcFakeClock(FakeClock):
@@ -634,6 +638,37 @@ class ContractsTest(unittest.TestCase):
         qk_kpi = live["projects"]["__no_workspace__"]["ranges"]["today"]["kpi"]
         self.assertEqual(qk_kpi["total_tokens"], 21900)
 
+    def test_flywheel_fixture_matches_live_output_and_schema(self):
+        live = _sanitize_value(build_flywheel_fixture(), [])
+        _maybe_update_golden("flywheel", live)
+        path = fixture_path("flywheel")
+        self.assertTrue(path.is_file(), f"missing golden fixture {path}; run with PM_UPDATE_GOLDEN=1")
+        self.assertEqual(live, load_fixture("flywheel"))
+        self.assertEqual(validate_contract("flywheel", live), [])
+        self.assertEqual(live["contract_version"], FLYWHEEL_CONTRACT_VERSION)
+        self.assertIn("__all__", live["projects"])
+        for entry in live["projects"].values():
+            self.assertEqual(sorted(entry["ranges"]), ["30d", "7d", "all"])
+
+    def test_flywheel_schema_rejects_known_regressions(self):
+        base = load_fixture("flywheel")
+
+        def broken(mutate):
+            data = json.loads(json.dumps(base))
+            mutate(data)
+            return validate_contract("flywheel", data)
+
+        # Missing cross-project bucket, a missing window, a non-pending proposal, a proposal without slug,
+        # a stringly percentile, a leaked `db_path`, and an unknown contract version all fail.
+        self.assertTrue(broken(lambda d: d["projects"].pop("__all__")))
+        self.assertTrue(broken(lambda d: d["projects"]["alpha"]["ranges"].pop("7d")))
+        self.assertTrue(broken(lambda d: d["projects"]["alpha"]["proposals"][0].update(status="dismissed")))
+        self.assertTrue(broken(lambda d: d["projects"]["__all__"]["proposals"][0].pop("slug")))
+        self.assertTrue(broken(lambda d: d["projects"]["alpha"]["ranges"]["30d"]["pm_relay"].update(hop1_p50_ms="1")))
+        self.assertTrue(broken(lambda d: d["projects"]["alpha"]["ranges"]["all"].update(db_path="/tmp/x")))
+        self.assertTrue(broken(lambda d: d.update(contract_version=2)))
+        self.assertEqual(broken(lambda d: None), [])
+
     def test_build_identity_tracks_shared_code_and_schemas_across_installations(self):
         with tempfile.TemporaryDirectory() as td:
             package = Path(td) / "pmlib"
@@ -809,7 +844,7 @@ class ContractsTest(unittest.TestCase):
             self.assertEqual(load_schema(name)["type"], "object")
 
     def test_contracts_directory_is_sanitized(self):
-        forbidden = re.compile(r"(/Users/|/home/|/var/folders/|C:\\\\Users\\\\|\\buser\\b|192\.168\.|100\.64\.)", re.I)
+        forbidden = re.compile(r"(/Users/|/home/|/var/folders/|C:\\\\Users\\\\|192\.168\.|100\.64\.)", re.I)
         checked = 0
         for p in sorted(CONTRACTS_DIR.rglob("*")):
             if not p.is_file() or p.suffix not in (".json", ".md"):

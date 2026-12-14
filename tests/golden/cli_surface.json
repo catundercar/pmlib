@@ -5400,6 +5400,76 @@
        "type": null
       }
      ]
+    },
+    "view": {
+     "arguments": [
+      {
+       "action": "_HelpAction",
+       "choices": null,
+       "const": null,
+       "default": "==SUPPRESS==",
+       "dest": "help",
+       "nargs": 0,
+       "options": [
+        "-h",
+        "--help"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "action": "_StoreAction",
+       "choices": null,
+       "const": null,
+       "default": null,
+       "dest": "project",
+       "nargs": null,
+       "options": [
+        "--project"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "action": "_StoreTrueAction",
+       "choices": null,
+       "const": true,
+       "default": false,
+       "dest": "no_sync",
+       "nargs": 0,
+       "options": [
+        "--no-sync"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "action": "_StoreTrueAction",
+       "choices": null,
+       "const": true,
+       "default": false,
+       "dest": "no_costs",
+       "nargs": 0,
+       "options": [
+        "--no-costs"
+       ],
+       "required": false,
+       "type": null
+      },
+      {
+       "action": "_StoreTrueAction",
+       "choices": null,
+       "const": true,
+       "default": false,
+       "dest": "json",
+       "nargs": 0,
+       "options": [
+        "--json"
+       ],
+       "required": false,
+       "type": null
+      }
+     ]
     }
    }
   },

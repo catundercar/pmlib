@@ -1491,7 +1491,7 @@ class DelegatedMergeTests(DelegateBase):
         self.assertIn(".claude/coordination.md", sent_msg)
         self.assertIn("recall", sent_msg)
         self.assertIn("--step-done", sent_msg)
-        self.assertNotIn("remote-over-vpn", sent_msg)
+        self.assertNotIn("remote-over-tailscale", sent_msg)
         self.assertNotIn("dev-update-on-request", sent_msg)
 
         # Worker lands -> stays in_progress, keeps worker & worktree alive, watches worker during post-merge steps
