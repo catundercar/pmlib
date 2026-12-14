@@ -1,6 +1,6 @@
 # pmlib Cross-Language Contracts (Layer 0)
 
-`mods/pm-dash/skill/scripts/pmlib/contracts/` is the single source of truth for cross-language data boundaries shared across `dudu` (Herdr GPUI mods), `pmlib` (standalone Python mirror), and `dudu-app` (TypeScript + Rust `dudu-daemon`).
+`src/pmlib/contracts/` in the pmlib repository is the single source of truth for cross-language data boundaries shared across `pmlib` (the Python core), `dudu` (Herdr GPUI mods; it carries a copy of a pmlib release at `mods/pm-dash/skill/scripts/pmlib/contracts/`), and `dudu-app` (TypeScript + Rust `dudu-daemon`).
 
 ## Contracts
 
@@ -68,5 +68,5 @@ weighted_tokens = round(
 Golden fixtures are sanitized (`PM_HOME=/workspace/...`, UTC timestamps, no private paths or hostnames) and verified in `tests/test_contracts.py`. When an intentional schema/output change is made, regenerate them with:
 
 ```bash
-PM_UPDATE_GOLDEN=1 python3 -m unittest mods/pm-dash/skill/scripts/tests/test_contracts.py
+PM_UPDATE_GOLDEN=1 python3 -m unittest tests/test_contracts.py   # in the pmlib repository
 ```

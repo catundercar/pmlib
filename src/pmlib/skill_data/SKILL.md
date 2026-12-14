@@ -9,7 +9,7 @@ One long-lived terminal (`pm.py seat`) in the Herdr desktop app holds the PM of 
 
 The ledger CLI is `scripts/pm.py` in this skill's folder, run with `python3` (called `pm.py` below; for example `python3 ~/.claude/skills/pm/scripts/pm.py`). Run `pm.py --help` or `pm.py <cmd> --help` for arguments.
 
-This folder is an installed copy. The skill's source is the dudu repository (`mods/pm-dash/skill`): to change the skill on any machine, change it there and run `./install.sh` again, or open a pull request. Do not edit the installed copy; the next install replaces it (it backs up local edits to the ledger home first and says so). Tests: `python3 -m unittest mods/pm-dash/skill/scripts/test_pm.py mods/pm-dash/skill/scripts/test_pm_events.py tests/test_install.py` in the repository.
+This folder is an installed copy. The skill's source is the pmlib repository (https://github.com/catundercar/pmlib: the text in `src/pmlib/skill_data`, the code in `src/pmlib`). dudu ships a copy of a pmlib release in `mods/pm-dash/skill`, written by its `scripts/vendor_pmlib.py`; that copy is not edited either. To change the skill on any machine, change pmlib (a pull request there), then install the release that has the change: `pmlib setup`, or dudu's `./install.sh` once dudu carries it. Do not edit the installed copy; the next install replaces it (it backs up local edits to the ledger home first and says so). Tests: `python3 tests/run_checks.py` in the pmlib repository.
 
 ## Step 0: which role am I?
 
